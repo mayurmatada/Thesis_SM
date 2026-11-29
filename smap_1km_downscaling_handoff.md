@@ -5,7 +5,7 @@
 Build a reproducible deep learning pipeline to downscale coarse **9 km SMAP L4 surface soil moisture** to **1 km daily resolution** over Northern Oklahoma, trained and validated against raw **ISMN in-situ ground stations**, and sized to train cleanly on a single **RTX 4070 (12 GB VRAM)**.
 
 * **Bounding Box:** `35.8°N to 37.3°N`, `98.8°W to 95.7°W`
-* **Target Grid & CRS:** **UTM Zone 14N (`EPSG:32614`)** at exact `1,000 m × 1,000 m` resolution (~167 × 278 pixels, padded to `176 × 288` for U-Net downsampling; ~46,400 cells/day)
+* **Target Grid & CRS:** **UTM Zone 14N (`EPSG:32614`)** at exact `1,000 m × 1,000 m` resolution (~167 × 278 pixels, padded via **reflection padding** to `176 × 288` for U-Net downsampling; ~46,400 cells/day, with all losses and metrics scored strictly on the unpadded `167 × 278` core)
 * **Study Window:** **March 31, 2015 – December 31, 2025** (~3,928 days)
 * **Daily Overpass Alignment (`06:00 AM` Local Solar Time / `~12:00 UTC`):** Use **1 sample per day** aligned to SMAP's descending morning overpass (`10:30–13:30 UTC` / `13:30 UTC` `SPL4SMGP` V8 window) rather than 8× three-hourly training or 24-hour averaging.
   * *Reasoning:* All high-resolution covariates (`Daymet`, `MODIS`, `POLARIS`, `GLO-30`) are daily or static, so 3-hourly training repeats identical covariate maps 8 times per day without adding spatial signal. Anchoring to `06:00 AM` local solar time matches the thermal-equilibrium overpass standard used in [Xu et al. (2021)](https://www.researchgate.net/publication/350508505_Downscaling_SMAP_Soil_Moisture_Products_With_Convolutional_Neural_Network) and [Fang et al. (2022)](https://climatedataguide.ucar.edu/climate-data/smap-derived-1-km-downscaled-surface-soil-moisture).
@@ -26,9 +26,10 @@ Build a reproducible deep learning pipeline to downscale coarse **9 km SMAP L4 s
   * **Frozen Soil & Snow Masking:** Mask out observations where **ISMN soil temperature `< 1–2°C`** (or `Daymet`/`ERA5-Land` indicates snow cover / sub-freezing soil) during Stage 2 training and core validation—dielectric probes under-read liquid water in frozen soil even when ISMN flags remain `G` (optionally report winter metrics separately).
   * **Spatial Aggregation:** Average co-located `G`-flagged stations falling inside the same 1 km `EPSG:32614` cell into one daily target value.
   * **Temporal Alignment:** Average 5–15 minute ISMN probe readings strictly over the exact 3-hour `SPL4SMGP` UTC window (`10:30–13:30 UTC` / `13:30 UTC`) rather than a 24-hour mean, eliminating diurnal phase mismatch.
-* **Domain-Wide Data Hygiene:**
+* **Domain-Wide Data Hygiene & Feature Scaling:**
   * **Permanent Water Mask:** Mask major Northern Oklahoma reservoirs (Kaw, Keystone, Oologah, Grand Lake) consistently across `POLARIS` (`NaN`s), `SPL4SMGP` (`-9999` fill values), and all 1 km inputs before normalization and before computing the 9 km mass-conservation loss.
   * **Daymet 365-Day Leap-Year Calendar:** `Daymet V4 R1` omits December 31 on leap years (`2016-12-31`, `2020-12-31`, `2024-12-31`). Forward-fill or interpolate those 3 dates cleanly during ingestion to prevent date-join failures.
+  * **Heavy-Tail Transforms & Fold-Strict Standardization:** Apply `log1p(x)` to `prcp`, `prcp_lag1`, `API_*`, `days_since_rain`, and `log(Ksat)` *before* computing per-channel `mean`/`std` strictly on each training fold's split ([arXiv:2610.16816](https://arxiv.org/html/2610.16816)), saving fold-specific scalers so test-fold statistics never leak.
 
 ---
 
@@ -52,23 +53,24 @@ Build a reproducible deep learning pipeline to downscale coarse **9 km SMAP L4 s
 ## 4. Model Architecture, Cloud Imputation & Two-Stage Training
 
 ### 4A. Cloud-Gap LST Reconstruction (3-Day Residual Conditional Diffusion / Rectified Flow)
-* **Architecture & Target:** `176 × 288` Residual U-Net predicting `MODIS_LST − ERA5_Land_skt` using **10–20 step DDIM** (or 4-step Rectified Flow), conditioned on `ERA5-Land skt(t)`, 3-day masked Terra+Aqua `MODIS_LST(t-1, t, t+1)` + valid masks, `Daymet` (`srad`, `tmax`, `tmin`, `prcp`), `NDVI`/`EVI`, `POLARIS` (`Sand`, `Clay`), and `GLO-30` (`Elevation`, `Slope`, `TWI`).
+* **Architecture & Target:** `176 × 288` Residual U-Net (bilinear/nearest upsampling + `3×3` conv, reflection padding) predicting `MODIS_LST − ERA5_Land_skt` using **10–20 step DDIM** (or 4-step Rectified Flow), conditioned on `ERA5-Land skt(t)`, 3-day masked Terra+Aqua `MODIS_LST(t-1, t, t+1)` + valid masks, `Daymet` (`srad`, `tmax`, `tmin`, `prcp`), `NDVI`/`EVI`, `POLARIS` (`Sand`, `Clay`), and `GLO-30` (`Elevation`, `Slope`, `TWI`).
 * **Training & Ensembling:** Train via self-supervised synthetic cloud masking (copying real cloud masks onto clear-sky days) with Masked Huber + velocity/noise loss. At inference, draw a **5-sample ensemble** per day (~5–15 min total on RTX 4070) to output the **ensemble mean** (`LST_Day`, `LST_Night`, `DTR`) and **ensemble std-dev** (`lst_uncertainty`).
 * **Baseline Check:** Compare against a fast 2-minute CPU LightGBM residual model on held-out synthetic cloud masks to confirm `RMSE` gains.
 
-### 4B. SMAP Downscaling Backbone (Residual Attention U-Net)
-Use a **Residual Attention U-Net** with **GroupNorm** (never BatchNorm, as sparse daily masks have only ~5–20 valid pixels), backed by skip connections validated in [MDPI (Dec 2025)](https://www.mdpi.com/2072-4292/18/1/84) to improve sparse-data generalization.
+### 4B. SMAP Downscaling Backbone & Training Discipline (Residual Attention U-Net)
+* **Architecture Tweaks:** Use a **Residual Attention U-Net** with **GroupNorm** (never BatchNorm), **bilinear (or nearest-neighbor) upsampling + `3×3` conv** instead of `ConvTranspose2d` to prevent checkerboard artifacts ([MERRA21C-ML](https://github.com/afahadabdullah/MERRA21C-ML)), and **2D Spatial Dropout (`Dropout2d` 0.15–0.20)** in decoder blocks to prevent station-pixel "bullseyes" ([PMC10690831](https://pmc.ncbi.nlm.nih.gov/articles/PMC10690831/)).
+* **Optimizer & Stabilization:** Train with **`AdamW`** (`weight_decay = 1e-4`), **linear warmup + cosine LR decay**, **gradient clipping (`norm = 1.0`)**, and **Exponential Moving Average (`EMA`)** weights for validation and final checkpointing (`best.pt`), fixing random seeds per fold ([arXiv:2610.16816](https://arxiv.org/html/2610.16816); [MERRA21C-ML](https://github.com/afahadabdullah/MERRA21C-ML)).
 
 #### Stage 1 — Dense Pretraining (Learn 1 km Spatial Texture)
-1. Aggregate the 28 non-SMAP dynamic/static covariates to 9 km and train LightGBM/Random Forest to predict 9 km SMAP L4.
+1. Aggregate the 28 non-SMAP dynamic/static covariates to 9 km and train LightGBM/Random Forest with conservative tree regularization (`max_depth` / `min_child_samples` tuned on 9 km spatial blocks) to prevent blocky step-function artifacts.
 2. Apply the trained tree model to the 1 km covariates to generate a gap-free daily 1 km proxy map.
-3. Pretrain the Residual Attention U-Net across all ~46,400 pixels/day to predict the **residual** ($\Delta\theta = \theta_{\text{proxy}} - \theta_{\text{SMAP\_L4}}$), applying occasional SMAP-channel dropout so the encoder cannot rely on an identity shortcut.
-4. **Stage 1 Loss (`Huber + SSIM`):** Combine pixel-wise Huber loss with a weighted **SSIM (Structural Similarity)** term ([MDPI, Apr 2024](https://www.mdpi.com/2072-4292/16/8/1394)) to keep riparian, `TWI`, and soil-texture boundaries sharp.
+3. Pretrain the Residual Attention U-Net across all unpadded `167 × 278` non-water pixels/day to predict the **residual** ($\Delta\theta = \theta_{\text{proxy}} - \theta_{\text{SMAP\_L4}}$), applying occasional SMAP-channel dropout so the encoder cannot rely on an identity shortcut.
+4. **Stage 1 Loss (`Huber + SSIM`):** Combine pixel-wise Huber loss with a weighted **SSIM (Structural Similarity)** term ([MDPI, Apr 2024](https://www.mdpi.com/2072-4292/16/8/1394)) to keep riparian, `TWI`, and soil-texture boundaries sharp and smooth tree-split staircasing.
 
 #### Stage 2 — Sparse Fine-Tuning (Anchor to Ground Truth + Physics)
-Freeze the U-Net encoder (or unfreeze only the deepest encoder block at `1e-6` LR) and fine-tune the GroupNorm decoder at `1e-5` LR against raw `G`-flagged, unfrozen ISMN training cells using year-stratified sampling (so 2015–2016 `SOILSCAPE` does not dominate 2020–2025 `ARM`/`USCRN`).
+Freeze the U-Net encoder (or unfreeze only the deepest encoder block at `1e-6` LR) and fine-tune the GroupNorm + `Dropout2d` decoder (`1e-5` → `1e-6` cosine decay) against raw `G`-flagged, unfrozen ISMN training cells using year-stratified sampling (so 2015–2016 `SOILSCAPE` does not dominate 2020–2025 `ARM`/`USCRN`).
 
-Use a **4-component composite loss** (computed on non-water cells):
+Use a **4-component composite loss** (computed on non-water cells inside the unpadded `167 × 278` core):
 1. **Masked Huber Loss (Primary Station Fit):** Computed strictly on `mask == 1` pixels, normalized by active station count per day (`loss.sum() / mask.sum().clamp(min=1)`).
 2. **Coarse-Scale Mean-Preserving Consistency Loss:** $\lambda_{\text{mass}} \cdot \text{Huber}(\overline{\theta}_{1\text{km}\to 9\text{km}}, \theta_{\text{SMAP\_L4}})$ across all 9 km footprints ([MPhy, 2026](https://www.tandfonline.com/doi/full/10.1080/15481603.2026.2745215)), anchoring unmasked cells to SMAP L4's regional water balance.
 3. **Station-Centered Anomaly (`ubRMSE`) Term:** Penalize centered temporal residuals $((\hat{\theta}_{i,t} - \overline{\hat{\theta}}_i) - (\theta_{i,t} - \overline{\theta}_i))$ per training station alongside raw Huber loss so static micro-site offsets at the 18 `ARM` sites don't hurt spatial generalization.
@@ -90,10 +92,3 @@ Use a **4-component composite loss** (computed on non-water cells):
 
 ---
 
-## 6. Implementation Order for Next AI
-
-1. **Data Ingestion, Water Masking & Grid Alignment:** Build the `EPSG:32614` 1 km master grid and permanent water mask; align morning-overpass `SPL4SMGP` V8 (`sm_surface`, `dSMAP_1d`), `Daymet V4 R1` (handling leap-year Dec 31 and computing `prcp_lag1`, `API_7d/14d/30d`, `days_since_rain`, `APEI`, `VPD_3d_mean`), `MCD43A4` V6.1, `POLARIS` (incl. `theta_sat`), and 30 m-derived `GLO-30` terrain into memory-mapped chunks.
-2. **Diffusion MODIS LST Gap-Filler:** Merge Terra/Aqua `MOD11A1`/`MYD11A1`, train the 3-day Residual Conditional Diffusion/Rectified Flow U-Net over `ERA5-Land skt` (benchmarked against LightGBM), and generate the 5-sample ensemble `LST_Day`, `LST_Night`, `DTR`, `lst_imputed_mask`, and `lst_uncertainty`.
-3. **ISMN Curation & Spatial CV Splits:** Filter `G` flags and frozen-soil days (`T_soil < 1–2°C`), align 5–15 min probes to the exact `SPL4SMGP` morning UTC window, aggregate co-located cells, and export the 5-fold spatial block assignments.
-4. **Stage 1 Proxy & U-Net Pretraining:** Train 9 km LightGBM, generate 1 km proxy, and pretrain the Residual Attention U-Net with `Huber + SSIM` loss and SMAP-channel dropout.
-5. **Stage 2 Fine-Tuning & Benchmark Report:** Run Stage 2 composite-loss fine-tuning per fold and output fold-wise `ubRMSE`, `RMSE`, `Bias`, `R`, `PSD1`/`PSD2`, 9 km consistency, and outage/clay/LST-mask/winter stratifications against both baselines.
