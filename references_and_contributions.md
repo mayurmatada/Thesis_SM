@@ -57,6 +57,8 @@ This document converts your `references.txt` list into Markdown and maps each pe
 | **arXiv:2610.16816 (Oct 2026)** — *Statistical Downscaling of Daily Precipitation from ERA5* | [arXiv](https://arxiv.org/html/2610.16816) | Contributed **domain margin padding with core-only loss**, **train-fold-strict standardization**, **`AdamW`**, **gradient clipping (`norm = 1.0`)**, and **cosine LR decay**. |
 | **`afahadabdullah/MERRA21C-ML`** | [GitHub](https://github.com/afahadabdullah/MERRA21C-ML) | Contributed **non-transposed (bilinear/nearest) upsampling + conv**, **Residual GroupNorm U-Net**, and **`EMA` weight checkpointing**. |
 | **PMC10690831 (2023)** — *Deep Learning Estimation of NH Soil Freeze-Thaw* | [PMC](https://pmc.ncbi.nlm.nih.gov/articles/PMC10690831/) | Contributed **20% 2D Spatial Dropout (`Dropout2d`) + L2 weight decay** in the U-Net decoder to stop station-pixel overfitting ("bullseyes"). |
+| **`pysheds/pysheds`** | [GitHub](https://github.com/pysheds/pysheds) | Used in `02_process_satellite_data.ipynb` for full-domain D8 pit-filling, depression-filling, flat resolution, and flow accumulation on the 90 m DEM to derive Topographic Wetness Index (`TWI`). |
+| **`scipy.signal.savgol_filter`** | [SciPy Docs](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.savgol_filter.html) | Used in `02_process_satellite_data.ipynb` (`window_length=11, polyorder=2`) for temporal smoothing of gap-filled 1 km `NDVI` and `EVI` from `MCD43A4`. |
 
 ---
 
@@ -72,6 +74,8 @@ This document converts your `references.txt` list into Markdown and maps each pe
 | **MODIS Daily NBAR (`MCD43A4` V6.1)** | [MCD43A4](https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MCD43A4) | 500 m 16-day BRDF-adjusted reflectance aggregated to 1 km `NDVI` and `EVI`. |
 | **POLARIS 30 m Soil Properties** — Chaney et al. (2019) | [GEE Community Catalog](https://gee-community-catalog.org/projects/polaris/) | Provides 0–5 cm `Sand %`, `Clay %`, `Bulk Density` (for `theta_sat`), and `Ksat` (log-transformed) aggregated to 1 km. |
 | **Copernicus GLO-30 DEM (30 m)** | [OpenTopography](https://portal.opentopography.org/raster?opentopoID=OTSDEM.032021.4326.3) | Provides `Elevation`, `Slope`, `Slope_std`, and `TWI` computed at 30 m prior to 1 km aggregation. |
+| **ERA5-Land Hourly (`ECMWF/ERA5_LAND/HOURLY`)** | [GEE Catalog](https://developers.google.com/earth-engine/datasets/catalog/ECMWF_ERA5_LAND_HOURLY) | Provides native ~11.1 km (`12:00 UTC`) `skin_temperature` and `snow_cover` bilinearly resampled to 1 km `EPSG:32614` for the Diffusion LST baseline and snow/freeze masking. |
+| **JRC Global Surface Water v1.4 (`JRC/GSW1_4/GlobalSurfaceWater`)** — Pekel et al. (2016) | [GEE Catalog](https://developers.google.com/earth-engine/datasets/catalog/JRC_GSW1_4_GlobalSurfaceWater) | Provides 30 m water `occurrence` thresholded at `> 80%` and aggregated to 1 km to mask Kaw, Keystone, Oologah, and Grand Lake across all static and dynamic layers. |
 
 ---
 
