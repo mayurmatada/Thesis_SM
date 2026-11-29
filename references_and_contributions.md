@@ -73,4 +73,13 @@ This document converts your `references.txt` list into Markdown and maps each pe
 | **POLARIS 30 m Soil Properties** — Chaney et al. (2019) | [GEE Community Catalog](https://gee-community-catalog.org/projects/polaris/) | Provides 0–5 cm `Sand %`, `Clay %`, `Bulk Density` (for `theta_sat`), and `Ksat` (log-transformed) aggregated to 1 km. |
 | **Copernicus GLO-30 DEM (30 m)** | [OpenTopography](https://portal.opentopography.org/raster?opentopoID=OTSDEM.032021.4326.3) | Provides `Elevation`, `Slope`, `Slope_std`, and `TWI` computed at 30 m prior to 1 km aggregation. |
 
-Manual Note: Add Mesonet data citation at some point
+---
+
+## 5. Oklahoma Mesonet Ground Soil Moisture & Calibration Citations
+
+| Dataset / Paper | Link / Citation | Role in Our Plan |
+| :--- | :--- | :--- |
+| **Oklahoma Mesonet MDF/MTS File Specification** | [Mesonet MDF/MTS Docs](https://www.mesonet.org/about/data-descriptions/mdf-mts-files) | Defines the 25 scraped MDF variables (`DATE`, `STID`, `STNM`, `TIME`, `RELH`, `TAIR`, `RAIN`, `PRES`, `SRAD`, `TSxx`, `TRxx`), UTC-to-Central Time conversion (`12:30` UTC), and missing-data sentinel codes (`-999` to `-994`). |
+| **Oklahoma Mesonet Station Metadata (`geoinfo.csv`)** | [Mesonet Site Descriptions](https://www.mesonet.org/about/mesonet-sites/site-location-variable-descriptions) | Provides station coordinates (`NLAT`, `ELON`, `ELEV`), climate division (`CDIV`), soil texture classes (`TEXT5/25/60`), and van Genuchten soil retention constants (`WCRxx`, `WCSxx`, `Axx`, `Nxx`). |
+| **Illston et al. (2008)** — *Mesoscale Monitoring of Soil Moisture across a Statewide Network* (J. Atmos. Oceanic Technol., 25(2):167–182) | [Mesonet PDF](https://www.mesonet.org/files/instruments/Illstonetal2008.pdf) (`doi:10.1175/2007JTECHA993.1`) | Defines the Campbell Scientific 229-L QA range (`1.0–4.1 °C`) and freeze (`TSxx ≥ 1.25 °C`) checks, the **Fractional Water Index (`FWI`)** equation, and the **van Genuchten (1980)** conversion from matric potential to **Volumetric Water Content (`VWC`)**. |
+| **Zhang et al. (2019)** — *Recalibration of Sensors in One of the World's Longest Running Automated Soil Moisture Monitoring Networks* (Soil Sci. Soc. Am. J., 83(4):1003–1011) | [Illston et al. Addendum](https://www.mesonet.org/files/instruments/Illstonetal2008.pdf) (`doi:10.2136/sssaj2018.12.0481`) | Provides the updated logistic calibration equation converting calibrated heat-pulse $\Delta T_{\text{ref}}$ (`TR05`, `TR25`, `TR60`) into **Soil Matric Potential (`MP`)** and **Water Tension (`WT`)**. |
