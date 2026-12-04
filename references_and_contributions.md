@@ -59,8 +59,8 @@ This document converts your `references.txt` list into Markdown and maps each pe
 | **arXiv:2610.16816 (Oct 2026)** — *Statistical Downscaling of Daily Precipitation from ERA5* | [arXiv](https://arxiv.org/html/2610.16816) | Contributed **domain margin padding with core-only loss**, **train-fold-strict standardization**, **`AdamW`**, **gradient clipping (`norm = 1.0`)**, and **cosine LR decay**. |
 | **`afahadabdullah/MERRA21C-ML`** | [GitHub](https://github.com/afahadabdullah/MERRA21C-ML) | Contributed **non-transposed (bilinear/nearest) upsampling + conv**, **Residual GroupNorm U-Net**, and **`EMA` weight checkpointing**. |
 | **PMC10690831 (2023)** — *Deep Learning Estimation of NH Soil Freeze-Thaw* | [PMC](https://pmc.ncbi.nlm.nih.gov/articles/PMC10690831/) | Contributed **20% 2D Spatial Dropout (`Dropout2d`) + L2 weight decay** in the U-Net decoder to stop station-pixel overfitting ("bullseyes"). |
-| **`pysheds/pysheds`** | [GitHub](https://github.com/pysheds/pysheds) | Used in `02_process_satellite_data.ipynb` for full-domain D8 pit-filling, depression-filling, flat resolution, and flow accumulation on the 90 m DEM to derive Topographic Wetness Index (`TWI`). |
-| **`scipy.signal.savgol_filter`** | [SciPy Docs](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.savgol_filter.html) | Used in `02_process_satellite_data.ipynb` (`window_length=11, polyorder=2`) for temporal smoothing of gap-filled 1 km `NDVI` and `EVI` from `MCD43A4`. |
+| **`pysheds/pysheds`** | [GitHub](https://github.com/pysheds/pysheds) | Used in [`02_process_satellite_data.ipynb`](notebooks/data_processing/02_process_satellite_data.ipynb) for full-domain D8 pit-filling, depression-filling, flat resolution, and flow accumulation on the 90 m DEM to derive Topographic Wetness Index (`TWI`). |
+| **`scipy.signal.savgol_filter`** | [SciPy Docs](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.savgol_filter.html) | Used in [`02_process_satellite_data.ipynb`](notebooks/data_processing/02_process_satellite_data.ipynb) (`window_length=11, polyorder=2`) for temporal smoothing of gap-filled 1 km `NDVI` and `EVI` from `MCD43A4`. |
 
 ---
 
