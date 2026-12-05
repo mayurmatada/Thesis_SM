@@ -23,41 +23,42 @@ This checklist turns the locked design decisions from [`Plan.md`](./Plan.md) int
 
 ---
 
-## Phase 0 — Gate A: Freeze Non-Destructive v2 Step 4B Data Contract
+## Phase 0 — Gate A: Freeze Downscaling Data Contract
 
-> **Safety Rule:** Never overwrite or delete existing files in `Data/Oklahoma/Compiled/` (`dynamic_base.dat`, `lst_recon_4a.dat`, `scalers_4a.json`, `scalers_4b.json`, `ground_ismn_train.dat`, `metadata.json`). Write all Gate A outputs with explicit `_v2` suffixes.
+> **Safety Rule:** Never overwrite or delete existing Step 4A / base files in `Data/Oklahoma/Compiled/` (`dynamic_base.dat`, `lst_recon_4a.dat`, `scalers_4a.json`, `static_1km.npy`, `spatial_folds.npy`, `metadata.json`). Write all prepared downscaling outputs under `Data/Oklahoma/Compiled/downscale/`.
 
 ### 0.1 Verify SMAP L4 Timestamps & Ground-Target Alignment Policy
-- [ ] Write a small diagnostic CLI command `thesis-sm audit-timestamps --config configs/oklahoma.yaml` (in `src/thesis_sm/data/audit.py`) that:
-  - [ ] Inspects band descriptions across all `Data/Oklahoma/Satellite/Raw/SMAP_L4_smap_l4_*.tif` files (`2015–2025`) to verify exact UTC timestamps (confirming `13:30 UTC`, i.e., `SPL4SMGP` V8's `12:00–15:00 UTC` 3-hour time-averaged window) and checks for any days with 0 or >1 exported frames.
-  - [ ] Reads `Data/Oklahoma/Ground_SM/ISMN_ground_data.parquet` and `Data/Oklahoma/Ground_SM/mesonet_soil_moisture_derived.parquet` (filtering to `Mesonet`, `ARM`, `USCRN`, `SOILSCAPE` 0–5 cm, excluding `PBO_H2O`, `COSMOS`, and dead `SOILSCAPE` nodes).
-  - [ ] Compares two target-matching rules over the verified SMAP interval (`12:00–15:00 UTC`, center `13:30 UTC`):
-    1. `nearest` to verified SMAP center (`13:30 UTC`, with max tolerance e.g. ±90 min), vs.
+- [x] Write a small diagnostic CLI command `thesis-sm audit-timestamps --config configs/oklahoma.yaml` (in `src/thesis_sm/data/audit.py`) that:
+  - [x] Inspects band descriptions across all `Data/Oklahoma/Satellite/Raw/SMAP_L4_smap_l4_*.tif` files (`2015–2025`) to verify exact UTC timestamps (confirming `13:30 UTC`, i.e., `SPL4SMGP` V8's `12:00–15:00 UTC` 3-hour time-averaged window) and checks for any days with 0 or >1 exported frames.
+  - [x] Reads `Data/Oklahoma/Ground_SM/ISMN_ground_data.parquet` and `Data/Oklahoma/Ground_SM/mesonet_soil_moisture_derived.parquet` (filtering to `Mesonet`, `ARM`, `USCRN`, `SOILSCAPE` 0–5 cm, excluding `PBO_H2O`, `COSMOS`, and dead `SOILSCAPE` nodes).
+  - [x] Compares two target-matching rules over the verified SMAP interval (`12:00–15:00 UTC`, center `13:30 UTC`):
+    1. `nearest` to verified SMAP center (`13:30 UTC`, with max tolerance ±90 min), vs.
     2. `window_mean` of all QA-passing observations inside `[12:00, 15:00]` UTC.
-  - [ ] Prints and saves a JSON/Markdown diagnostic report (`Outputs/Step4B/gate_a_timestamp_audit.json`) showing valid pixel-days per network, time-offset quantiles (`P5/P50/P95`), and missing-day differences between the two policies.
-- [ ] **Decision Gate (Pre-Modeling):** Inspect `gate_a_timestamp_audit.json` and lock `target_utc_time`, `overpass_window_utc`, and `ismn_match_policy` (`nearest` vs `window_mean`) in `configs/oklahoma_v2.yaml` *before* any model training or evaluation.
+  - [x] Prints and saves a JSON/Markdown diagnostic report (`Outputs/downscale/timestamp_audit.json`) showing valid pixel-days per network, time-offset quantiles (`P5/P50/P95`), and missing-day differences between the two policies.
+- [x] **Decision Gate (Pre-Modeling):** Inspect `timestamp_audit.json` and lock `target_utc_time`, `overpass_window_utc`, and `ismn_match_policy` (`window_mean`) in `configs/oklahoma.yaml` *before* any model training or evaluation.
 
-### 0.2 Build Versioned v2 Ground Targets & Fold-Strict Scalers
-- [ ] Add `configs/oklahoma_v2.yaml` inheriting Oklahoma grid/dates with:
-  - [ ] Verified `time.target_utc_time`, `time.overpass_window_utc`, and `time.ismn_match_policy`.
-  - [ ] `ground.primary_networks: [ARM, USCRN, SOILSCAPE, Mesonet]` (pooling Mesonet with identical timestamp/window alignment before daily cell averaging).
-  - [ ] `ground.excluded_networks: [PBO_H2O, COSMOS]`.
-  - [ ] `compile.log_static_channels: []` (fixing the legacy `ksat_0_5` double-log clipping bug).
-  - [ ] `step_4b_dyn` using `NDVI_smooth` and `EVI_smooth` (0 land NaNs).
-- [ ] Implement `thesis-sm build-4b-v2 --config configs/oklahoma_v2.yaml` (non-destructive) to generate:
-  - [ ] `Data/Oklahoma/Compiled/ground_train_v2.dat` — `(3929, 167, 278)` `float32` memmap of daily unfrozen (`soil_temp_c >= 1.5°C`), snow-free (`swe == 0`, `snow_cover == 0`), QA-passing, cell-averaged 5 cm targets across `Mesonet + ARM + USCRN + SOILSCAPE` (`NaN` elsewhere; zero ML imputation).
-  - [ ] `Data/Oklahoma/Compiled/ground_station_obs_v2.parquet` — per-station-day table `(time_idx, date, row, col, fold, network, station_id, sensor, soil_moisture, soil_temp_c, minutes_from_target)` for exact per-network / per-station / `PSD1` / `PSD2` evaluation.
-  - [ ] `Data/Oklahoma/Compiled/scalers_4b_v2.json` — fold-strict `mean`/`std` for folds `0..4` over the 30 v2 bands (`log1p` on `prcp`, `prcp_lag1`, `API_7d`, `API_14d`, `API_30d`, `days_since_rain`; **no log transform on `ksat_0_5`**; `lst_imputed_mask` kept unnormalized `mean=0.0, std=1.0`).
-  - [ ] `Data/Oklahoma/Compiled/metadata_4b_v2.json` — channel manifest, timestamps, contract version (`4b_v2_retrospective`), and per-fold / per-network sample counts.
+### 0.2 Build Canonical Downscaling Ground Targets & Fold-Strict Scalers
+- [x] Update `configs/oklahoma.yaml` with:
+  - [x] Verified `time.target_utc_time` (`"13:30"`), `time.overpass_window_utc` (`["12:00", "15:00"]`), and `time.ismn_match_policy` (`window_mean`).
+  - [x] `ground.primary_networks: [ARM, USCRN, SOILSCAPE, Mesonet]` (pooling Mesonet with identical timestamp/window alignment before daily cell averaging).
+  - [x] `ground.excluded_networks: [PBO_H2O, COSMOS]`.
+  - [x] `compile.log_static_channels: []` (fixing the legacy `ksat_0_5` double-log clipping bug).
+  - [x] `step_4b_dyn` using `NDVI_smooth` and `EVI_smooth` (0 land NaNs).
+- [x] Implement `thesis-sm prepare-downscale --config configs/oklahoma.yaml` (in `src/thesis_sm/data/downscale_dataset.py`, non-destructive) to generate under `Data/Oklahoma/Compiled/downscale/`:
+  - [x] `Data/Oklahoma/Compiled/downscale/valid_land_mask.npy` — `(167, 278)` `bool` mask excluding permanent water and 128 static border/shoreline NaN pixels.
+  - [x] `Data/Oklahoma/Compiled/downscale/ground_train.dat` — `(3929, 167, 278)` `float32` memmap of daily unfrozen (`soil_temp_c >= 1.5°C`), snow-free (`swe == 0`, `snow_cover == 0`), QA-passing, cell-averaged 5 cm targets across `Mesonet + ARM + USCRN + SOILSCAPE` (`NaN` elsewhere; zero ML imputation).
+  - [x] `Data/Oklahoma/Compiled/downscale/ground_station_obs.parquet` — per-station-day table `(time_idx, date, row, col, fold, network, station_id, sensor, soil_moisture, soil_temp_c, minutes_from_target)` for exact per-network / per-station / `PSD1` / `PSD2` evaluation.
+  - [x] `Data/Oklahoma/Compiled/downscale/scalers.json` — fold-strict `mean`/`std` for folds `0..4` over the 30 bands (`log1p` on `prcp`, `prcp_lag1`, `API_7d`, `API_14d`, `API_30d`, `days_since_rain`; **no log transform on `ksat_0_5`**; `lst_imputed_mask` kept unnormalized `mean=0.0, std=1.0`).
+  - [x] `Data/Oklahoma/Compiled/downscale/metadata.json` — channel manifest, timestamps, contract version (`downscale_retrospective`), and per-fold / per-network sample counts.
 
 ### 0.3 Gate A Verification Checks
-- [ ] Run automated verification (`thesis-sm verify-4b-v2 --config configs/oklahoma_v2.yaml`) asserting:
-  - [ ] All 30 Step 4B input channels (`17` dyn + `5` Step 4A LST + `8` static) have **0 `NaN`/Inf on land pixels** across all `3,929` days.
-  - [ ] `ksat_0_5` scaler mean/std in `scalers_4b_v2.json` reflects raw POLARIS `log10(cm/hr)` distribution (no `-13.8` clipping artifact).
-  - [ ] Zero `PBO_H2O` or `COSMOS` records appear in `ground_train_v2.dat` or `ground_station_obs_v2.parquet`.
-  - [ ] Every outer spatial fold (`0..4`) has verified station & pixel-day counts printed per network (`Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`), and no station appears in more than one fold.
-  - [ ] Zero water pixels (`water_mask_1km == 1`) contain ground targets or enter fold scalers.
-  - [ ] Existing legacy files in `Data/Oklahoma/Compiled/` are byte-for-byte untouched.
+- [x] Run automated verification (`thesis-sm verify-downscale --config configs/oklahoma.yaml`) asserting:
+  - [x] All 30 downscaling input channels (`17` dyn + `5` Step 4A LST + `8` static) have **0 `NaN`/Inf on valid land pixels** across all `3,929` days (`dSMAP_1d` verified for `t >= 1`).
+  - [x] `ksat_0_5` scaler mean/std in `scalers.json` reflects raw POLARIS `log10(cm/hr)` distribution (no `-13.8` clipping artifact).
+  - [x] Zero `PBO_H2O` or `COSMOS` records appear in `ground_train.dat` or `ground_station_obs.parquet`.
+  - [x] Every outer spatial fold (`0..4`) has verified station & pixel-day counts printed per network (`Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`), and no station appears in more than one fold.
+  - [x] Zero water pixels (`water_mask_1km == 1`) contain ground targets or enter fold scalers.
+  - [x] Existing base/legacy files in `Data/Oklahoma/Compiled/` are byte-for-byte untouched.
 
 ---
 
