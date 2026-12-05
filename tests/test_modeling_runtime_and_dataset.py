@@ -388,8 +388,10 @@ class TestModelingConfigRuntimeAndDataset(unittest.TestCase):
 
     def test_phase1_cli_parsers_and_unimplemented_training_drivers(self) -> None:
         parser = build_parser()
-        a1 = parser.parse_args(["train-stage1-lgbm", "--config", "c.yaml", "--fold", "0", "--smoke-test"])
-        self.assertEqual((a1.command, a1.fold, a1.smoke_test), ("train-stage1-lgbm", 0, True))
+        a0 = parser.parse_args(["eval-smap-baseline", "--config", "c.yaml", "--overwrite"])
+        self.assertEqual((a0.command, a0.overwrite), ("eval-smap-baseline", True))
+        a1 = parser.parse_args(["train-stage1-lgbm", "--config", "c.yaml", "--fold", "0", "--smoke-test", "--n-jobs", "2", "--skip-maps"])
+        self.assertEqual((a1.command, a1.fold, a1.smoke_test, a1.n_jobs, a1.skip_maps), ("train-stage1-lgbm", 0, True, 2, True))
         a2 = parser.parse_args(["train-stage1-unet", "--config", "c.yaml", "--fold", "1", "--no-compile", "--resume"])
         self.assertEqual((a2.command, a2.fold, a2.no_compile, a2.resume), ("train-stage1-unet", 1, True, True))
         a3 = parser.parse_args(["train-stage2-unet", "--config", "c.yaml", "--fold", "0", "--mode", "inner_sweep"])
@@ -398,7 +400,6 @@ class TestModelingConfigRuntimeAndDataset(unittest.TestCase):
         self.assertEqual(a4.command, "eval-4b")
 
         for argv in (
-            ["train-stage1-lgbm", "--config", "c.yaml"],
             ["train-stage1-unet", "--config", "c.yaml", "--fold", "0"],
             ["train-stage2-unet", "--config", "c.yaml", "--fold", "0"],
         ):
