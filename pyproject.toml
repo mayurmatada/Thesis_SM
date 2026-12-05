@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "thesis-sm"
+version = "0.1.0"
+description = "Config-driven SMAP 9 km to 1 km soil moisture downscaling data pipeline"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "earthengine-api",
+    "netCDF4",
+    "numpy",
+    "pandas",
+    "polars",
+    "pyarrow",
+    "pydantic>=2.0",
+    "pyproj",
+    "pysheds",
+    "PyYAML",
+    "rasterio",
+    "scipy",
+    "tqdm",
+    "xarray",
+]
+
+[project.scripts]
+thesis-sm = "thesis_sm.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

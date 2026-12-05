@@ -1,0 +1,88 @@
+# Northern Oklahoma baseline configuration (matches existing Data/Oklahoma/Compiled/ artifacts)
+
+region:
+  name: Oklahoma
+  task_prefix: OK
+  bbox: [-98.8, 35.8, -95.7, 37.3]  # [west, south, east, north]
+  crs: "EPSG:32614"
+  resolution_m: 1000.0
+  grid_shape: [167, 278]
+  unet_pad_multiple: 16
+
+time:
+  start_date: "2015-03-31"
+  end_date: "2025-12-31"
+  target_utc_time: "12:30"
+  overpass_window_utc: ["10:30", "13:30"]
+  ismn_match_policy: nearest
+
+gee:
+  project_id: thesis-downscale
+  drive_folder: Oklahoma_Satellite_Raw
+  rclone_remote: gdrive
+  max_pixels: 1e13
+
+datasets:
+  enabled:
+    - POLARIS
+    - DEM_GLO30
+    - JRC_Water
+    - SMAP_L4
+    - ERA5_Land
+    - Daymet_V4
+    - MODIS_MOD11A1
+    - MODIS_MYD11A1
+    - MODIS_MCD43A4
+  extra_sources: []
+
+ground:
+  primary_networks: [ARM, USCRN, PBO_H2O, SOILSCAPE]
+  cosmos_networks: [COSMOS]
+  excluded_networks: []
+  dead_stations:
+    SOILSCAPE: [node104, node109, node110, node113]
+  surface_max_depth_from_m: 0.05
+  surface_max_depth_to_m: 0.10
+  frozen_temp_thresh_c: 1.5
+  sm_valid_range: [0.0, 0.70]
+  extra_holdouts:
+    - name: mesonet
+      kind: oklahoma_mesonet
+      raw_parquet: Data/Oklahoma/Ground_SM/Mesonet/parquet/mesonet_all.parquet
+      geoinfo_csv: Data/Oklahoma/Ground_SM/Mesonet/geoinfo.csv
+      derived_parquet: Data/Oklahoma/Ground_SM/mesonet_soil_moisture_derived.parquet
+      dataset_role: mesonet_unseen_holdout
+      optional: true
+
+processing:
+  batch_size: 16
+  nbar_batch_size: 24
+  strip_count: 8
+  dem_strip_count: 10
+  strip_pad: 64
+  water_occurrence_thresh: 80.0
+  water_frac_thresh: 0.5
+  nbar_max_gap: 15
+  savgol_window: 11
+  savgol_polyorder: 2
+  nbar_causal: false
+  gdal_cache_mb: 256
+  gdal_num_threads: 4
+  overwrite: false
+
+compile:
+  block_size_km: 40
+  n_folds: 5
+  fold_seed: 42
+  chunk_t: 256
+  log1p_channels:
+    - prcp
+    - prcp_lag1
+    - API_7d
+    - API_14d
+    - API_30d
+    - days_since_rain
+  # NOTE: Existing Oklahoma scalers_4a.json / scalers_4b.json were generated when ksat_0_5 was
+  # listed in log_static_channels, even though POLARIS ksat_0_5 is already in log10(cm/hr).
+  # Keep [] for new regions/rebuilds (or set [ksat_0_5] only if matching legacy scalers exactly).
+  log_static_channels: []

@@ -1,0 +1,176 @@
+"""Unified CLI for config-driven satellite export, processing, ground compilation, and verification."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Sequence
+
+from thesis_sm.config import load_config
+from thesis_sm.data.compile_dataset import compile_all, verify_compiled_dataset
+from thesis_sm.data.gee_export import export_all, summarize_tasks, sync_drive
+from thesis_sm.data.ground_compile import compile_total_ground
+from thesis_sm.data.ground_ismn import compile_ismn_to_parquet
+from thesis_sm.data.process_satellite import process_all_satellite
+from thesis_sm.data.registry import get_active_sources
+from thesis_sm.grid import MasterGrid
+
+
+def _cmd_info(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    grid = MasterGrid.from_config(cfg)
+    h_pad, w_pad = grid.padded_shape(cfg.region.unet_pad_multiple)
+    sources = get_active_sources(cfg)
+    print(f"Region          : {cfg.region.name} (prefix={cfg.region.resolved_task_prefix()})")
+    print(f"BBox (WGS84)    : {cfg.region.bbox}")
+    print(f"CRS / Grid      : {grid.crs} | {grid.height} x {grid.width} @ {grid.resolution_m:.0f} m (pad -> {h_pad} x {w_pad})")
+    print(f"Origin          : ({grid.origin_x:.1f}, {grid.origin_y:.1f})")
+    print(f"Study Window    : {cfg.time.start_date} -> {cfg.time.end_date} ({len(cfg.time.years())} years)")
+    print(f"ISMN Matching   : {cfg.time.ismn_match_policy} @ {cfg.time.target_utc_time} UTC")
+    print(f"Active Datasets : {[s.name for s in sources]}")
+    print(f"GEE Project     : {cfg.gee.resolved_project_id()} | Drive folder: {cfg.drive_folder}")
+    print(f"ISMN Raw Dir    : {cfg.ismn_raw_dir} (exists={cfg.ismn_raw_dir.exists()})")
+    print(f"Compiled Dir    : {cfg.compiled_dir} (exists={cfg.compiled_dir.exists()})")
+    if cfg.compiled_dir.exists():
+        for fname in (
+            "static_1km.npy",
+            "spatial_folds.npy",
+            "dynamic_base.dat",
+            "lst_recon_4a.dat",
+            "ground_ismn_train.dat",
+            "metadata.json",
+            "scalers_4a.json",
+            "scalers_4b.json",
+        ):
+            p = cfg.compiled_dir / fname
+            print(f"  - {fname:<24s}: {'present' if p.exists() else 'missing'}")
+
+
+def _cmd_export_gee(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    export_all(cfg, datasets=args.datasets, dry_run=args.dry_run, authenticate=args.authenticate)
+
+
+def _cmd_status_gee(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    res = summarize_tasks(cfg, limit=args.limit, authenticate=args.authenticate)
+    print("Recent task states:", res["counts"])
+    if res["failed"]:
+        print("\nFailed tasks:")
+        for item in res["failed"][:10]:
+            print(f" - {item['description']} -> {item['error']}")
+
+
+def _cmd_sync_drive(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    sync_drive(cfg, method=args.method, credentials_json=args.credentials)
+
+
+def _cmd_process_satellite(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    process_all_satellite(cfg, datasets=args.datasets, overwrite=args.overwrite)
+
+
+def _cmd_compile_ismn(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    compile_ismn_to_parquet(cfg, overwrite=args.overwrite)
+
+
+def _cmd_compile_ground(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    compile_total_ground(cfg, overwrite=args.overwrite)
+
+
+def _cmd_compile_dataset(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    compile_all(cfg, overwrite=args.overwrite, recompute_scalers_4b=args.recompute_scalers_4b)
+
+
+def _cmd_verify(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    verify_compiled_dataset(cfg, check_4b=args.check_4b)
+
+
+def _cmd_run_local(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    ow = args.overwrite
+    process_all_satellite(cfg, overwrite=ow)
+    compile_ismn_to_parquet(cfg, overwrite=ow)
+    compile_total_ground(cfg, overwrite=ow)
+    compile_all(cfg, overwrite=ow)
+    verify_compiled_dataset(cfg, check_4b=False)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="thesis-sm", description="Config-driven SMAP downscaling data pipeline")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_cfg(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--config", type=Path, required=True, help="Path to region YAML config")
+
+    p_info = sub.add_parser("info", help="Print resolved grid, dates, datasets, and file status")
+    add_cfg(p_info)
+    p_info.set_defaults(func=_cmd_info)
+
+    p_exp = sub.add_parser("export-gee", help="Submit resumable GEE export tasks (or preview with --dry-run)")
+    add_cfg(p_exp)
+    p_exp.add_argument("--datasets", nargs="+", default=None, help="Subset of dataset names to export")
+    p_exp.add_argument("--dry-run", action="store_true", help="Print planned tasks without contacting GEE")
+    p_exp.add_argument("--authenticate", action="store_true", help="Run notebook GEE auth if uninitialized")
+    p_exp.set_defaults(func=_cmd_export_gee)
+
+    p_st = sub.add_parser("status-gee", help="Summarize recent GEE batch tasks")
+    add_cfg(p_st)
+    p_st.add_argument("--limit", type=int, default=120)
+    p_st.add_argument("--authenticate", action="store_true")
+    p_st.set_defaults(func=_cmd_status_gee)
+
+    p_sync = sub.add_parser("sync-drive", help="Download GEE Drive exports to Raw/ via rclone or Drive API")
+    add_cfg(p_sync)
+    p_sync.add_argument("--method", choices=["rclone", "api"], default="rclone")
+    p_sync.add_argument("--credentials", type=Path, default=None, help="OAuth client credentials.json for --method api")
+    p_sync.set_defaults(func=_cmd_sync_drive)
+
+    p_proc = sub.add_parser("process-satellite", help="Reproject Raw GeoTIFFs -> Processed NetCDFs & Static TIFs")
+    add_cfg(p_proc)
+    p_proc.add_argument("--datasets", nargs="+", default=None)
+    p_proc.add_argument("--overwrite", action="store_true")
+    p_proc.set_defaults(func=_cmd_process_satellite)
+
+    p_ismn = sub.add_parser("compile-ismn", help="Scan ISMN .stm files -> ISMN_ground_data.parquet")
+    add_cfg(p_ismn)
+    p_ismn.add_argument("--overwrite", action="store_true")
+    p_ismn.set_defaults(func=_cmd_compile_ismn)
+
+    p_grd = sub.add_parser("compile-ground", help="Compile ISMN (+ optional holdouts) -> Total_ground.parquet")
+    add_cfg(p_grd)
+    p_grd.add_argument("--overwrite", action="store_true")
+    p_grd.set_defaults(func=_cmd_compile_ground)
+
+    p_cmp = sub.add_parser("compile-dataset", help="Compile NetCDFs + ground targets -> Compiled memmaps & scalers")
+    add_cfg(p_cmp)
+    p_cmp.add_argument("--overwrite", action="store_true")
+    p_cmp.add_argument("--recompute-scalers-4b", action="store_true")
+    p_cmp.set_defaults(func=_cmd_compile_dataset)
+
+    p_run = sub.add_parser("run-local", help="Run full local pipeline: satellite -> ISMN -> ground -> compile -> verify")
+    add_cfg(p_run)
+    p_run.add_argument("--overwrite", action="store_true")
+    p_run.set_defaults(func=_cmd_run_local)
+
+    p_ver = sub.add_parser("verify", help="Run read-only integrity checks on Compiled/ artifacts")
+    add_cfg(p_ver)
+    p_ver.add_argument("--check-4b", action="store_true", help="Also verify Step 4A lst_recon_4a.dat & scalers_4b.json")
+    p_ver.set_defaults(func=_cmd_verify)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

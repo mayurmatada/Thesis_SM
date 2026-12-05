@@ -1,0 +1,85 @@
+# Template region configuration for spinning up a new study domain or date window.
+# 1. Copy this file (e.g., configs/kansas.yaml) and update `region` and `time`.
+# 2. Place ISMN `.stm` files inside `Data/<region.name>/Ground_SM/ISMN/`.
+# 3. Run:
+#      thesis-sm export-gee --config configs/kansas.yaml --dry-run
+#      thesis-sm export-gee --config configs/kansas.yaml
+#      thesis-sm sync-drive --config configs/kansas.yaml
+#      thesis-sm run-local --config configs/kansas.yaml
+
+region:
+  name: Kansas_Example
+  # Optional short prefix for GEE task descriptions (auto-derived if omitted)
+  task_prefix: null
+  # [west, south, east, north] in WGS84 decimal degrees
+  bbox: [-99.5, 37.5, -96.5, 39.0]
+  # "auto" automatically chooses the center UTM zone (EPSG:326xx / EPSG:327xx)
+  crs: auto
+  resolution_m: 1000.0
+  # null automatically computes [height, width] from bbox + resolution_m
+  grid_shape: null
+  unet_pad_multiple: 16
+
+time:
+  start_date: "2018-01-01"
+  end_date: "2024-12-31"
+  target_utc_time: "12:30"
+  overpass_window_utc: ["10:30", "13:30"]
+  # "nearest" (closest to target_utc_time) or "window_mean" (mean inside overpass_window_utc)
+  ismn_match_policy: nearest
+
+gee:
+  # Leave null to use GEE_PROJECT_ID env var or your default WSL earthengine project
+  project_id: thesis-downscale
+  drive_folder: null  # defaults to <region.name>_Satellite_Raw
+  rclone_remote: gdrive
+  max_pixels: 1e13
+
+datasets:
+  enabled:
+    - POLARIS
+    - DEM_GLO30
+    - JRC_Water
+    - SMAP_L4
+    - ERA5_Land
+    - Daymet_V4
+    - MODIS_MOD11A1
+    - MODIS_MYD11A1
+    - MODIS_MCD43A4
+  # Example: add a new GEE dataset cleanly without modifying Python source
+  extra_sources: []
+  # extra_sources:
+  #   - name: ERA5_Precip
+  #     kind: dynamic
+  #     gee_collection: ECMWF/ERA5_LAND/HOURLY
+  #     bands: [total_precipitation_hourly]
+  #     scale: 11132
+  #     dtype: float32
+  #     batching: yearly
+  #     hour_range: [12, 12]
+  #     resampling: bilinear
+  #     compile_into_base: true
+
+ground:
+  # "auto" includes every ISMN network found in .stm files except cosmos_networks & excluded_networks
+  primary_networks: auto
+  cosmos_networks: [COSMOS]
+  excluded_networks: []
+  dead_stations: {}
+  surface_max_depth_from_m: 0.05
+  surface_max_depth_to_m: 0.10
+  frozen_temp_thresh_c: 1.5
+  sm_valid_range: [0.0, 0.70]
+  # No Mesonet or external holdout required for a new region
+  extra_holdouts: []
+
+processing:
+  nbar_causal: false  # Set true for strictly past-only vegetation smoothing
+  overwrite: false
+
+compile:
+  block_size_km: 40
+  n_folds: 5
+  fold_seed: 42
+  chunk_t: 256
+  log_static_channels: []
