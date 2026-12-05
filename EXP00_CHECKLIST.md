@@ -108,20 +108,20 @@ This checklist turns the locked design decisions from [`Plan.md`](./Plan.md) int
 ## Phase 2 — Mandatory Baselines & Stage 1 Fold-Strict LightGBM Proxy
 
 ### 2.1 Raw 9 km SMAP L4 Baseline
-- [ ] Evaluate bilinearly resampled `sm_surface` directly against `ground_station_obs_v2.parquet` on all 5 outer spatial folds (`0..4`).
-- [ ] Save `Outputs/Step4B/baselines/smap_raw_5fold_metrics.json` and `smap_raw_station_preds.parquet`.
+- [x] Evaluate bilinearly resampled `sm_surface` directly against `ground_station_obs.parquet` on all 5 outer spatial folds (`0..4`).
+- [x] Save `Outputs/Step4B/baselines/smap_raw_5fold_metrics.json` and `smap_raw_station_preds.parquet`.
 
 ### 2.2 Fold-Strict Stage 1 LightGBM Proxy (5 Folds)
-- [ ] Implement `src/thesis_sm/modeling/stage1_lgbm.py`:
-  - [ ] Aggregate the 28 non-SMAP bands (15 dynamic + 5 Step 4A LST + 8 static) and `sm_surface` via the masked `9 × 9` km operator (keeping only 9 km blocks with ≥50% valid land pixels and assigning each 9 km block to its majority spatial fold).
-  - [ ] For each outer fold `k ∈ {0..4}`:
-    - [ ] Train LightGBM strictly on 9 km blocks with `fold != k` (tune conservative regularization `max_depth ∈ {6, 8}`, `min_child_samples ∈ {50, 100, 200}`, `num_leaves`, `colsample_bytree=0.8` once on Fold 0's inner 9 km spatial block validation Fold `1`, then lock across folds).
-    - [ ] Predict at 1 km for all `3,929` days → `theta_proxy_1km`.
-    - [ ] Apply exact 9 km residual correction: $\Delta\theta_{\text{LGBM}} = \theta_{\text{proxy},1\text{km}} - \overline{\theta_{\text{proxy}}}_{9\text{km}}$ (so $\theta_{\text{LGBM,corr}} = \theta_{\text{SMAP\_L4}} + \Delta\theta_{\text{LGBM}}$ conserves 9 km SMAP mean identically).
-    - [ ] Cache `Data/Oklahoma/Compiled/proxies_v2/lgbm_delta_fold_{k}.dat` (`(3929, 167, 278)` `float16` or `float32`, ~0.36–0.73 GB/fold; water = `NaN`).
-  - [ ] Save fold LightGBM models + feature importances to `Outputs/Step4B/stage1_lgbm/`.
-- [ ] Score **Stage 1 LightGBM (residual-corrected)** on exact 5-fold CV splits against `ground_station_obs_v2.parquet` and save `Outputs/Step4B/baselines/stage1_lgbm_5fold_metrics.json`.
-- [ ] **Sanity Check:** Verify 9 km re-aggregation RMSE of $\theta_{\text{LGBM,corr}}$ vs `sm_surface` is `~0.000` and inspect 1 km proxy visual maps (no blocky staircasing artifacts or reservoir edge blowups).
+- [x] Implement `src/thesis_sm/modeling/stage1_lgbm.py`:
+  - [x] Aggregate the 28 non-SMAP bands (15 dynamic + 5 Step 4A LST + 8 static) and `sm_surface` via the masked `9 × 9` km operator (keeping only 9 km blocks with ≥50% valid land pixels and assigning each 9 km block to its majority spatial fold).
+  - [x] For each outer fold `k ∈ {0..4}`:
+    - [x] Train LightGBM strictly on 9 km blocks with `fold != k` (tune conservative regularization `max_depth ∈ {6, 8}`, `min_child_samples ∈ {50, 100, 200}`, `num_leaves`, `colsample_bytree=0.8` once on Fold 0's inner 9 km spatial block validation Fold `1`, then lock across folds).
+    - [x] Predict at 1 km for all `3,929` days → `theta_proxy_1km`.
+    - [x] Apply exact 9 km residual correction: $\Delta\theta_{\text{LGBM}} = \theta_{\text{proxy},1\text{km}} - \overline{\theta_{\text{proxy}}}_{9\text{km}}$ (so $\theta_{\text{LGBM,corr}} = \theta_{\text{SMAP\_L4}} + \Delta\theta_{\text{LGBM}}$ conserves 9 km SMAP mean identically).
+    - [x] Cache `Data/Oklahoma/Compiled/downscale/proxies/lgbm_delta_fold_{k}.dat` (`(3929, 167, 278)` `float32`, ~0.73 GB/fold; water = `NaN`).
+  - [x] Save fold LightGBM models + feature importances to `Outputs/Step4B/stage1_lgbm/`.
+- [x] Score **Stage 1 LightGBM (residual-corrected)** on exact 5-fold CV splits against `ground_station_obs.parquet` and save `Outputs/Step4B/baselines/stage1_lgbm_5fold_metrics.json`.
+- [x] **Sanity Check:** Verify 9 km re-aggregation RMSE of $\theta_{\text{LGBM,corr}}$ vs `sm_surface` is `~0.000` (`1.08e-08`) and inspect 1 km proxy visual maps (no blocky staircasing artifacts or reservoir edge blowups).
 
 ---
 
