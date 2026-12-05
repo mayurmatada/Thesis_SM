@@ -120,6 +120,30 @@ def _cmd_verify_downscale(args: argparse.Namespace) -> None:
     verify_downscale_dataset(cfg, show_progress=not args.no_progress)
 
 
+def _cmd_train_stage1_lgbm(args: argparse.Namespace) -> None:
+    raise NotImplementedError(
+        "train-stage1-lgbm driver will be implemented in Phase 2 (src/thesis_sm/modeling/stage1_lgbm.py)."
+    )
+
+
+def _cmd_train_stage1_unet(args: argparse.Namespace) -> None:
+    raise NotImplementedError(
+        "train-stage1-unet driver will be implemented in Phase 3 (src/thesis_sm/modeling/train_stage1.py)."
+    )
+
+
+def _cmd_train_stage2_unet(args: argparse.Namespace) -> None:
+    raise NotImplementedError(
+        "train-stage2-unet driver will be implemented in Phase 4 (src/thesis_sm/modeling/train_stage2.py)."
+    )
+
+
+def _cmd_eval_4b(args: argparse.Namespace) -> None:
+    from thesis_sm.eval.diagnostics import run_eval_4b
+
+    run_eval_4b(run_dir=args.run_dir, config_path=args.config, output_json=args.output)
+
+
 def _cmd_run_local(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     ow = args.overwrite
@@ -214,6 +238,53 @@ def build_parser() -> argparse.ArgumentParser:
     add_cfg(p_vds)
     p_vds.add_argument("--no-progress", action="store_true", help="Disable tqdm progress bars")
     p_vds.set_defaults(func=_cmd_verify_downscale)
+
+    p_s1_lgbm = sub.add_parser(
+        "train-stage1-lgbm",
+        help="Train fold-strict Stage 1 LightGBM 9 km -> 1 km residual proxy",
+    )
+    add_cfg(p_s1_lgbm)
+    p_s1_lgbm.add_argument("--fold", type=int, default=None, help="Optional single outer fold (0..4)")
+    p_s1_lgbm.add_argument("--smoke-test", action="store_true", help="Run a fast synthetic/subset smoke pass")
+    p_s1_lgbm.add_argument("--overwrite", action="store_true")
+    p_s1_lgbm.set_defaults(func=_cmd_train_stage1_lgbm)
+
+    p_s1_unet = sub.add_parser(
+        "train-stage1-unet",
+        help="Run Stage 1 dense proxy U-Net pretraining for one outer fold",
+    )
+    add_cfg(p_s1_unet)
+    p_s1_unet.add_argument("--fold", type=int, required=True, help="Outer spatial CV fold (0..4)")
+    p_s1_unet.add_argument("--smoke-test", action="store_true", help="Run a fast VRAM/loss smoke test")
+    p_s1_unet.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
+    p_s1_unet.add_argument("--resume", action="store_true", help="Resume from last.pt if present")
+    p_s1_unet.set_defaults(func=_cmd_train_stage1_unet)
+
+    p_s2_unet = sub.add_parser(
+        "train-stage2-unet",
+        help="Run Stage 2 sparse ground fine-tuning (inner_val, inner_sweep, or refit)",
+    )
+    add_cfg(p_s2_unet)
+    p_s2_unet.add_argument("--fold", type=int, required=True, help="Outer spatial CV fold (0..4)")
+    p_s2_unet.add_argument(
+        "--mode",
+        choices=["inner_val", "inner_sweep", "refit"],
+        default="refit",
+        help="Stage 2 mode: inner validation, 9-config inner sweep, or full 4-fold outer refit",
+    )
+    p_s2_unet.add_argument("--smoke-test", action="store_true", help="Run a fast VRAM/loss smoke test")
+    p_s2_unet.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
+    p_s2_unet.add_argument("--resume", action="store_true", help="Resume from last.pt if present")
+    p_s2_unet.set_defaults(func=_cmd_train_stage2_unet)
+
+    p_e4b = sub.add_parser(
+        "eval-4b",
+        help="Compute full Step 4B core, network, PSD1/PSD2, and stratified diagnostics",
+    )
+    p_e4b.add_argument("--run-dir", type=Path, required=True, help="Directory with preds_fold_*.parquet")
+    p_e4b.add_argument("--config", type=Path, default=None, help="Optional experiment YAML for clay/LST enrichment")
+    p_e4b.add_argument("--output", type=Path, default=None, help="Optional output JSON report path")
+    p_e4b.set_defaults(func=_cmd_eval_4b)
 
     return parser
 
