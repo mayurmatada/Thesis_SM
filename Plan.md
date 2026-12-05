@@ -2,13 +2,13 @@
 
 ## Purpose and Status
 
-This is a proposal for selecting and implementing the next Step 4B experiments; no experiment in this plan has been implemented or selected as the winner. The reference SMAP model is the Residual Attention U-Net described in Section 4B and in [`step4b_handoff.md`](./step4b_handoff.md). That is a specification, not proof that a Step 4B training implementation exists: the modeling directory currently contains the Step 4A LST notebook, so the first implementation task must establish a reproducible Step 4B reference run.
+This is a proposal for selecting and implementing the next Step 4B experiments; no experiment in this plan has been implemented or selected as the winner. The reference SMAP model is the Residual Attention U-Net described in Section 4B, [`step4b_handoff.md`](./step4b_handoff.md), and the concrete Gate A + `EXP-00` implementation runbook in [`EXP00_CHECKLIST.md`](./EXP00_CHECKLIST.md). That is a specification, not proof that a Step 4B training implementation exists: the modeling directory currently contains the Step 4A LST notebook, so the first implementation task must establish a reproducible Step 4B reference run on the **Retrospective primary track**.
 
 The current objective, domain, input stack, ground-truth rules, and validation constraints are retained below as the shared experimental contract. All architecture comparisons must use the same target definition, data dates, masks, folds, and metrics unless an experiment explicitly tests a change in those inputs.
 
 ## 1. Objective & Spatial-Temporal Domain
 
-Build a reproducible deep learning pipeline to downscale coarse **9 km SMAP L4 surface soil moisture** to **1 km daily resolution** over Northern Oklahoma, trained and validated against raw **ISMN in-situ ground stations**, and sized to train cleanly on a single **RTX 4070 (12 GB VRAM)**.
+Build a reproducible deep learning pipeline to downscale coarse **9 km SMAP L4 surface soil moisture** to **1 km daily resolution** over Northern Oklahoma, trained and 5-fold spatially cross-validated against raw **5 cm in-situ point-probe ground stations** (`Oklahoma Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`), and engineered as **3-tier portable** code: 4 GB VRAM-safe on a local **RTX 3050 A** (WSL2), scaling cleanly to a local **RTX 4070 (12 GB VRAM)** when available, and reserving **Colab (200 compute units/month)** strictly for heavy finalist/foundation-model workloads.
 
 * **Bounding Box:** `35.8°N to 37.3°N`, `98.8°W to 95.7°W`
 * **Target Grid & CRS:** **UTM Zone 14N (`EPSG:32614`)** at exact `1,000 m × 1,000 m` resolution (~167 × 278 pixels, padded via **reflection padding** to `176 × 288` for U-Net downsampling; ~46,400 cells/day, with all losses and metrics scored strictly on the unpadded `167 × 278` core)
@@ -20,12 +20,11 @@ Build a reproducible deep learning pipeline to downscale coarse **9 km SMAP L4 s
 
 ## 2. Ground Truth Rules & Data-Hygiene Guards
 
-* **Primary ISMN Networks (0–5 cm Surface Target):**
-  * `ARM` (18 stations), `USCRN` (`Stillwater_2_W`, `Stillwater_5_WNW`), `PBO_H2O` (`Okla2`, `SMAPSITEA2`, `SMAPSITED`), and `SOILSCAPE` (20 nodes near `36.0°N, 98.6°W`).
-  * `PBO_H2O` Note: Unlike `ARM`/`USCRN` point probes, `PBO_H2O` uses GPS-IR interferometry (~300 m footprint) and ended operations well before 2025; verify its exact active date range during curation so post-2018 absence is not treated as missing data.
-  * `COSMOS` (`ARM-1`, `SMAP-OK`): Exclude from 0–5 cm training due to deeper (~15–70 cm) sensing depth; optionally retain strictly as an untrained ~300–600 m footprint benchmark (`ubRMSE` and `R` only, ignoring `Bias`).
-* **Optional Unseen Network Holdout (`Oklahoma Mesonet` 5 cm):**
-  * If accessible, evaluate **Oklahoma Mesonet** 5 cm stations inside the bounding box strictly as an unseen, non-ISMN spatial generalization benchmark (never used in Stage 2 training), following [Xu et al. (2021)](https://www.researchgate.net/publication/350508505_Downscaling_SMAP_Soil_Moisture_Products_With_Convolutional_Neural_Network), [Tai et al. (2025)](https://essd.copernicus.org/articles/17/4587/2025/), and [SMAP-HydroBlocks (2021)](https://pmc.ncbi.nlm.nih.gov/articles/PMC8505542/).
+* **Primary 5 cm Point-Probe Networks (Pooled into 5-Fold Spatial Block CV):**
+  * `Oklahoma Mesonet` (`CSI-229L`, 5 cm), `ARM` (18 stations), `USCRN` (`Stillwater_2_W`, `Stillwater_5_WNW`), and `SOILSCAPE` (20 nodes near `36.0°N, 98.6°W`, dropping dead nodes `node104`, `node109`, `node110`, `node113`).
+  * All four networks are pooled into the `40 km × 40 km` spatial block CV (`spatial_folds.npy`) so every test fold evaluates strictly unseen spatial blocks while dramatically increasing domain-wide supervision (~125k+ pixel-days). Metrics are reported both pooled and **separately per network** (`Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`) so sensor-methodology differences (`CSI-229L` vs. dielectric probes) stay transparent.
+* **Excluded Networks (Incompatible Footprint / Sensor Physics):**
+  * `PBO_H2O` (GPS-IR interferometry, ~300 m footprint, ended ~2018) and `COSMOS` (`ARM-1`, `SMAP-OK`; cosmic-ray neutron probe, ~300–600 m footprint, ~15–70 cm sensing depth): **excluded from both training and validation** because their sensor methodology and spatial support differ fundamentally from 5 cm point probes.
 * **Strict Preprocessing Constraints:**
   * **Zero ML Imputation on Targets:** Leave missing station dates as `NaN` so validation is never circular or inflated.
   * **Quality Filtering:** Keep only `G` (Good) ISMN flags; drop dead `SOILSCAPE` nodes (`node104`, `node109`, `node110`, `node113`).
@@ -35,7 +34,7 @@ Build a reproducible deep learning pipeline to downscale coarse **9 km SMAP L4 s
 * **Domain-Wide Data Hygiene & Feature Scaling:**
   * **Permanent Water Mask:** Mask major Northern Oklahoma reservoirs (Kaw, Keystone, Oologah, Grand Lake) consistently across `POLARIS` (`NaN`s), `SPL4SMGP` (`-9999` fill values), and all 1 km inputs before normalization and before computing the 9 km mass-conservation loss.
   * **Daymet Leap-Year Calendar:** `Daymet V4 R1` omits December 31 on leap years (`2016-12-31`, `2020-12-31`, `2024-12-31`). The current processing code fills these dates using the midpoint of the preceding available day and following January 1; retain this explicit calendar-gap fill and do not generalize it into a blanket temporal interpolation rule.
-  * **Heavy-Tail Transforms & Fold-Strict Standardization:** Apply `log1p(x)` to `prcp`, `prcp_lag1`, `API_*`, `days_since_rain`, and `log(Ksat)` *before* computing per-channel `mean`/`std` strictly on each training fold's split ([arXiv:2610.16816](https://arxiv.org/html/2610.16816)), saving fold-specific scalers so test-fold statistics never leak.
+  * **Heavy-Tail Transforms & Fold-Strict Standardization:** Apply `log1p(x)` to `prcp`, `prcp_lag1`, `API_*`, `days_since_rain` *before* computing per-channel `mean`/`std` strictly on each training fold's split ([arXiv:2610.16816](https://arxiv.org/html/2610.16816)), saving fold-specific scalers (`scalers_4b_v2.json`) so test-fold statistics never leak. Do **not** apply `log()` to POLARIS `ksat_0_5`, which is already stored in `log10(cm/hr)`.
 
 ---
 
@@ -113,8 +112,8 @@ Use a **4-component composite loss** (computed on non-water cells inside the unp
 
 ## 5. Validation, Diagnostics & Required Baselines
 
-* **5-Fold Spatial Block Cross-Validation:** Group 1 km station cells into spatially separated 30–50 km blocks so clustered probes (`SOILSCAPE`, `Stillwater` USCRN pair) never split across train and test folds.
-* **Temporal Evaluation:** Add a rolling-origin or contiguous-year holdout. For causal claims, build each test-date feature using only observations available by that date, including causal LST filling and vegetation processing; account for the MCD43A4 composite/smoothing support when choosing any temporal gap or embargo.
+* **5-Fold Spatial Block Cross-Validation:** Group 1 km station cells (`Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`) into spatially separated `40 km × 40 km` blocks (`spatial_folds.npy`) so clustered probes (`SOILSCAPE`, `Stillwater` USCRN pair) never split across train and test folds. Inside each outer fold, use **Tune Spatial, Then Refit** (inner spatial validation fold for hyperparameter/epoch tuning, then refit on all 4 training folds; outer fold strictly locked).
+* **Temporal & Climate-Regime Evaluation:** Report dry/wet/drought annual breakdowns across all 11 years on the 5-fold Spatial CV for all models, and run **full 10-year Leave-One-Year-Out CV (`2016–2025`, 16-day boundary embargo)** on Colab/RTX 4070 for the single winning finalist to rigorously test inter-annual climate non-stationarity.
 * **Core Metrics (Strictly on Un-Imputed, Unfrozen Test Observations):** `ubRMSE`, `RMSE`, `Bias`, and Pearson `R`.
 * **Added-Value & Consistency Diagnostics:**
   * **Point-Scale Downscaling (`PSD1` & `PSD2`):** Evaluate `PSD1` (station temporal error variance reduction) and `PSD2` (daily spatial correlation across dense `SOILSCAPE` and `ARM` clusters) per [MPhy (2026)](https://www.tandfonline.com/doi/full/10.1080/15481603.2026.2745215).
@@ -136,7 +135,7 @@ Use a **4-component composite loss** (computed on non-water cells inside the unp
    * **Causal/as-of-time mapping:** every input must have been available by the prediction timestamp. Rebuild same-day weather/rain and LST/vegetation inputs as needed; changing only the date label is insufficient.
 3. **Keep evaluation identical:** use the same spatial folds, train-only scalers, station quality/frozen masks, dates, and held-out locations for all model comparisons. Tune hyperparameters only using training/validation data within each outer fold. Preserve the Mesonet and COSMOS sources as untouched external checks, where their data contracts permit.
 4. **Report paired metrics:** `ubRMSE`, RMSE, bias, Pearson `R`, 9 km consistency, station/network-level metrics, and uncertainty across folds/seeds. Also report subgroup performance by network, season/frozen status, soil texture, and SMAP outage periods.
-5. **No silent model complexity wins:** compare a candidate to EXP-00 on the *same observations*. Require consistent held-out improvement across folds and no material degradation in bias, worst-performing networks/seasons, or coarse-scale consistency before advancing it. Set the minimum practically meaningful gain before final model selection.
+5. **No silent model complexity wins (Locked Promotion Gate):** Screen candidates on **Fold 0 + Fold 1** first (must beat `EXP-00` on both folds), then run full 5-fold CV and promote only if mean held-out `ubRMSE` improves by **≥ 0.0015 m³/m³** (or **≥ 3% relative**) on **≥ 4/5 folds** with no material degradation in `|Bias|` (`> 0.003`), 9 km re-aggregation $R^2$ (`> 0.01`), or any individual network (`Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`).
 
 ### 6.2 Shared code and artifact pattern
 
@@ -152,7 +151,7 @@ Implement one reference training/evaluation path and make architecture variants 
 
 **Implementation**
 
-1. Verify the prediction timestamp and the source rainfall accumulation intervals, then export an hourly/half-hourly precipitation source such as ERA5-Land hourly precipitation or GPM IMERG.
+1. Verify the prediction timestamp and the source rainfall accumulation intervals, then ingest **NOAA NCEP Stage IV (~4 km hourly radar+gauge QPE)** (selected over coarser ~11 km ERA5-Land/IMERG and un-harmonized raw MRMS for highest 2015–2025 Oklahoma precipitation accuracy and RFC quality control).
 2. For each target time `t`, calculate accumulations over `[t−6 h,t]`, `[t−24 h,t]`, and `[t−72 h,t]`, respecting source interval bounds, missing-data/quality flags, and UTC boundaries. Store per-window coverage/validity indicators; do not treat unavailable intervals as zero rainfall.
 3. Keep the existing Daymet channels in place. Add each window first as a separate, interpretable feature ablation; apply training-fold-only scaling/transforms.
 4. Compare EXP-00 + each rainfall window and a combined-window variant on the same station/date folds. Check event-stratified skill around rain and dry-down periods.
