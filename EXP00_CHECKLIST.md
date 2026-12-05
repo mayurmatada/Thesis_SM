@@ -65,43 +65,43 @@ This checklist turns the locked design decisions from [`Plan.md`](./Plan.md) int
 ## Phase 1 — Modular Step 4B Package, Runtime & Test Scaffolding
 
 ### 1.1 Module Layout under `src/thesis_sm/`
-- [ ] `src/thesis_sm/modeling/config.py` — Typed dataclasses for experiment YAML configs (`configs/exp00_unet.yaml`): data paths (`v2`), model architecture, Stage 1 LGBM params, Stage 1 U-Net params, Stage 2 loss/schedule params, hardware/seed settings.
-- [ ] `src/thesis_sm/modeling/runtime.py` — Portable 3-tier GPU bootstrap:
-  - [ ] Entry guard: `os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)` and `os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")`.
-  - [ ] Deterministic seed setter (`random`, `numpy`, `torch`, `cuda`).
-  - [ ] Auto-tuning micro-batch / grad-accum helper (`MICRO_BATCH_SIZE=4, GRAD_ACCUM_STEPS=4` on 4 GB VRAM; scales cleanly to `8×2` or `16×1` on 12 GB+ GPUs for fixed effective batch size `16`).
-  - [ ] Optional `torch.compile(model, mode="default")` with `torch._dynamo.config.suppress_errors = True` (disabled cleanly in `--smoke-test` or when `--no-compile` is passed).
-  - [ ] Atomic checkpoint save/load (`last.pt.tmp` → `os.replace` → `last.pt`, `best.pt`, `KeyboardInterrupt` safe) + MLflow SQLite logger (`sqlite:///Outputs/Step4B/mlflow.db`) + plain `tqdm`.
-- [ ] `src/thesis_sm/modeling/spatial_ops.py` — Shared geospatial tensor helpers:
-  - [ ] Reflection pad `(B, C, 167, 278) → (B, C, 176, 288)` and exact unpad slice `(..., :167, :278)` (or symmetric pad `[left, right, top, bottom] = [5, 5, 4, 5]` — verify exact slice indices in unit tests!).
-  - [ ] Masked `9 × 9` km non-water block aggregation operator (`aggregate_9km(tensor, valid_mask)`) used identically by Stage 1 LightGBM, Stage 2 mass-conservation loss, and 9 km $R^2$/RMSE evaluation.
-- [ ] `src/thesis_sm/modeling/dataset.py` — Shared read-only `np.memmap` + `ThreadPoolExecutor` batch streamer (`num_workers=0`, Python 3.14 safe):
-  - [ ] Loads 30 v2 channels on the fly with fold-strict `log1p` + standardization from `scalers_4b_v2.json`.
-  - [ ] Returns normalized input `x (30, 167, 278)`, raw `sm_surface (1, 167, 278)`, `theta_sat (1, 167, 278)`, `land_mask`, `fold_mask`, and Stage 1 target `delta_lgbm` or Stage 2 target `y_ground` + `station_mask`.
-  - [ ] Year-stratified day sampler for Stage 2 (equal expected samples per calendar year `2015–2025` among days with ≥1 active training station).
-- [ ] `src/thesis_sm/models/unet.py` & `src/thesis_sm/models/registry.py` — Selectable architecture registry (`exp00_res_attn_unet` first; future branches register new models cleanly without duplicating training loops):
-  - [ ] 4-level Residual Attention U-Net: channels `[32, 64, 128, 256]`, bottleneck `11 × 18` (`256` ch), `GroupNorm(8)`, `SiLU`, residual skip per block, Oktay additive Attention Gates on all 4 skip connections, bilinear `2×` upsampling + `3×3` conv (no `ConvTranspose2d`), `Dropout2d(0.15)` in decoder blocks.
-  - [ ] Forward pass outputs residual `delta_theta` on `176 × 288`, unpads to `167 × 278`, and returns `theta_hat = sm_surface + delta_theta`.
-- [ ] `src/thesis_sm/modeling/losses.py`:
-  - [ ] Stage 1: Masked Land `Huber(delta=0.02)` + weighted masked `1 - SSIM` (`w_ssim = 0.15`), restricted to `land_mask & (spatial_folds != val_fold)`.
-  - [ ] Stage 2 4-component composite loss (strictly on unpadded `167 × 278` non-water core):
+- [x] `src/thesis_sm/modeling/config.py` — Typed dataclasses for experiment YAML configs (`configs/exp00_unet.yaml`): data paths (`v2`), model architecture, Stage 1 LGBM params, Stage 1 U-Net params, Stage 2 loss/schedule params, hardware/seed settings.
+- [x] `src/thesis_sm/modeling/runtime.py` — Single-path GPU/CPU runtime bootstrap:
+  - [x] Entry guard: `os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)` and `os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")`.
+  - [x] Deterministic seed setter (`random`, `numpy`, `torch`, `cuda`).
+  - [x] Explicit YAML `micro_batch_size=4, grad_accum_steps=4` (`effective_batch_size=16`) + `get_device()` / `amp_autocast()` helpers.
+  - [x] Optional `torch.compile(model, mode="default")` with `torch._dynamo.config.suppress_errors = True` (disabled cleanly in `--smoke-test` or when `--no-compile` is passed).
+  - [x] Atomic checkpoint save/load (`last.pt.tmp` → `os.replace` → `last.pt`, `best.pt`, `KeyboardInterrupt` safe) + MLflow SQLite logger (`sqlite:///Outputs/Step4B/mlflow.db`) + plain `tqdm`.
+- [x] `src/thesis_sm/modeling/spatial_ops.py` — Shared geospatial tensor helpers:
+  - [x] Reflection pad `(B, C, 167, 278) → (B, C, 176, 288)` and exact unpad slice `(..., :167, :278)` (or symmetric pad `[left, right, top, bottom] = [5, 5, 4, 5]` — verify exact slice indices in unit tests!).
+  - [x] Masked `9 × 9` km non-water block aggregation operator (`aggregate_9km(tensor, valid_mask)`) used identically by Stage 1 LightGBM, Stage 2 mass-conservation loss, and 9 km $R^2$/RMSE evaluation.
+- [x] `src/thesis_sm/modeling/dataset.py` — Shared read-only `np.memmap` + `ThreadPoolExecutor` batch streamer (`num_workers=0`, Python 3.14 safe):
+  - [x] Loads 30 v2 channels on the fly with fold-strict `log1p` + standardization from `scalers_4b_v2.json`.
+  - [x] Returns normalized input `x (30, 167, 278)`, raw `sm_surface (1, 167, 278)`, `theta_sat (1, 167, 278)`, `land_mask`, `fold_mask`, and Stage 1 target `delta_lgbm` or Stage 2 target `y_ground` + `station_mask`.
+  - [x] Year-stratified day sampler for Stage 2 (equal expected samples per calendar year `2015–2025` among days with ≥1 active training station).
+- [x] `src/thesis_sm/models/unet.py` & `src/thesis_sm/models/registry.py` — Selectable architecture registry (`exp00_res_attn_unet` first; future branches register new models cleanly without duplicating training loops):
+  - [x] 4-level Residual Attention U-Net: channels `[32, 64, 128, 256]`, bottleneck `11 × 18` (`256` ch), `GroupNorm(8)`, `SiLU`, residual skip per block, Oktay additive Attention Gates on all 4 skip connections, bilinear `2×` upsampling + `3×3` conv (no `ConvTranspose2d`), `Dropout2d(0.15)` in decoder blocks.
+  - [x] Forward pass outputs residual `delta_theta` on `176 × 288`, unpads to `167 × 278`, and returns `theta_hat = sm_surface + delta_theta`.
+- [x] `src/thesis_sm/modeling/losses.py`:
+  - [x] Stage 1: Masked Land `Huber(delta=0.02)` + weighted masked `1 - SSIM` (`w_ssim = 0.15`), restricted to `land_mask & (spatial_folds != val_fold)`.
+  - [x] Stage 2 4-component composite loss (strictly on unpadded `167 × 278` non-water core):
     1. **Masked Huber (Stations):** `huber(theta_hat - y, delta=0.02)` on `train_station_mask == 1`, normalized by `mask.sum().clamp(min=1)`.
     2. **9 km Mass-Conservation Consistency:** `lambda_mass * huber(agg9km(theta_hat), agg9km(sm_surface), delta=0.02)` across all valid non-water 9 km blocks.
     3. **Station-Centered Anomaly (`ubRMSE`) Term:** Maintain a detached 1D buffer of per-station-pixel running residual bias $\overline{e}_i$ (recomputed exactly across training days at the start of each epoch and EMA-smoothed with `momentum=0.95` within epoch); compute `lambda_anom * huber((theta_hat - y) - stopgrad(e_bar_i), delta=0.02)` on active training pixels.
     4. **Porosity Boundary Penalty:** `lambda_bnd * mean_land(ReLU(theta_hat - theta_sat)^2 + ReLU(-theta_hat)^2)`.
-- [ ] `src/thesis_sm/eval/metrics.py` & `src/thesis_sm/eval/diagnostics.py`:
-  - [ ] Core metrics: `ubRMSE`, `RMSE`, `Bias`, Pearson `R` (overall, per-fold mean ± std, per-network `Mesonet`/`ARM`/`USCRN`/`SOILSCAPE`, and per-station).
-  - [ ] Added-value diagnostics: `PSD1` (temporal error variance reduction vs. 9 km SMAP), `PSD2` (daily spatial correlation across active stations), 9 km re-aggregation $R^2$ & RMSE, and porosity bound violation rate (`< 0` or `> theta_sat`).
-  - [ ] Stratified breakdowns: SMAP outage windows (`2019-06-19..2019-07-23`, `2022-08-06..2022-09-20`), POLARIS clay % terciles/bins, `lst_imputed_mask` (`0` vs `1`), winter (DJF/cold) vs. warm season, and annual dry/wet/drought year breakdown (`2015–2025`).
-- [ ] Wire CLI commands in `src/thesis_sm/cli.py`: `audit-timestamps`, `build-4b-v2`, `verify-4b-v2`, `train-stage1-lgbm`, `train-stage1-unet`, `train-stage2-unet`, `eval-4b`.
+- [x] `src/thesis_sm/eval/metrics.py` & `src/thesis_sm/eval/diagnostics.py`:
+  - [x] Core metrics: `ubRMSE`, `RMSE`, `Bias`, Pearson `R` (overall, per-fold mean ± std, per-network `Mesonet`/`ARM`/`USCRN`/`SOILSCAPE`, and per-station).
+  - [x] Added-value diagnostics: `PSD1` (temporal error variance reduction vs. 9 km SMAP), `PSD2` (daily spatial correlation across active stations), 9 km re-aggregation $R^2$ & RMSE, and porosity bound violation rate (`< 0` or `> theta_sat`).
+  - [x] Stratified breakdowns: SMAP outage windows (`2019-06-19..2019-07-23`, `2022-08-06..2022-09-20`), POLARIS clay % terciles/bins, `lst_imputed_mask` (`0` vs `1`), winter (DJF/cold) vs. warm season, and annual dry/wet/drought year breakdown (`2015–2025`).
+- [x] Wire CLI commands in `src/thesis_sm/cli.py`: `audit-timestamps`, `build-4b-v2`, `verify-4b-v2`, `train-stage1-lgbm`, `train-stage1-unet`, `train-stage2-unet`, `eval-4b`.
 
 ### 1.2 Automated Unit & Smoke Tests (`tests/`)
-- [ ] Write stdlib `unittest` tests (running strictly in temporary directories):
-  - [ ] `test_spatial_ops.py`: reflection pad/unpad roundtrip, masked `9 × 9` km aggregation invariance to water `NaN`s, exact mass conservation of residual-corrected proxy.
-  - [ ] `test_unet_exp00.py`: forward shape `(B, 30, 167, 278) → (B, 1, 167, 278)`, parameter count (~4–5M), `channels_last` + `fp16` autocast, no `BatchNorm`/`ConvTranspose2d` layers, SMAP-channel dropout mask check.
-  - [ ] `test_losses_4b.py`: Stage 1 masked `Huber + SSIM` ignores water & held-out fold pixels; Stage 2 loss gradients finite, porosity penalty zero inside `[0, theta_sat]` and positive outside, detached running-bias `ubRMSE` loss invariant to adding a constant per-station offset!
-  - [ ] `test_metrics_4b.py`: exact `ubRMSE^2 + Bias^2 == RMSE^2` identity, `PSD1`/`PSD2` formulas, per-network and SMAP outage stratification masks.
-- [ ] Pass `.venv/bin/python -m unittest discover -s tests -v`.
+- [x] Write stdlib `unittest` tests (running strictly in temporary directories):
+  - [x] `test_spatial_ops.py`: reflection pad/unpad roundtrip, masked `9 × 9` km aggregation invariance to water `NaN`s, exact mass conservation of residual-corrected proxy.
+  - [x] `test_unet_exp00.py`: forward shape `(B, 30, 167, 278) → (B, 1, 167, 278)`, parameter count (~4–5M), `channels_last` + `fp16` autocast, no `BatchNorm`/`ConvTranspose2d` layers, SMAP-channel dropout mask check.
+  - [x] `test_losses_4b.py`: Stage 1 masked `Huber + SSIM` ignores water & held-out fold pixels; Stage 2 loss gradients finite, porosity penalty zero inside `[0, theta_sat]` and positive outside, detached running-bias `ubRMSE` loss invariant to adding a constant per-station offset!
+  - [x] `test_metrics_4b.py`: exact `ubRMSE^2 + Bias^2 == RMSE^2` identity, `PSD1`/`PSD2` formulas, per-network and SMAP outage stratification masks.
+- [x] Pass `.venv/bin/python -m unittest discover -s tests -v`.
 
 ---
 
