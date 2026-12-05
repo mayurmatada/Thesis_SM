@@ -61,8 +61,8 @@ DEFAULT_STEP_4B_DYN: list[str] = [
     "VPD_3d_mean",
     "srad",
     "tmax",
-    "NDVI",
-    "EVI",
+    "NDVI_smooth",
+    "EVI_smooth",
     "sin_doy",
     "cos_doy",
 ]
@@ -166,6 +166,14 @@ class TimeConfig(BaseModel):
     target_utc_time: str = "12:30"
     overpass_window_utc: tuple[str, str] = ("10:30", "13:30")
     ismn_match_policy: Literal["nearest", "window_mean"] = "nearest"
+    nearest_max_offset_min: int = 90
+
+    @field_validator("nearest_max_offset_min")
+    @classmethod
+    def _validate_nearest_max_offset(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError(f"nearest_max_offset_min must be >= 0, got {v}")
+        return v
 
     @model_validator(mode="after")
     def _validate_dates_and_times(self) -> "TimeConfig":
@@ -380,6 +388,10 @@ class PipelineConfig(BaseModel):
     @property
     def compiled_dir(self) -> Path:
         return self.region_dir / "Compiled"
+
+    @property
+    def downscale_dir(self) -> Path:
+        return self.compiled_dir / "downscale"
 
     @property
     def drive_folder(self) -> str:

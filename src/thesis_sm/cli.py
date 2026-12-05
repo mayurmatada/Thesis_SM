@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Sequence
 
 from thesis_sm.config import load_config
+from thesis_sm.data.audit import audit_timestamps
 from thesis_sm.data.compile_dataset import compile_all, verify_compiled_dataset
+from thesis_sm.data.downscale_dataset import prepare_downscale_dataset, verify_downscale_dataset
 from thesis_sm.data.gee_export import export_all, summarize_tasks, sync_drive
 from thesis_sm.data.ground_compile import compile_total_ground
 from thesis_sm.data.ground_ismn import compile_ismn_to_parquet
@@ -44,6 +46,18 @@ def _cmd_info(args: argparse.Namespace) -> None:
         ):
             p = cfg.compiled_dir / fname
             print(f"  - {fname:<24s}: {'present' if p.exists() else 'missing'}")
+        downscale_files = (
+            "valid_land_mask.npy",
+            "ground_train.dat",
+            "ground_station_obs.parquet",
+            "scalers.json",
+            "metadata.json",
+        )
+        if cfg.downscale_dir.exists():
+            print(f"Downscale Dir   : {cfg.downscale_dir}")
+            for fname in downscale_files:
+                p = cfg.downscale_dir / fname
+                print(f"  - {fname:<28s}: {'present' if p.exists() else 'missing'}")
 
 
 def _cmd_export_gee(args: argparse.Namespace) -> None:
@@ -89,6 +103,21 @@ def _cmd_compile_dataset(args: argparse.Namespace) -> None:
 def _cmd_verify(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     verify_compiled_dataset(cfg, check_4b=args.check_4b)
+
+
+def _cmd_audit_timestamps(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    audit_timestamps(cfg, output_json=args.output, show_progress=not args.no_progress)
+
+
+def _cmd_prepare_downscale(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    prepare_downscale_dataset(cfg, overwrite=args.overwrite, show_progress=not args.no_progress)
+
+
+def _cmd_verify_downscale(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    verify_downscale_dataset(cfg, show_progress=not args.no_progress)
 
 
 def _cmd_run_local(args: argparse.Namespace) -> None:
@@ -162,6 +191,29 @@ def build_parser() -> argparse.ArgumentParser:
     add_cfg(p_ver)
     p_ver.add_argument("--check-4b", action="store_true", help="Also verify Step 4A lst_recon_4a.dat & scalers_4b.json")
     p_ver.set_defaults(func=_cmd_verify)
+
+    p_aud = sub.add_parser("audit-timestamps", help="Audit raw SMAP L4 UTC timestamps and ground matching policies")
+    add_cfg(p_aud)
+    p_aud.add_argument("--output", type=Path, default=None, help="Optional output JSON report path")
+    p_aud.add_argument("--no-progress", action="store_true", help="Disable tqdm progress bars")
+    p_aud.set_defaults(func=_cmd_audit_timestamps)
+
+    p_prep = sub.add_parser(
+        "prepare-downscale",
+        help="Prepare downscaling ground targets, valid mask, and fold scalers under Compiled/downscale/",
+    )
+    add_cfg(p_prep)
+    p_prep.add_argument("--overwrite", action="store_true")
+    p_prep.add_argument("--no-progress", action="store_true", help="Disable tqdm progress bars")
+    p_prep.set_defaults(func=_cmd_prepare_downscale)
+
+    p_vds = sub.add_parser(
+        "verify-downscale",
+        help="Run downscale dataset integrity, NaN, scaler, and base-file safety checks",
+    )
+    add_cfg(p_vds)
+    p_vds.add_argument("--no-progress", action="store_true", help="Disable tqdm progress bars")
+    p_vds.set_defaults(func=_cmd_verify_downscale)
 
     return parser
 
