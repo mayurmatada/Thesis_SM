@@ -120,9 +120,26 @@ def _cmd_verify_downscale(args: argparse.Namespace) -> None:
     verify_downscale_dataset(cfg, show_progress=not args.no_progress)
 
 
+def _cmd_eval_smap_baseline(args: argparse.Namespace) -> None:
+    from thesis_sm.eval.baselines import evaluate_raw_smap_baseline
+    from thesis_sm.modeling.config import load_experiment_config
+
+    exp_cfg = load_experiment_config(args.config)
+    evaluate_raw_smap_baseline(exp_cfg, overwrite=args.overwrite)
+
+
 def _cmd_train_stage1_lgbm(args: argparse.Namespace) -> None:
-    raise NotImplementedError(
-        "train-stage1-lgbm driver will be implemented in Phase 2 (src/thesis_sm/modeling/stage1_lgbm.py)."
+    from thesis_sm.modeling.config import load_experiment_config
+    from thesis_sm.modeling.stage1_lgbm import run_stage1_lgbm
+
+    exp_cfg = load_experiment_config(args.config)
+    run_stage1_lgbm(
+        exp_cfg,
+        fold=args.fold,
+        smoke_test=args.smoke_test,
+        overwrite=args.overwrite,
+        n_jobs=args.n_jobs,
+        skip_maps=args.skip_maps,
     )
 
 
@@ -239,6 +256,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_vds.add_argument("--no-progress", action="store_true", help="Disable tqdm progress bars")
     p_vds.set_defaults(func=_cmd_verify_downscale)
 
+    p_smap_bl = sub.add_parser(
+        "eval-smap-baseline",
+        help="Evaluate raw 9 km SMAP L4 baseline across all 5 outer spatial folds",
+    )
+    add_cfg(p_smap_bl)
+    p_smap_bl.add_argument("--overwrite", action="store_true")
+    p_smap_bl.set_defaults(func=_cmd_eval_smap_baseline)
+
     p_s1_lgbm = sub.add_parser(
         "train-stage1-lgbm",
         help="Train fold-strict Stage 1 LightGBM 9 km -> 1 km residual proxy",
@@ -247,6 +272,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_s1_lgbm.add_argument("--fold", type=int, default=None, help="Optional single outer fold (0..4)")
     p_s1_lgbm.add_argument("--smoke-test", action="store_true", help="Run a fast synthetic/subset smoke pass")
     p_s1_lgbm.add_argument("--overwrite", action="store_true")
+    p_s1_lgbm.add_argument("--n-jobs", type=int, default=None, help="Override LightGBM thread count")
+    p_s1_lgbm.add_argument("--skip-maps", action="store_true", help="Skip generating PNG sanity maps")
     p_s1_lgbm.set_defaults(func=_cmd_train_stage1_lgbm)
 
     p_s1_unet = sub.add_parser(

@@ -51,6 +51,16 @@ class DataPathsConfig:
         if not (0.0 <= self.min_valid_frac_9km <= 1.0):
             raise ValueError(f"min_valid_frac_9km must be in [0, 1], got {self.min_valid_frac_9km}")
 
+    @property
+    def baselines_dir(self) -> Path:
+        """Directory storing Phase 2 baseline evaluation metrics and predictions."""
+        return self.outputs_dir.parent / "baselines"
+
+    @property
+    def stage1_lgbm_dir(self) -> Path:
+        """Directory storing Stage 1 LightGBM tuning, models, and sanity diagnostics."""
+        return self.outputs_dir.parent / "stage1_lgbm"
+
 
 @dataclass
 class ModelConfig:
