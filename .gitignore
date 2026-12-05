@@ -3,3 +3,13 @@ Checkpoints/*
 Outputs/*
 mlruns/*
 step4b_handoff.md
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+drive_token.json
+credentials.json
+AGENTS.md
+.agents/
+
