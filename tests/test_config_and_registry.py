@@ -129,9 +129,11 @@ class TestPipelineConfigAndYaml(unittest.TestCase):
     def test_oklahoma_and_template_configs_load_with_scientific_invariants(self) -> None:
         ok = load_config(REPO_ROOT / "configs" / "oklahoma.yaml")
         self.assertEqual(ok.compile.log_static_channels, [])
-        self.assertIn("COSMOS", ok.ground.cosmos_networks)
+        self.assertIn("COSMOS", ok.ground.excluded_networks)
+        self.assertIn("PBO_H2O", ok.ground.excluded_networks)
         self.assertEqual(ok.ground.frozen_temp_thresh_c, 1.5)
         self.assertTrue(any(h.name == "mesonet" for h in ok.ground.extra_holdouts))
+        self.assertIn("Mesonet", ok.ground.primary_networks)
         self.assertNotIn("COSMOS", ok.ground.primary_networks)
 
         tpl = load_config(REPO_ROOT / "configs" / "template_region.yaml")
