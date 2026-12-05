@@ -1,0 +1,93 @@
+# EXP-00 Reference Control: 32-base Residual Attention U-Net (Retrospective Primary Track)
+
+name: exp00_unet
+description: "EXP-00 Reference 32-base Residual Attention U-Net on downscale v2 contract"
+
+data:
+  pipeline_config: configs/oklahoma.yaml
+  compiled_dir: Data/Oklahoma/Compiled
+  downscale_dir: Data/Oklahoma/Compiled/downscale
+  proxies_dir: Data/Oklahoma/Compiled/downscale/proxies
+  checkpoints_dir: Checkpoints/Step4B/exp00
+  outputs_dir: Outputs/Step4B/exp00
+  mlflow_db: Outputs/Step4B/mlflow.db
+  n_folds: 5
+  block_size_9km: 9
+  min_valid_frac_9km: 0.5
+
+model:
+  arch: exp00_res_attn_unet
+  in_channels: 30
+  out_channels: 1
+  channels: [32, 64, 128, 256]
+  norm_groups: 8
+  decoder_dropout: 0.15
+  pad_multiple: 16
+  activation_checkpointing: false
+
+stage1_lgbm:
+  max_depth_grid: [6, 8]
+  min_child_samples_grid: [50, 100, 200]
+  num_leaves_by_depth:
+    6: 31
+    8: 63
+  n_estimators: 600
+  learning_rate: 0.05
+  colsample_bytree: 0.8
+  subsample: 0.8
+  subsample_freq: 1
+  reg_lambda: 1.0
+  max_train_rows: 500000
+  proxy_dtype: float32
+  n_jobs: 4
+
+stage1_unet:
+  epochs: 30
+  warmup_epochs: 2
+  lr: 0.0003
+  min_lr: 0.00001
+  weight_decay: 0.0001
+  grad_clip: 1.0
+  ema_decay: 0.995
+  huber_delta: 0.02
+  w_ssim: 0.15
+  ssim_window_size: 11
+  ssim_data_range: 0.5
+  smap_dropout_prob: 0.20
+  early_stop_patience: 7
+  save_every_steps: 200
+
+stage2_unet:
+  epochs: 25
+  freeze_encoder_levels: [0, 1, 2]
+  encoder_deep_lr: 0.000001
+  encoder_deep_min_lr: 0.0000001
+  decoder_lr: 0.00001
+  decoder_min_lr: 0.000001
+  weight_decay: 0.0001
+  grad_clip: 1.0
+  ema_decay: 0.995
+  huber_delta: 0.02
+  lambda_mass: 0.5
+  lambda_anom: 0.5
+  lambda_bnd: 1.0
+  lambda_mass_grid: [0.2, 0.5, 1.0]
+  lambda_anom_grid: [0.25, 0.5, 1.0]
+  inner_val_fold: 1
+  inner_r2_9km_min: 0.95
+  bias_ema_momentum: 0.95
+  year_stratified_sampling: true
+  save_every_steps: 200
+
+runtime:
+  seed: 42
+  deterministic: false
+  micro_batch_size: 4
+  grad_accum_steps: 4
+  loader_threads: 3
+  loader_prefetch: 4
+  use_amp: true
+  use_channels_last: true
+  use_compile: true
+  mlflow_experiment: Thesis_SM_Step4B
+  progress_log_path: /tmp/thesis_sm_progress.log

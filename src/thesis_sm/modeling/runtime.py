@@ -1,0 +1,343 @@
+"""Single-path GPU/CPU runtime, seeding, EMA, atomic checkpointing, and MLflow/progress logging."""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import os
+import random
+import time
+from collections.abc import Callable, Iterable, Iterator
+from pathlib import Path
+from typing import Any
+
+
+def bootstrap_environment() -> None:
+    """Apply WSL2/Windows CUDA and OpenMP environment guardrails before heavy PyTorch imports."""
+    os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+
+bootstrap_environment()
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+
+def seed_everything(seed: int, deterministic: bool = False) -> None:
+    """Seed Python, NumPy, and PyTorch RNGs and configure CUDA matmul precision."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        torch.set_float32_matmul_precision("high")
+        if deterministic:
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
+        else:
+            torch.backends.cudnn.deterministic = False
+            torch.backends.cudnn.benchmark = True
+
+
+def get_device(device: str | torch.device | None = None) -> torch.device:
+    """Return requested torch.device, defaulting to CUDA when available else CPU."""
+    if device is not None:
+        return torch.device(device)
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def amp_autocast(device: torch.device, enabled: bool = True) -> contextlib.AbstractContextManager[Any]:
+    """Return float16 CUDA autocast context when enabled on CUDA, else a no-op context."""
+    if enabled and device.type == "cuda":
+        return torch.amp.autocast("cuda", dtype=torch.float16, enabled=True)
+    return contextlib.nullcontext()
+
+
+def peak_vram_gb(device: torch.device | None = None) -> float:
+    """Return peak CUDA memory allocated in GB (0.0 on CPU)."""
+    if not torch.cuda.is_available():
+        return 0.0
+    if device is not None and device.type != "cuda":
+        return 0.0
+    return float(torch.cuda.max_memory_allocated(device) / 1e9)
+
+
+def unwrap_model(model: nn.Module) -> nn.Module:
+    """Return the underlying nn.Module if wrapped by torch.compile (_orig_mod)."""
+    while hasattr(model, "_orig_mod"):
+        model = model._orig_mod  # type: ignore[assignment]
+    return model
+
+
+def maybe_compile_model(
+    model: nn.Module,
+    enabled: bool = True,
+    smoke_test: bool = False,
+    mode: str = "default",
+) -> nn.Module:
+    """Optionally wrap model with torch.compile, suppressing dynamo errors gracefully."""
+    if not enabled or smoke_test or not hasattr(torch, "compile"):
+        return model
+    try:
+        if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+            torch._dynamo.config.suppress_errors = True
+        return torch.compile(model, mode=mode)
+    except Exception:
+        return model
+
+
+def build_adamw(
+    params: Iterable[Any],
+    lr: float,
+    weight_decay: float = 1e-4,
+    device: torch.device | None = None,
+) -> torch.optim.AdamW:
+    """Create AdamW optimizer with fused=True on CUDA when supported."""
+    use_fused = bool(
+        device is not None
+        and device.type == "cuda"
+        and torch.cuda.is_available()
+    )
+    if use_fused:
+        try:
+            return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay, fused=True)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+
+
+class EMA:
+    """Exponential Moving Average of model parameters with warmup decay."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.995) -> None:
+        if not (0.0 <= decay < 1.0):
+            raise ValueError(f"EMA decay must be in [0, 1), got {decay}")
+        self.decay = float(decay)
+        self.num_updates = 0
+        raw_sd = unwrap_model(model).state_dict()
+        self.shadow: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in raw_sd.items()}
+        self.float_keys: list[str] = [k for k, v in self.shadow.items() if v.dtype.is_floating_point]
+        self.other_keys: list[str] = [k for k in self.shadow if k not in set(self.float_keys)]
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        self.num_updates += 1
+        d = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+        sd = unwrap_model(model).state_dict()
+        if self.float_keys:
+            shadow_floats = [self.shadow[k] for k in self.float_keys]
+            src_floats = [sd[k].detach().to(device=self.shadow[k].device, dtype=self.shadow[k].dtype) for k in self.float_keys]
+            torch._foreach_mul_(shadow_floats, d)
+            torch._foreach_add_(shadow_floats, src_floats, alpha=1.0 - d)
+        for k in self.other_keys:
+            self.shadow[k].copy_(sd[k].detach().to(device=self.shadow[k].device))
+
+    def copy_to(self, model: nn.Module) -> None:
+        """Load EMA weights into `model` (strict state_dict load)."""
+        unwrap_model(model).load_state_dict(self.shadow, strict=True)
+
+    @contextlib.contextmanager
+    def average_parameters(self, model: nn.Module) -> Iterator[nn.Module]:
+        """Temporarily swap EMA weights into `model` for validation, restoring raw weights on exit."""
+        target = unwrap_model(model)
+        backup = {k: v.detach().clone() for k, v in target.state_dict().items()}
+        try:
+            target.load_state_dict(self.shadow, strict=True)
+            yield model
+        finally:
+            target.load_state_dict(backup, strict=True)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "decay": self.decay,
+            "num_updates": self.num_updates,
+            "shadow": {k: v.cpu() for k, v in self.shadow.items()},
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.decay = float(state["decay"])
+        self.num_updates = int(state["num_updates"])
+        loaded_shadow: dict[str, torch.Tensor] = state["shadow"]
+        for k, v in loaded_shadow.items():
+            if k in self.shadow:
+                self.shadow[k].copy_(v.to(device=self.shadow[k].device, dtype=self.shadow[k].dtype))
+
+
+def save_checkpoint_atomic(state: dict[str, Any], path: str | Path) -> Path:
+    """Atomically write a PyTorch checkpoint via `<name>.tmp` and `os.replace`."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
+    tmp_path.unlink(missing_ok=True)
+    torch.save(state, tmp_path)
+    os.replace(tmp_path, out_path)
+    return out_path
+
+
+def load_checkpoint(path: str | Path, map_location: str | torch.device = "cpu") -> dict[str, Any]:
+    """Load a checkpoint saved by `save_checkpoint_atomic`."""
+    return torch.load(Path(path), map_location=map_location, weights_only=False)
+
+
+@contextlib.contextmanager
+def save_on_interrupt(save_fn: Callable[[], None]) -> Iterator[None]:
+    """Invoke `save_fn()` atomically before propagating KeyboardInterrupt."""
+    try:
+        yield
+    except KeyboardInterrupt:
+        save_fn()
+        raise
+
+
+def _flatten_dict(d: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in d.items():
+        key = f"{prefix}.{k}" if prefix else str(k)
+        if isinstance(v, dict):
+            out.update(_flatten_dict(v, prefix=key))
+        elif isinstance(v, (list, tuple)):
+            out[key] = str(v)
+        else:
+            out[key] = v
+    return out
+
+
+class MLflowRunLogger:
+    """Context-managed MLflow SQLite logger that also writes a concise header to `/tmp/thesis_sm_progress.log`."""
+
+    def __init__(
+        self,
+        tracking_db: str | Path,
+        experiment_name: str,
+        run_name: str,
+        run_id: str | None = None,
+        enabled: bool = True,
+        progress_log_path: str | Path | None = Path("/tmp/thesis_sm_progress.log"),
+    ) -> None:
+        self.tracking_db = Path(tracking_db).resolve()
+        self.tracking_uri = f"sqlite:///{self.tracking_db.as_posix()}"
+        self.experiment_name = experiment_name
+        self.run_name = run_name
+        self.run_id = run_id
+        self.enabled = bool(enabled)
+        self.progress_log_path = Path(progress_log_path) if progress_log_path is not None else None
+        self._mlflow: Any = None
+        self._active_run: Any = None
+
+    def __enter__(self) -> "MLflowRunLogger":
+        if self.progress_log_path is not None:
+            self.progress_log_path.parent.mkdir(parents=True, exist_ok=True)
+            header = (
+                f"[{dt.datetime.now(dt.timezone.utc).isoformat()}] Starting {self.run_name} "
+                f"(experiment={self.experiment_name})\n"
+                f"Track progress with: mlflow ui --backend-store-uri {self.tracking_uri}\n"
+            )
+            self.progress_log_path.write_text(header, encoding="utf-8")
+
+        if not self.enabled:
+            return self
+
+        import mlflow
+
+        self.tracking_db.parent.mkdir(parents=True, exist_ok=True)
+        mlflow.set_tracking_uri(self.tracking_uri)
+        mlflow.set_experiment(self.experiment_name)
+        self._mlflow = mlflow
+        if self.run_id is not None:
+            self._active_run = mlflow.start_run(run_id=self.run_id)
+        else:
+            self._active_run = mlflow.start_run(run_name=self.run_name)
+        self.run_id = str(self._active_run.info.run_id)
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: BaseException | None, exc_tb: Any) -> bool:
+        if self._mlflow is not None and self._active_run is not None:
+            status = "FAILED" if exc_val is not None else "FINISHED"
+            try:
+                self._mlflow.end_run(status=status)
+            finally:
+                self._active_run = None
+        if self.progress_log_path is not None:
+            state = f"FAILED ({type(exc_val).__name__}: {exc_val})" if exc_val is not None else "FINISHED"
+            with self.progress_log_path.open("a", encoding="utf-8") as f:
+                f.write(f"[{dt.datetime.now(dt.timezone.utc).isoformat()}] {self.run_name} -> {state}\n")
+                f.flush()
+        return False
+
+    def log_params(self, params: dict[str, Any]) -> None:
+        if not self.enabled or self._mlflow is None:
+            return
+        flat = _flatten_dict(params)
+        cleaned = {k: (str(v)[:500] if v is not None else "None") for k, v in flat.items()}
+        items = list(cleaned.items())
+        for i in range(0, len(items), 100):
+            self._mlflow.log_params(dict(items[i : i + 100]))
+
+    def log_metrics(self, metrics: dict[str, float], step: int | None = None) -> None:
+        if not self.enabled or self._mlflow is None:
+            return
+        finite = {k: float(v) for k, v in metrics.items() if v is not None and np.isfinite(float(v))}
+        if finite:
+            self._mlflow.log_metrics(finite, step=step)
+
+    def log_artifact(self, path: str | Path, artifact_path: str | None = None) -> None:
+        if not self.enabled or self._mlflow is None:
+            return
+        self._mlflow.log_artifact(str(path), artifact_path=artifact_path)
+
+
+class FileProgressLogger:
+    """Atomic-step flushed newline logger writing strictly to `/tmp/thesis_sm_progress.log`."""
+
+    def __init__(
+        self,
+        job_name: str,
+        total: int,
+        log_path: str | Path = Path("/tmp/thesis_sm_progress.log"),
+    ) -> None:
+        self.job_name = job_name
+        self.total = max(1, int(total))
+        self.log_path = Path(log_path)
+        self._start_t = time.monotonic()
+        self._done = 0
+
+    def __enter__(self) -> "FileProgressLogger":
+        self._start_t = time.monotonic()
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.log_path.open("w", encoding="utf-8") as f:
+            f.write(f"[{dt.datetime.now(dt.timezone.utc).isoformat()}] START {self.job_name} (total={self.total})\n")
+            f.flush()
+        return self
+
+    def step(self, done: int | None = None, note: str = "") -> None:
+        self._done = self._done + 1 if done is None else int(done)
+        elapsed = max(1e-6, time.monotonic() - self._start_t)
+        rate = self._done / elapsed
+        rem = max(0, self.total - self._done)
+        eta_s = rem / rate if rate > 0 else 0.0
+        pct = min(100.0, 100.0 * self._done / self.total)
+        suffix = f" | {note}" if note else ""
+        line = f"[{self._done}/{self.total} | {pct:5.1f}%] {rate:.2f} it/s | ETA {eta_s:.1f}s{suffix}\n"
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
+
+    def finish(self, summary: str = "") -> None:
+        elapsed = time.monotonic() - self._start_t
+        msg = f"DONE {self.job_name} in {elapsed:.1f}s"
+        if summary:
+            msg += f" | {summary}"
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(f"[{dt.datetime.now(dt.timezone.utc).isoformat()}] {msg}\n")
+            f.flush()
+
+    def __exit__(self, exc_type: Any, exc_val: BaseException | None, exc_tb: Any) -> bool:
+        if exc_val is not None:
+            with self.log_path.open("a", encoding="utf-8") as f:
+                f.write(f"[{dt.datetime.now(dt.timezone.utc).isoformat()}] FAILED {self.job_name}: {exc_val}\n")
+                f.flush()
+            return False
+        self.finish()
+        return False

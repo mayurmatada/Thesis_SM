@@ -1,0 +1,250 @@
+"""Typed dataclass configuration and YAML loader for Step 4B downscaling experiments."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field, is_dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+def _serialize_value(value: Any) -> Any:
+    if is_dataclass(value) and not isinstance(value, type):
+        return {k: _serialize_value(v) for k, v in asdict(value).items()}
+    if isinstance(value, Path):
+        return value.as_posix()
+    if isinstance(value, (tuple, list)):
+        return [_serialize_value(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _serialize_value(v) for k, v in value.items()}
+    return value
+
+
+@dataclass
+class DataPathsConfig:
+    """Paths to pipeline config, compiled base arrays, downscale contract, and outputs."""
+
+    pipeline_config: Path = Path("configs/oklahoma.yaml")
+    compiled_dir: Path = Path("Data/Oklahoma/Compiled")
+    downscale_dir: Path = Path("Data/Oklahoma/Compiled/downscale")
+    proxies_dir: Path = Path("Data/Oklahoma/Compiled/downscale/proxies")
+    checkpoints_dir: Path = Path("Checkpoints/Step4B/exp00")
+    outputs_dir: Path = Path("Outputs/Step4B/exp00")
+    mlflow_db: Path = Path("Outputs/Step4B/mlflow.db")
+    n_folds: int = 5
+    block_size_9km: int = 9
+    min_valid_frac_9km: float = 0.5
+
+    def __post_init__(self) -> None:
+        self.pipeline_config = Path(self.pipeline_config)
+        self.compiled_dir = Path(self.compiled_dir)
+        self.downscale_dir = Path(self.downscale_dir)
+        self.proxies_dir = Path(self.proxies_dir)
+        self.checkpoints_dir = Path(self.checkpoints_dir)
+        self.outputs_dir = Path(self.outputs_dir)
+        self.mlflow_db = Path(self.mlflow_db)
+        if self.n_folds < 2:
+            raise ValueError(f"n_folds must be >= 2, got {self.n_folds}")
+        if self.block_size_9km < 1:
+            raise ValueError(f"block_size_9km must be >= 1, got {self.block_size_9km}")
+        if not (0.0 <= self.min_valid_frac_9km <= 1.0):
+            raise ValueError(f"min_valid_frac_9km must be in [0, 1], got {self.min_valid_frac_9km}")
+
+
+@dataclass
+class ModelConfig:
+    """Architecture hyperparameters for Step 4B downscaling backbones."""
+
+    arch: str = "exp00_res_attn_unet"
+    in_channels: int = 30
+    out_channels: int = 1
+    channels: tuple[int, ...] = (32, 64, 128, 256)
+    norm_groups: int = 8
+    decoder_dropout: float = 0.15
+    pad_multiple: int = 16
+    activation_checkpointing: bool = False
+
+    def __post_init__(self) -> None:
+        self.channels = tuple(int(c) for c in self.channels)
+        if self.in_channels < 1 or self.out_channels < 1:
+            raise ValueError(f"in_channels and out_channels must be >= 1, got {self.in_channels}, {self.out_channels}")
+        if len(self.channels) < 2 or any(c < 1 for c in self.channels):
+            raise ValueError(f"channels must contain >= 2 positive ints, got {self.channels}")
+        if self.norm_groups < 1:
+            raise ValueError(f"norm_groups must be >= 1, got {self.norm_groups}")
+        if not (0.0 <= self.decoder_dropout < 1.0):
+            raise ValueError(f"decoder_dropout must be in [0, 1), got {self.decoder_dropout}")
+        if self.pad_multiple < 1 or (self.pad_multiple & (self.pad_multiple - 1)) != 0:
+            raise ValueError(f"pad_multiple must be a positive power of 2, got {self.pad_multiple}")
+
+
+@dataclass
+class Stage1LGBMConfig:
+    """Stage 1 fold-strict 9 km -> 1 km LightGBM proxy hyperparameters."""
+
+    max_depth_grid: tuple[int, ...] = (6, 8)
+    min_child_samples_grid: tuple[int, ...] = (50, 100, 200)
+    num_leaves_by_depth: dict[int, int] = field(default_factory=lambda: {6: 31, 8: 63})
+    n_estimators: int = 600
+    learning_rate: float = 0.05
+    colsample_bytree: float = 0.8
+    subsample: float = 0.8
+    subsample_freq: int = 1
+    reg_lambda: float = 1.0
+    max_train_rows: int = 500_000
+    proxy_dtype: str = "float32"
+    n_jobs: int = 4
+
+    def __post_init__(self) -> None:
+        self.max_depth_grid = tuple(int(v) for v in self.max_depth_grid)
+        self.min_child_samples_grid = tuple(int(v) for v in self.min_child_samples_grid)
+        self.num_leaves_by_depth = {int(k): int(v) for k, v in self.num_leaves_by_depth.items()}
+        if self.n_estimators < 1 or self.learning_rate <= 0.0:
+            raise ValueError("n_estimators must be >= 1 and learning_rate > 0")
+        if not (0.0 < self.colsample_bytree <= 1.0) or not (0.0 < self.subsample <= 1.0):
+            raise ValueError("colsample_bytree and subsample must be in (0, 1]")
+        if self.proxy_dtype not in ("float16", "float32"):
+            raise ValueError(f"proxy_dtype must be 'float16' or 'float32', got {self.proxy_dtype!r}")
+
+
+@dataclass
+class Stage1UNetConfig:
+    """Stage 1 dense proxy pretraining schedule and loss configuration."""
+
+    epochs: int = 30
+    warmup_epochs: int = 2
+    lr: float = 3e-4
+    min_lr: float = 1e-5
+    weight_decay: float = 1e-4
+    grad_clip: float = 1.0
+    ema_decay: float = 0.995
+    huber_delta: float = 0.02
+    w_ssim: float = 0.15
+    ssim_window_size: int = 11
+    ssim_data_range: float = 0.5
+    smap_dropout_prob: float = 0.20
+    early_stop_patience: int = 7
+    save_every_steps: int = 200
+
+    def __post_init__(self) -> None:
+        if self.epochs < 1 or self.warmup_epochs < 0:
+            raise ValueError("epochs must be >= 1 and warmup_epochs >= 0")
+        if self.lr <= 0.0 or self.min_lr < 0.0:
+            raise ValueError("lr must be > 0 and min_lr >= 0")
+        if not (0.0 <= self.smap_dropout_prob <= 1.0):
+            raise ValueError(f"smap_dropout_prob must be in [0, 1], got {self.smap_dropout_prob}")
+        if self.huber_delta <= 0.0 or self.w_ssim < 0.0:
+            raise ValueError("huber_delta must be > 0 and w_ssim >= 0")
+        if self.ssim_window_size < 3 or self.ssim_window_size % 2 == 0:
+            raise ValueError(f"ssim_window_size must be an odd int >= 3, got {self.ssim_window_size}")
+
+
+@dataclass
+class Stage2UNetConfig:
+    """Stage 2 sparse ground fine-tuning, inner sweep, and composite loss config."""
+
+    epochs: int = 25
+    freeze_encoder_levels: tuple[int, ...] = (0, 1, 2)
+    encoder_deep_lr: float = 1e-6
+    encoder_deep_min_lr: float = 1e-7
+    decoder_lr: float = 1e-5
+    decoder_min_lr: float = 1e-6
+    weight_decay: float = 1e-4
+    grad_clip: float = 1.0
+    ema_decay: float = 0.995
+    huber_delta: float = 0.02
+    lambda_mass: float = 0.5
+    lambda_anom: float = 0.5
+    lambda_bnd: float = 1.0
+    lambda_mass_grid: tuple[float, ...] = (0.2, 0.5, 1.0)
+    lambda_anom_grid: tuple[float, ...] = (0.25, 0.5, 1.0)
+    inner_val_fold: int = 1
+    inner_r2_9km_min: float = 0.95
+    bias_ema_momentum: float = 0.95
+    year_stratified_sampling: bool = True
+    save_every_steps: int = 200
+
+    def __post_init__(self) -> None:
+        self.freeze_encoder_levels = tuple(int(i) for i in self.freeze_encoder_levels)
+        self.lambda_mass_grid = tuple(float(v) for v in self.lambda_mass_grid)
+        self.lambda_anom_grid = tuple(float(v) for v in self.lambda_anom_grid)
+        if self.epochs < 1:
+            raise ValueError(f"epochs must be >= 1, got {self.epochs}")
+        if self.encoder_deep_lr <= 0.0 or self.decoder_lr <= 0.0:
+            raise ValueError("Stage 2 learning rates must be > 0")
+        if self.huber_delta <= 0.0 or self.lambda_mass < 0.0 or self.lambda_anom < 0.0 or self.lambda_bnd < 0.0:
+            raise ValueError("Loss weights must be non-negative and huber_delta > 0")
+        if not (0.0 <= self.bias_ema_momentum < 1.0):
+            raise ValueError(f"bias_ema_momentum must be in [0, 1), got {self.bias_ema_momentum}")
+
+
+@dataclass
+class RuntimeConfig:
+    """Explicit batching, compilation, and MLflow logging runtime settings."""
+
+    seed: int = 42
+    deterministic: bool = False
+    micro_batch_size: int = 4
+    grad_accum_steps: int = 4
+    loader_threads: int = 3
+    loader_prefetch: int = 4
+    use_amp: bool = True
+    use_channels_last: bool = True
+    use_compile: bool = True
+    mlflow_experiment: str = "Thesis_SM_Step4B"
+    progress_log_path: Path = Path("/tmp/thesis_sm_progress.log")
+
+    def __post_init__(self) -> None:
+        self.progress_log_path = Path(self.progress_log_path)
+        self.micro_batch_size = int(self.micro_batch_size)
+        self.grad_accum_steps = int(self.grad_accum_steps)
+        if self.micro_batch_size < 1:
+            raise ValueError(f"micro_batch_size must be >= 1, got {self.micro_batch_size}")
+        if self.grad_accum_steps < 1:
+            raise ValueError(f"grad_accum_steps must be >= 1, got {self.grad_accum_steps}")
+        if self.loader_threads < 1 or self.loader_prefetch < 1:
+            raise ValueError("loader_threads and loader_prefetch must be >= 1")
+
+    @property
+    def effective_batch_size(self) -> int:
+        return self.micro_batch_size * self.grad_accum_steps
+
+
+@dataclass
+class ExperimentConfig:
+    """Top-level Step 4B experiment configuration."""
+
+    name: str = "exp00_unet"
+    description: str = "EXP-00 Reference 32-base Residual Attention U-Net"
+    data: DataPathsConfig = field(default_factory=DataPathsConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
+    stage1_lgbm: Stage1LGBMConfig = field(default_factory=Stage1LGBMConfig)
+    stage1_unet: Stage1UNetConfig = field(default_factory=Stage1UNetConfig)
+    stage2_unet: Stage2UNetConfig = field(default_factory=Stage2UNetConfig)
+    runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize configuration to a plain JSON/YAML-compatible dictionary."""
+        return _serialize_value(self)
+
+
+def load_experiment_config(path: str | Path) -> ExperimentConfig:
+    """Load and validate an ExperimentConfig from a YAML file."""
+    cfg_path = Path(path)
+    with cfg_path.open("r", encoding="utf-8") as f:
+        raw = yaml.safe_load(f) or {}
+
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected mapping at root of {cfg_path}, got {type(raw).__name__}")
+
+    return ExperimentConfig(
+        name=str(raw.get("name", "exp00_unet")),
+        description=str(raw.get("description", "EXP-00 Reference 32-base Residual Attention U-Net")),
+        data=DataPathsConfig(**(raw.get("data") or {})),
+        model=ModelConfig(**(raw.get("model") or {})),
+        stage1_lgbm=Stage1LGBMConfig(**(raw.get("stage1_lgbm") or {})),
+        stage1_unet=Stage1UNetConfig(**(raw.get("stage1_unet") or {})),
+        stage2_unet=Stage2UNetConfig(**(raw.get("stage2_unet") or {})),
+        runtime=RuntimeConfig(**(raw.get("runtime") or {})),
+    )
