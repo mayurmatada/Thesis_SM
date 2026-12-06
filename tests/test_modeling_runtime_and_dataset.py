@@ -8,6 +8,7 @@ import random
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import torch
@@ -28,7 +29,9 @@ from thesis_sm.modeling import (
 )
 from thesis_sm.modeling.dataset import (
     DownscaleDataset,
+    GPUInputPreprocessor,
     YearStratifiedDaySampler,
+    raw_threaded_batches,
     threaded_batches,
 )
 from thesis_sm.modeling.runtime import (
@@ -38,6 +41,7 @@ from thesis_sm.modeling.runtime import (
     amp_autocast,
     bootstrap_environment,
     build_adamw,
+    ensure_mlflow_ui_running,
     get_device,
     load_checkpoint,
     maybe_compile_model,
@@ -143,8 +147,8 @@ class TestModelingConfigRuntimeAndDataset(unittest.TestCase):
         self.assertEqual(cfg.model.arch, "exp00_res_attn_unet")
         self.assertEqual(cfg.model.channels, (32, 64, 128, 256))
         self.assertEqual(cfg.model.in_channels, 30)
-        self.assertEqual(cfg.runtime.micro_batch_size, 4)
-        self.assertEqual(cfg.runtime.grad_accum_steps, 4)
+        self.assertEqual(cfg.runtime.micro_batch_size, 8)
+        self.assertEqual(cfg.runtime.grad_accum_steps, 2)
         self.assertEqual(cfg.runtime.effective_batch_size, 16)
 
         d = cfg.to_dict()
@@ -267,10 +271,21 @@ class TestModelingConfigRuntimeAndDataset(unittest.TestCase):
             ) as logger:
                 logger.log_params({"model": {"arch": "exp00"}, "lr": 1e-3})
                 logger.log_metrics({"loss": 0.123, "bad": float("nan")}, step=1)
+                logger.log_progress_line("Ep 01/02 | val=0.12345")
                 run_id = logger.run_id
+                exp_id = logger.experiment_id
                 self.assertIsNotNone(run_id)
+                self.assertIsNotNone(exp_id)
+                self.assertEqual(
+                    logger.run_url(),
+                    f"http://127.0.0.1:5000/#/experiments/{exp_id}/runs/{run_id}",
+                )
+                self.assertIn("mlflow ui --backend-store-uri", logger.ui_command())
             self.assertTrue(db_path.exists())
-            self.assertIn("mlflow ui --backend-store-uri", ml_log.read_text(encoding="utf-8"))
+            ml_txt = ml_log.read_text(encoding="utf-8")
+            self.assertIn("mlflow ui --backend-store-uri", ml_txt)
+            self.assertIn(f"http://127.0.0.1:5000/#/experiments/{exp_id}/runs/{run_id}", ml_txt)
+            self.assertIn("Ep 01/02 | val=0.12345", ml_txt)
 
             # Resume existing run_id and disabled logger no-op
             with MLflowRunLogger(
@@ -293,6 +308,48 @@ class TestModelingConfigRuntimeAndDataset(unittest.TestCase):
                 disabled.log_params({"a": 1})
                 disabled.log_metrics({"b": 2.0})
                 self.assertIsNone(disabled.run_id)
+
+    def test_ensure_mlflow_ui_running_states(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            db_path = tdir / "mlflow.db"
+            log_path = tdir / "ui.log"
+
+            # 1) Port already open -> already_running without spawning Popen
+            with mock.patch("thesis_sm.modeling.runtime._is_tcp_port_open", return_value=True), mock.patch(
+                "thesis_sm.modeling.runtime.subprocess.Popen"
+            ) as popen_mock:
+                res = ensure_mlflow_ui_running(db_path, port=5055, ui_log_path=log_path)
+            self.assertEqual(res["status"], "already_running")
+            self.assertEqual(res["url"], "http://127.0.0.1:5055")
+            popen_mock.assert_not_called()
+
+            # 2) Port closed -> spawns Popen, waits until port opens -> started
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 4242
+            fake_proc.poll.return_value = None
+            with mock.patch(
+                "thesis_sm.modeling.runtime._is_tcp_port_open", side_effect=[False, False, True]
+            ), mock.patch("thesis_sm.modeling.runtime.subprocess.Popen", return_value=fake_proc) as popen_mock, mock.patch(
+                "thesis_sm.modeling.runtime.time.sleep"
+            ):
+                res = ensure_mlflow_ui_running(db_path, port=5055, wait_s=2.0, ui_log_path=log_path)
+            self.assertEqual(res["status"], "started")
+            self.assertEqual(res["pid"], 4242)
+            self.assertEqual(res["url"], "http://127.0.0.1:5055")
+            popen_mock.assert_called_once()
+
+            # 3) Subprocess exits immediately -> failed gracefully without raising
+            dead_proc = mock.MagicMock()
+            dead_proc.pid = 9999
+            dead_proc.poll.return_value = 1
+            dead_proc.returncode = 1
+            with mock.patch("thesis_sm.modeling.runtime._is_tcp_port_open", return_value=False), mock.patch(
+                "thesis_sm.modeling.runtime.subprocess.Popen", return_value=dead_proc
+            ):
+                res = ensure_mlflow_ui_running(db_path, port=5055, wait_s=1.0, ui_log_path=log_path)
+            self.assertEqual(res["status"], "failed")
+            self.assertIn("exited with code 1", res["error"])
 
     def test_downscale_dataset_transforms_stages_smap_dropout_and_batching(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -367,6 +424,58 @@ class TestModelingConfigRuntimeAndDataset(unittest.TestCase):
             self.assertEqual(len(batches_drop), 1)
             self.assertEqual(list(threaded_batches(ds2, [], batch_size=2)), [])
 
+    def test_raw_threaded_batches_and_gpu_preprocessor_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dates = ["2019-05-01", "2019-06-01", "2020-05-01", "2020-06-01", "2021-05-01", "2021-06-01"]
+            t_len, h, w = len(dates), 10, 12
+            comp, ds_dir = _build_synthetic_downscale_workspace(root, dates, h=h, w=w)
+
+            p_path = root / "proxy_f32.dat"
+            pmm = np.memmap(p_path, dtype=np.float32, mode="w+", shape=(t_len, h, w))
+            for t in range(t_len):
+                pmm[t] = 0.01 * (t + 1)
+            pmm.flush()
+            del pmm
+
+            ds1 = DownscaleDataset(comp, ds_dir, val_fold=0, stage="stage1", proxy_path=p_path, proxy_dtype="float32")
+            ref_items = [ds1[i] for i in range(t_len)]
+            ref_x = torch.stack([it["x"] for it in ref_items], dim=0)
+            ref_sm = torch.stack([it["sm_surface"] for it in ref_items], dim=0)
+            ref_tgt = torch.stack([it["target_delta"] for it in ref_items], dim=0)
+            ref_msk = torch.stack([it["target_mask"] for it in ref_items], dim=0)
+
+            devices = [torch.device("cpu")]
+            if torch.cuda.is_available():
+                devices.append(torch.device("cuda"))
+
+            for dev in devices:
+                preproc = GPUInputPreprocessor(ds1, device=dev)
+                got_x, got_sm, got_tgt, got_msk = [], [], [], []
+                for b in raw_threaded_batches(
+                    ds1,
+                    np.arange(t_len),
+                    batch_size=4,
+                    workers=2,
+                    prefetch=2,
+                    pin_memory=(dev.type == "cuda"),
+                    drop_last=False,
+                    pad_to_batch_size=True,
+                ):
+                    actual_b = int(b["actual_batch_size"])
+                    self.assertEqual(tuple(b["dyn_raw"].shape[:2]), (4, len(ds1.dyn_channels)))
+                    gb = preproc.transform(b["dyn_raw"], b["lst_raw"], b["target_raw"], use_channels_last=True)
+                    self.assertEqual(tuple(gb["x"].shape), (4, 30, h, w))
+                    got_x.append(gb["x"][:actual_b].cpu())
+                    got_sm.append(gb["sm_surface"][:actual_b].cpu())
+                    got_tgt.append(gb["target_delta"][:actual_b].cpu())
+                    got_msk.append(gb["target_mask"][:actual_b].cpu())
+
+                self.assertTrue(torch.allclose(torch.cat(got_x, dim=0), ref_x, atol=1e-5))
+                self.assertTrue(torch.allclose(torch.cat(got_sm, dim=0), ref_sm, atol=1e-6))
+                self.assertTrue(torch.allclose(torch.cat(got_tgt, dim=0), ref_tgt, atol=1e-6))
+                self.assertTrue(torch.equal(torch.cat(got_msk, dim=0), ref_msk))
+
     def test_year_stratified_sampler_imbalanced_years_and_determinism(self) -> None:
         # 2 days in 2015 vs 20 days in 2020 -> balanced per calendar year
         dates = ["2015-04-01", "2015-05-01"] + [f"2020-06-{d:02d}" for d in range(1, 21)]
@@ -392,19 +501,48 @@ class TestModelingConfigRuntimeAndDataset(unittest.TestCase):
         self.assertEqual((a0.command, a0.overwrite), ("eval-smap-baseline", True))
         a1 = parser.parse_args(["train-stage1-lgbm", "--config", "c.yaml", "--fold", "0", "--smoke-test", "--n-jobs", "2", "--skip-maps"])
         self.assertEqual((a1.command, a1.fold, a1.smoke_test, a1.n_jobs, a1.skip_maps), ("train-stage1-lgbm", 0, True, 2, True))
-        a2 = parser.parse_args(["train-stage1-unet", "--config", "c.yaml", "--fold", "1", "--no-compile", "--resume"])
-        self.assertEqual((a2.command, a2.fold, a2.no_compile, a2.resume), ("train-stage1-unet", 1, True, True))
+        a2 = parser.parse_args(
+            [
+                "train-stage1-unet",
+                "--config",
+                "c.yaml",
+                "--fold",
+                "1",
+                "--no-compile",
+                "--resume",
+                "--overwrite",
+                "--eval-only",
+                "--no-progress",
+                "--no-mlflow-ui",
+                "--mlflow-port",
+                "5055",
+            ]
+        )
+        self.assertEqual(
+            (
+                a2.command,
+                a2.fold,
+                a2.no_compile,
+                a2.resume,
+                a2.overwrite,
+                a2.eval_only,
+                a2.no_progress,
+                a2.no_mlflow_ui,
+                a2.mlflow_port,
+            ),
+            ("train-stage1-unet", 1, True, True, True, True, True, True, 5055),
+        )
+        a2_all = parser.parse_args(["train-stage1-unet", "--config", "c.yaml"])
+        self.assertIsNone(a2_all.fold)
+        self.assertFalse(a2_all.no_mlflow_ui)
+        self.assertEqual(a2_all.mlflow_port, 5000)
         a3 = parser.parse_args(["train-stage2-unet", "--config", "c.yaml", "--fold", "0", "--mode", "inner_sweep"])
         self.assertEqual((a3.command, a3.fold, a3.mode), ("train-stage2-unet", 0, "inner_sweep"))
         a4 = parser.parse_args(["eval-4b", "--run-dir", "Outputs/Step4B/exp00", "--config", "configs/exp00_unet.yaml"])
         self.assertEqual(a4.command, "eval-4b")
 
-        for argv in (
-            ["train-stage1-unet", "--config", "c.yaml", "--fold", "0"],
-            ["train-stage2-unet", "--config", "c.yaml", "--fold", "0"],
-        ):
-            with self.assertRaises(NotImplementedError):
-                main(argv)
+        with self.assertRaises(NotImplementedError):
+            main(["train-stage2-unet", "--config", "c.yaml", "--fold", "0"])
 
 
 if __name__ == "__main__":
