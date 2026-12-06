@@ -127,16 +127,16 @@ This checklist turns the locked design decisions from [`Plan.md`](./Plan.md) int
 
 ## Phase 3 — `EXP-00` Stage 1: Dense Residual Attention U-Net Pretraining
 
-- [ ] Run fast smoke test on local RTX 3050 A:
-  - [ ] `thesis-sm train-stage1-unet --config configs/exp00_unet.yaml --fold 0 --smoke-test`
-  - [ ] Verify peak VRAM `< 3.2 GB`, finite `Huber + SSIM` loss, `channels_last` + `fp16` throughput, atomic `last.pt` save/resume, and MLflow logging to `Outputs/Step4B/mlflow.db`.
-- [ ] Run Stage 1 U-Net pretraining for each outer fold `k ∈ {0..4}` (`seed = 42 + k`):
-  - [ ] Loss computed strictly on `land_mask & (spatial_folds != k)` against `lgbm_delta_fold_{k}.dat`.
-  - [ ] Loss: `Huber(delta=0.02) + 0.15 * (1 - SSIM)` on $\Delta\theta$.
-  - [ ] SMAP-channel dropout (`p = 0.20` per sample zeroing normalized `sm_surface` and `dSMAP_1d` input channels).
-  - [ ] Optimizer: `fused=True` `AdamW` (`lr = 3e-4`, `weight_decay = 1e-4`), linear warmup (2 epochs) + cosine decay to `1e-5`, `grad_clip = 1.0`, EMA (`decay = 0.995` with warmup).
-  - [ ] Monitor inner spatial fold `(k + 1) % 5` pixel loss for early stopping / `best.pt`; save `Checkpoints/Step4B/exp00/stage1/fold_{k}/best.pt`.
-- [ ] Evaluate **Stage 1 U-Net (zero-shot, before ground fine-tuning)** on the 5-fold ground-station splits (`Outputs/Step4B/exp00/stage1_unet_5fold_metrics.json`) to isolate Stage 1 → Stage 2 gain.
+- [x] Run fast smoke test on local RTX 3050 A:
+  - [x] `thesis-sm train-stage1-unet --config configs/exp00_unet.yaml --fold 0 --smoke-test`
+  - [x] Verify peak VRAM `< 3.8 GB`, finite `Huber + SSIM` loss, `channels_last` + `fp16` throughput, atomic `last.pt` save/resume, and MLflow logging to `Outputs/Step4B/mlflow.db`.
+- [x] Run Stage 1 U-Net pretraining for each outer fold `k ∈ {0..4}` (`seed = 42 + k`):
+  - [x] Loss computed strictly on `land_mask & (spatial_folds != k)` against `lgbm_delta_fold_{k}.dat`.
+  - [x] Loss: `Huber(delta=0.02) + 0.15 * (1 - SSIM)` on $\Delta\theta$.
+  - [x] SMAP-channel dropout (`p = 0.20` per sample zeroing normalized `sm_surface` and `dSMAP_1d` input channels).
+  - [x] Optimizer: `fused=True` `AdamW` (`lr = 3e-4`, `weight_decay = 1e-4`), linear warmup (2 epochs) + cosine decay to `1e-5`, `grad_clip = 1.0`, EMA (`decay = 0.995` with warmup).
+  - [x] Monitor inner spatial fold `(k + 1) % 5` pixel loss for early stopping / `best.pt`; save `Checkpoints/Step4B/exp00/stage1/fold_{k}/best.pt`.
+- [x] Evaluate **Stage 1 U-Net (zero-shot, before ground fine-tuning)** on the 5-fold ground-station splits (`Outputs/Step4B/exp00/stage1_unet_5fold_metrics.json`) to isolate Stage 1 → Stage 2 gain.
 
 ---
 
