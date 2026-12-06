@@ -6,6 +6,10 @@ import contextlib
 import datetime as dt
 import os
 import random
+import shutil
+import socket
+import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
@@ -16,6 +20,8 @@ def bootstrap_environment() -> None:
     """Apply WSL2/Windows CUDA and OpenMP environment guardrails before heavy PyTorch imports."""
     os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
+    os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 
 bootstrap_environment()
@@ -204,6 +210,114 @@ def _flatten_dict(d: dict[str, Any], prefix: str = "") -> dict[str, Any]:
     return out
 
 
+def _is_tcp_port_open(host: str, port: int, timeout: float = 0.2) -> bool:
+    """Return True if a TCP service is accepting connections on `(host, port)`."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_mlflow_ui_running(
+    tracking_db: str | Path,
+    host: str = "127.0.0.1",
+    port: int = 5000,
+    wait_s: float = 8.0,
+    ui_log_path: str | Path = Path("/tmp/thesis_sm_mlflow_ui.log"),
+) -> dict[str, Any]:
+    """Ensure an MLflow UI server is listening on `host:port`, auto-starting one in background if needed."""
+    db_path = Path(tracking_db).resolve()
+    tracking_uri = f"sqlite:///{db_path.as_posix()}"
+    base_url = f"http://{host}:{int(port)}"
+    log_p = Path(ui_log_path)
+
+    venv_mlflow = Path(sys.executable).with_name("mlflow")
+    if venv_mlflow.is_file() and os.access(venv_mlflow, os.X_OK):
+        mlflow_cmd = [str(venv_mlflow)]
+    else:
+        which_mlflow = shutil.which("mlflow")
+        if which_mlflow:
+            mlflow_cmd = [which_mlflow]
+        else:
+            mlflow_cmd = [sys.executable, "-m", "mlflow"]
+
+    cmd = [
+        *mlflow_cmd,
+        "ui",
+        "--backend-store-uri",
+        tracking_uri,
+        "--host",
+        str(host),
+        "--port",
+        str(int(port)),
+    ]
+    cmd_str = " ".join(cmd)
+
+    if _is_tcp_port_open(host, int(port)):
+        return {
+            "status": "already_running",
+            "url": base_url,
+            "pid": None,
+            "log_path": str(log_p),
+            "command": cmd_str,
+        }
+
+    try:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        log_p.parent.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        env["MLFLOW_DISABLE_AGENT_HINT"] = "1"
+        with log_p.open("a", encoding="utf-8") as log_f:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env=env,
+            )
+    except Exception as exc:
+        return {
+            "status": "failed",
+            "url": base_url,
+            "pid": None,
+            "log_path": str(log_p),
+            "command": cmd_str,
+            "error": str(exc),
+        }
+
+    deadline = time.monotonic() + max(0.0, float(wait_s))
+    while time.monotonic() <= deadline:
+        if _is_tcp_port_open(host, int(port)):
+            return {
+                "status": "started",
+                "url": base_url,
+                "pid": int(proc.pid),
+                "log_path": str(log_p),
+                "command": cmd_str,
+            }
+        rc = proc.poll()
+        if rc is not None:
+            return {
+                "status": "failed",
+                "url": base_url,
+                "pid": int(proc.pid),
+                "log_path": str(log_p),
+                "command": cmd_str,
+                "error": f"exited with code {rc}",
+            }
+        time.sleep(0.2)
+
+    return {
+        "status": "starting",
+        "url": base_url,
+        "pid": int(proc.pid),
+        "log_path": str(log_p),
+        "command": cmd_str,
+    }
+
+
 class MLflowRunLogger:
     """Context-managed MLflow SQLite logger that also writes a concise header to `/tmp/thesis_sm_progress.log`."""
 
@@ -215,41 +329,66 @@ class MLflowRunLogger:
         run_id: str | None = None,
         enabled: bool = True,
         progress_log_path: str | Path | None = Path("/tmp/thesis_sm_progress.log"),
+        port: int = 5000,
     ) -> None:
         self.tracking_db = Path(tracking_db).resolve()
         self.tracking_uri = f"sqlite:///{self.tracking_db.as_posix()}"
         self.experiment_name = experiment_name
         self.run_name = run_name
         self.run_id = run_id
+        self.experiment_id: str | None = None
         self.enabled = bool(enabled)
         self.progress_log_path = Path(progress_log_path) if progress_log_path is not None else None
+        self.ui_port = int(port)
         self._mlflow: Any = None
         self._active_run: Any = None
 
+    def ui_command(self, port: int | None = None) -> str:
+        """Return the CLI command to launch the MLflow tracking UI for this SQLite store."""
+        p = self.ui_port if port is None else int(port)
+        return f"mlflow ui --backend-store-uri {self.tracking_uri} --port {p}"
+
+    def run_url(self, host: str = "127.0.0.1", port: int | None = None) -> str:
+        """Return a clickable MLflow UI URL for the active run (or base UI URL if inactive)."""
+        p = self.ui_port if port is None else int(port)
+        if self.experiment_id is not None and self.run_id is not None:
+            return f"http://{host}:{p}/#/experiments/{self.experiment_id}/runs/{self.run_id}"
+        return f"http://{host}:{p}"
+
+    def log_progress_line(self, message: str) -> None:
+        """Append a single timestamped, flushed status line to `progress_log_path`."""
+        if self.progress_log_path is None:
+            return
+        self.progress_log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.progress_log_path.open("a", encoding="utf-8") as f:
+            f.write(f"[{dt.datetime.now(dt.timezone.utc).isoformat()}] {message}\n")
+            f.flush()
+
     def __enter__(self) -> "MLflowRunLogger":
+        if self.enabled:
+            import mlflow
+
+            self.tracking_db.parent.mkdir(parents=True, exist_ok=True)
+            mlflow.set_tracking_uri(self.tracking_uri)
+            mlflow.set_experiment(self.experiment_name)
+            self._mlflow = mlflow
+            if self.run_id is not None:
+                self._active_run = mlflow.start_run(run_id=self.run_id)
+            else:
+                self._active_run = mlflow.start_run(run_name=self.run_name)
+            self.run_id = str(self._active_run.info.run_id)
+            self.experiment_id = str(self._active_run.info.experiment_id)
+
         if self.progress_log_path is not None:
             self.progress_log_path.parent.mkdir(parents=True, exist_ok=True)
             header = (
                 f"[{dt.datetime.now(dt.timezone.utc).isoformat()}] Starting {self.run_name} "
-                f"(experiment={self.experiment_name})\n"
-                f"Track progress with: mlflow ui --backend-store-uri {self.tracking_uri}\n"
+                f"(experiment={self.experiment_name}, run_id={self.run_id})\n"
+                f"MLflow URL      : {self.run_url()}\n"
+                f"Start MLflow UI : {self.ui_command()}\n"
             )
             self.progress_log_path.write_text(header, encoding="utf-8")
 
-        if not self.enabled:
-            return self
-
-        import mlflow
-
-        self.tracking_db.parent.mkdir(parents=True, exist_ok=True)
-        mlflow.set_tracking_uri(self.tracking_uri)
-        mlflow.set_experiment(self.experiment_name)
-        self._mlflow = mlflow
-        if self.run_id is not None:
-            self._active_run = mlflow.start_run(run_id=self.run_id)
-        else:
-            self._active_run = mlflow.start_run(run_name=self.run_name)
-        self.run_id = str(self._active_run.info.run_id)
         return self
 
     def __exit__(self, exc_type: Any, exc_val: BaseException | None, exc_tb: Any) -> bool:

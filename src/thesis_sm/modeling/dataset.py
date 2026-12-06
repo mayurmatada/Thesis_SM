@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import queue
+import threading
 from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -148,6 +151,7 @@ class DownscaleDataset:
         self.stage = stage
         self.smap_dropout_prob = float(smap_dropout_prob)
         self._rng = np.random.default_rng(int(seed) + 7919 * self.val_fold)
+        self._rng_lock = threading.Lock()
 
         with (self.compiled_dir / "metadata.json").open("r", encoding="utf-8") as f:
             self.base_meta = json.load(f)
@@ -293,10 +297,13 @@ class DownscaleDataset:
 
         x[n_dyn + n_lst :] = self.static_norm
 
-        if self.smap_dropout_prob > 0.0 and self._rng.random() < self.smap_dropout_prob:
-            x[self.sm_surface_out_idx] = 0.0
-            if self.dsmap_out_idx is not None:
-                x[self.dsmap_out_idx] = 0.0
+        if self.smap_dropout_prob > 0.0:
+            with self._rng_lock:
+                do_drop = self._rng.random() < self.smap_dropout_prob
+            if do_drop:
+                x[self.sm_surface_out_idx] = 0.0
+                if self.dsmap_out_idx is not None:
+                    x[self.dsmap_out_idx] = 0.0
 
         sm_raw = np.asarray(self.dyn_mm[t, self.sm_surface_base_idx, :, :], dtype=np.float32)
         sm_clean = np.where(self.valid_land_mask & np.isfinite(sm_raw), sm_raw, 0.0).astype(np.float32)
@@ -324,3 +331,213 @@ class DownscaleDataset:
             sample["station_mask"] = torch.from_numpy(s_mask[None, :, :])
 
         return sample
+
+
+class GPUInputPreprocessor:
+    """Perform log1p, fold-strict standardization, masking, and channel stacking on GPU."""
+
+    def __init__(self, ds: DownscaleDataset, device: torch.device | str) -> None:
+        self.device = torch.device(device)
+        self.stage = ds.stage
+        h, w = ds.grid_shape
+
+        self.sm_local_pos = ds.dyn_channels.index("sm_surface")
+        self._zero_scalar = torch.zeros((), dtype=torch.float32, device=self.device)
+        self.valid_land_mask = torch.from_numpy(ds.valid_land_mask.copy()).view(1, 1, h, w).to(device=self.device)
+        self.fold_mask = torch.from_numpy(ds.fold_mask.copy()).view(1, 1, h, w).to(device=self.device)
+        self.static_norm = torch.from_numpy(ds.static_norm.copy()).unsqueeze(0).to(device=self.device)
+
+        dyn_means = [float(m) for _, m, _ in ds._dyn_stats]
+        dyn_inv_stds = [1.0 / float(s) for _, _, s in ds._dyn_stats]
+        dyn_log1p = [name in ds.log1p_set for name, _, _ in ds._dyn_stats]
+        self.dyn_mean = torch.tensor(dyn_means, dtype=torch.float32, device=self.device).view(1, -1, 1, 1)
+        self.dyn_inv_std = torch.tensor(dyn_inv_stds, dtype=torch.float32, device=self.device).view(1, -1, 1, 1)
+        self.dyn_log1p_mask = torch.tensor(dyn_log1p, dtype=torch.bool, device=self.device).view(1, -1, 1, 1)
+
+        lst_means = [float(m) for _, m, _ in ds._lst_stats]
+        lst_inv_stds = [1.0 / float(s) for _, _, s in ds._lst_stats]
+        lst_norm_flags = [name != "lst_imputed_mask" for name, _, _ in ds._lst_stats]
+        self.lst_mean = torch.tensor(lst_means, dtype=torch.float32, device=self.device).view(1, -1, 1, 1)
+        self.lst_inv_std = torch.tensor(lst_inv_stds, dtype=torch.float32, device=self.device).view(1, -1, 1, 1)
+        self.lst_norm_mask = torch.tensor(lst_norm_flags, dtype=torch.bool, device=self.device).view(1, -1, 1, 1)
+
+    @torch.no_grad()
+    def transform(
+        self,
+        dyn_raw: torch.Tensor,
+        lst_raw: torch.Tensor,
+        target_raw: torch.Tensor | None = None,
+        use_channels_last: bool = True,
+    ) -> dict[str, torch.Tensor]:
+        """Transfer raw CPU tensors asynchronously to `self.device` and build normalized model inputs."""
+        non_blocking = self.device.type == "cuda"
+        dyn_gpu = dyn_raw.to(device=self.device, non_blocking=non_blocking)
+        lst_gpu = lst_raw.to(device=self.device, non_blocking=non_blocking)
+
+        sm_slice = dyn_gpu[:, self.sm_local_pos : self.sm_local_pos + 1]
+        sm_surface = torch.where(self.valid_land_mask & torch.isfinite(sm_slice), sm_slice, self._zero_scalar)
+
+        dyn_finite = torch.isfinite(dyn_gpu)
+        dyn_pos = torch.where(self.dyn_log1p_mask, torch.log1p(torch.clamp(dyn_gpu, min=0.0)), dyn_gpu)
+        dyn_norm = (dyn_pos - self.dyn_mean) * self.dyn_inv_std
+        dyn_norm = torch.where(self.valid_land_mask & dyn_finite & torch.isfinite(dyn_norm), dyn_norm, self._zero_scalar)
+
+        lst_finite = torch.isfinite(lst_gpu)
+        lst_scaled = (lst_gpu - self.lst_mean) * self.lst_inv_std
+        lst_norm = torch.where(self.lst_norm_mask, lst_scaled, lst_gpu)
+        lst_norm = torch.where(self.valid_land_mask & lst_finite & torch.isfinite(lst_norm), lst_norm, self._zero_scalar)
+
+        b = int(dyn_gpu.shape[0])
+        x = torch.cat([dyn_norm, lst_norm, self.static_norm.expand(b, -1, -1, -1)], dim=1)
+        if use_channels_last and x.ndim == 4:
+            x = x.contiguous(memory_format=torch.channels_last)
+
+        out: dict[str, torch.Tensor] = {
+            "x": x,
+            "sm_surface": sm_surface,
+        }
+        if target_raw is not None:
+            t_gpu = target_raw.to(device=self.device, non_blocking=non_blocking)
+            t_mask = self.fold_mask & torch.isfinite(t_gpu)
+            t_clean = torch.where(t_mask, t_gpu, self._zero_scalar)
+            if self.stage == "stage2":
+                out["y_ground"] = t_clean
+                out["station_mask"] = t_mask
+            else:
+                out["target_delta"] = t_clean
+                out["target_mask"] = t_mask
+        return out
+
+
+@dataclass
+class _RawBufferSlot:
+    dyn: torch.Tensor
+    lst: torch.Tensor
+    target: torch.Tensor | None
+    dyn_np: np.ndarray
+    lst_np: np.ndarray
+    target_np: np.ndarray | None
+    cuda_event: Any = None
+
+
+def raw_threaded_batches(
+    ds: DownscaleDataset,
+    indices: Iterable[int] | np.ndarray,
+    batch_size: int,
+    workers: int = 6,
+    prefetch: int = 8,
+    pin_memory: bool = False,
+    drop_last: bool = False,
+    pad_to_batch_size: bool = False,
+) -> Iterator[dict[str, Any]]:
+    """Stream raw memmap slices into a reusable pinned ring buffer via `ThreadPoolExecutor`."""
+    idx_arr = np.asarray(list(indices) if not isinstance(indices, np.ndarray) else indices, dtype=np.int64)
+    if idx_arr.size == 0:
+        return
+
+    bs = max(1, int(batch_size))
+    chunks = [idx_arr[i : i + bs] for i in range(0, len(idx_arr), bs)]
+    if drop_last and chunks and len(chunks[-1]) < bs:
+        chunks = chunks[:-1]
+    if not chunks:
+        return
+
+    h, w = ds.grid_shape
+    n_dyn = len(ds.dyn_indices)
+    n_lst = len(ds.lst_indices)
+    dyn_idx = np.asarray(ds.dyn_indices, dtype=np.intp)
+    lst_idx = np.asarray(ds.lst_indices, dtype=np.intp)
+    target_mm = ds.proxy_mm if ds.stage == "stage1" else (ds.ground_mm if ds.stage == "stage2" else None)
+    dsmap_pos = ds.dsmap_local_pos
+    dsmap_fill = ds.dsmap_day0_fill
+
+    use_pin = bool(pin_memory and torch.cuda.is_available())
+    n_workers = max(1, int(workers))
+    n_prefetch = max(1, int(prefetch))
+    ring_size = min(len(chunks), n_prefetch + 2)
+
+    free_q: queue.Queue[_RawBufferSlot] = queue.Queue()
+    for _ in range(ring_size):
+        dyn_t = torch.empty((bs, n_dyn, h, w), dtype=torch.float32, pin_memory=use_pin)
+        lst_t = torch.empty((bs, n_lst, h, w), dtype=torch.float32, pin_memory=use_pin)
+        tgt_t = torch.empty((bs, 1, h, w), dtype=torch.float32, pin_memory=use_pin) if target_mm is not None else None
+        evt = torch.cuda.Event() if use_pin else None
+        free_q.put(
+            _RawBufferSlot(
+                dyn=dyn_t,
+                lst=lst_t,
+                target=tgt_t,
+                dyn_np=dyn_t.numpy(),
+                lst_np=lst_t.numpy(),
+                target_np=tgt_t.numpy() if tgt_t is not None else None,
+                cuda_event=evt,
+            )
+        )
+
+    def _fill_slot(slot: _RawBufferSlot, chunk: np.ndarray) -> tuple[_RawBufferSlot, np.ndarray, int]:
+        if slot.cuda_event is not None:
+            slot.cuda_event.synchronize()
+        actual_b = int(len(chunk))
+        for i, day_val in enumerate(chunk):
+            t = int(day_val)
+            slot.dyn_np[i] = ds.dyn_mm[t, dyn_idx]
+            if t == 0 and dsmap_pos is not None:
+                ds_slice = slot.dyn_np[i, dsmap_pos]
+                slot.dyn_np[i, dsmap_pos] = np.where(np.isfinite(ds_slice), ds_slice, dsmap_fill)
+            slot.lst_np[i] = ds.lst_mm[t, lst_idx]
+            if slot.target_np is not None and target_mm is not None:
+                slot.target_np[i, 0] = target_mm[t]
+        if pad_to_batch_size and actual_b < bs:
+            slot.dyn_np[actual_b:] = 0.0
+            slot.lst_np[actual_b:] = 0.0
+            if slot.target_np is not None:
+                slot.target_np[actual_b:] = np.nan
+        return slot, chunk, actual_b
+
+    it = iter(chunks)
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        q: deque[Any] = deque()
+        for _ in range(min(n_prefetch, len(chunks))):
+            chunk = next(it, None)
+            if chunk is None:
+                break
+            q.append(pool.submit(_fill_slot, free_q.get(), chunk))
+
+        try:
+            while q:
+                fut = q.popleft()
+                slot, chunk, actual_b = fut.result()
+
+                nxt = next(it, None)
+                if nxt is not None:
+                    q.append(pool.submit(_fill_slot, free_q.get(), nxt))
+
+                if pad_to_batch_size or actual_b == bs:
+                    dyn_out = slot.dyn
+                    lst_out = slot.lst
+                    tgt_out = slot.target
+                else:
+                    dyn_out = slot.dyn[:actual_b]
+                    lst_out = slot.lst[:actual_b]
+                    tgt_out = slot.target[:actual_b] if slot.target is not None else None
+
+                batch_dict: dict[str, Any] = {
+                    "day_idx": torch.as_tensor(chunk, dtype=torch.int64),
+                    "dyn_raw": dyn_out,
+                    "lst_raw": lst_out,
+                    "target_raw": tgt_out,
+                    "actual_batch_size": actual_b,
+                }
+                try:
+                    yield batch_dict
+                finally:
+                    if slot.cuda_event is not None:
+                        slot.cuda_event.record()
+                    free_q.put(slot)
+        finally:
+            while q:
+                try:
+                    s, _, _ = q.popleft().result()
+                    free_q.put(s)
+                except Exception:
+                    pass

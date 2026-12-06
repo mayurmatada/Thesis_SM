@@ -82,10 +82,10 @@ stage2_unet:
 runtime:
   seed: 42
   deterministic: false
-  micro_batch_size: 4
-  grad_accum_steps: 4
-  loader_threads: 3
-  loader_prefetch: 4
+  micro_batch_size: 8
+  grad_accum_steps: 2
+  loader_threads: 6
+  loader_prefetch: 8
   use_amp: true
   use_channels_last: true
   use_compile: true

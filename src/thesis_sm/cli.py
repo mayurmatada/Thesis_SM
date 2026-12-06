@@ -144,8 +144,21 @@ def _cmd_train_stage1_lgbm(args: argparse.Namespace) -> None:
 
 
 def _cmd_train_stage1_unet(args: argparse.Namespace) -> None:
-    raise NotImplementedError(
-        "train-stage1-unet driver will be implemented in Phase 3 (src/thesis_sm/modeling/train_stage1.py)."
+    from thesis_sm.modeling.config import load_experiment_config
+    from thesis_sm.modeling.train_stage1 import run_stage1_unet
+
+    exp_cfg = load_experiment_config(args.config)
+    run_stage1_unet(
+        exp_cfg,
+        fold=args.fold,
+        smoke_test=args.smoke_test,
+        no_compile=args.no_compile,
+        resume=args.resume,
+        overwrite=args.overwrite,
+        eval_only=args.eval_only,
+        show_progress=not args.no_progress,
+        launch_mlflow_ui=not args.no_mlflow_ui,
+        mlflow_port=args.mlflow_port,
     )
 
 
@@ -278,13 +291,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_s1_unet = sub.add_parser(
         "train-stage1-unet",
-        help="Run Stage 1 dense proxy U-Net pretraining for one outer fold",
+        help="Run Stage 1 dense proxy U-Net pretraining and zero-shot evaluation",
     )
     add_cfg(p_s1_unet)
-    p_s1_unet.add_argument("--fold", type=int, required=True, help="Outer spatial CV fold (0..4)")
+    p_s1_unet.add_argument("--fold", type=int, default=None, help="Optional single outer spatial CV fold (0..4)")
     p_s1_unet.add_argument("--smoke-test", action="store_true", help="Run a fast VRAM/loss smoke test")
     p_s1_unet.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
     p_s1_unet.add_argument("--resume", action="store_true", help="Resume from last.pt if present")
+    p_s1_unet.add_argument("--overwrite", action="store_true", help="Overwrite completed checkpoints")
+    p_s1_unet.add_argument("--eval-only", action="store_true", help="Skip training and score existing best.pt checkpoints")
+    p_s1_unet.add_argument("--no-progress", action="store_true", help="Disable live tqdm progress bars")
+    p_s1_unet.add_argument("--no-mlflow-ui", action="store_true", help="Do not auto-launch the MLflow UI web server")
+    p_s1_unet.add_argument(
+        "--mlflow-port",
+        type=int,
+        default=5000,
+        help="Port for MLflow UI links and auto-launch (default: 5000)",
+    )
     p_s1_unet.set_defaults(func=_cmd_train_stage1_unet)
 
     p_s2_unet = sub.add_parser(

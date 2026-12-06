@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 
 import torch
 import torch.nn as nn
@@ -10,14 +11,24 @@ import torch.nn.functional as F
 
 from thesis_sm.modeling.spatial_ops import aggregate_9km_torch
 
+_GAUSSIAN_KERNEL_CACHE: dict[tuple[int, float, int, str], torch.Tensor] = {}
+_GAUSSIAN_CACHE_LOCK = threading.Lock()
+
 
 def _gaussian_window_2d(window_size: int, sigma: float, channels: int, device: torch.device) -> torch.Tensor:
+    key = (int(window_size), float(sigma), int(channels), str(device))
+    cached = _GAUSSIAN_KERNEL_CACHE.get(key)
+    if cached is not None:
+        return cached
     coords = torch.arange(window_size, dtype=torch.float32, device=device) - (window_size - 1) / 2.0
     g1d = torch.exp(-(coords * coords) / (2.0 * sigma * sigma))
     g1d = g1d / g1d.sum()
     g2d = torch.outer(g1d, g1d)
     g2d = g2d / g2d.sum()
-    return g2d.view(1, 1, window_size, window_size).expand(channels, 1, window_size, window_size).contiguous()
+    kernel = g2d.view(1, 1, window_size, window_size).expand(channels, 1, window_size, window_size).contiguous()
+    with _GAUSSIAN_CACHE_LOCK:
+        _GAUSSIAN_KERNEL_CACHE[key] = kernel
+    return kernel
 
 
 def _align_mask(mask: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
@@ -40,9 +51,6 @@ def masked_ssim_loss(
     """Compute `1 - SSIM` strictly over `mask == True` pixels using normalized Gaussian convolution."""
     with torch.amp.autocast(device_type=pred.device.type, enabled=False):
         m_bool = _align_mask(mask, pred)
-        if not bool(m_bool.any()):
-            return torch.zeros((), device=pred.device, dtype=torch.float32)
-
         p = torch.where(m_bool, pred.float(), torch.zeros_like(pred, dtype=torch.float32))
         y = torch.where(m_bool, target.float(), torch.zeros_like(target, dtype=torch.float32))
         m_f = m_bool.to(dtype=torch.float32)
