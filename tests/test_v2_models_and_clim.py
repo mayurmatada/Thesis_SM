@@ -185,6 +185,240 @@ class TestV2ModelsClimAndLosses(unittest.TestCase):
             places=3,
         )
 
+    def test_static_film_identity_init_outlier_clamping_and_lr_groups(self) -> None:
+        from thesis_sm.modeling.config import ExperimentConfig
+        from thesis_sm.modeling.train_v2 import build_v2_param_groups
+        from thesis_sm.models.local_unet import StaticFiLMModulator
+
+        film = StaticFiLMModulator(static_channels=8, feature_channels=32, hidden_dim=16)
+        film.eval()
+        h = torch.randn(2, 32, 16, 16)
+        xs = torch.randn(2, 8, 16, 16)
+        # Exact identity at initialization
+        out_init = film(h, xs)
+        self.assertAlmostEqual(float((out_init - h).abs().max().item()), 0.0, places=6)
+
+        # Even after non-zero weights and extreme +/-50 sigma outliers, output remains bounded in +-15%
+        with torch.no_grad():
+            film.net[-1].weight.fill_(0.5)
+            film.net[-1].bias.fill_(0.1)
+        xs_extreme = xs.clone()
+        xs_extreme[:, :, 0, 0] = 50.0
+        xs_extreme[:, :, 0, 1] = -50.0
+        xs_clamped_ref = xs_extreme.clamp(min=-4.0, max=4.0)
+        out_ext = film(h, xs_extreme)
+        out_ref = film(h, xs_clamped_ref)
+        self.assertTrue(torch.isfinite(out_ext).all())
+        self.assertAlmostEqual(float((out_ext - out_ref).abs().max().item()), 0.0, places=6)
+        # Boundedness: |out - h| <= 0.15 * |h| + 0.15
+        bound = 0.15 * h.abs() + 0.15 + 1e-5
+        self.assertTrue(bool(((out_ext - h).abs() <= bound).all().item()))
+
+        # Param groups check
+        cfg = ExperimentConfig()
+        cfg.v2.arch = "local_res_attn_unet"
+        cfg.v2.lr = 1e-3
+        cfg.v2.static_lr_scale = 0.5
+        cfg.v2.static_weight_decay = 0.10
+        cfg.v2.use_static_film = True
+        cfg.v2.use_spca = True
+        model = build_model(
+            "local_res_attn_unet",
+            in_channels=25,
+            channels=(32, 64),
+            use_static_film=True,
+            use_spca=True,
+        )
+        groups = build_v2_param_groups(model, cfg)
+        film_groups = [g for g in groups if abs(float(g["lr_scale"]) - 0.5) < 1e-9]
+        self.assertEqual(len(film_groups), 2)  # decay_film + no_decay_film
+        wds = sorted(float(g["weight_decay"]) for g in film_groups)
+        self.assertEqual(wds, [0.0, 0.10])
+        for g in film_groups:
+            self.assertAlmostEqual(float(g["lr"]), 5e-4, places=8)
+
+    def test_run_eval_4b_dual_phys_and_cal_reports(self) -> None:
+        import pandas as pd
+        from thesis_sm.eval.diagnostics import run_eval_4b
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rdir = Path(tmp) / "cv5"
+            rdir.mkdir(parents=True)
+            rng = np.random.default_rng(12)
+            rows = []
+            for f_id in range(5):
+                for t in range(10):
+                    obs = 0.22 + 0.05 * np.sin(t)
+                    pred_cal_v = obs + float(rng.normal(0.0, 0.01))
+                    rows.append(
+                        {
+                            "time_idx": t,
+                            "date": f"2021-06-{t + 1:02d}",
+                            "row": 2,
+                            "col": f_id,
+                            "fold": f_id,
+                            "network": "Mesonet" if f_id % 2 == 0 else "ARM",
+                            "station_id": f"ST_{f_id}",
+                            "obs": obs,
+                            "smap": obs + 0.02,
+                            "pred_phys": obs + float(rng.normal(0.0, 0.02)),
+                            "pred_cal": pred_cal_v,
+                            "pred": pred_cal_v,
+                        }
+                    )
+            df = pd.DataFrame(rows)
+            for f_id in range(5):
+                df[df["fold"] == f_id].to_parquet(rdir / f"preds_fold_{f_id}.parquet", index=False)
+
+            rep = run_eval_4b(rdir)
+            self.assertIn("report_phys", rep)
+            self.assertIn("report_cal", rep)
+            self.assertEqual(rep["report_phys"]["overall"]["n"], 50)
+            self.assertEqual(rep["report_cal"]["overall"]["n"], 50)
+            saved = json.loads((rdir / "eval_report.json").read_text(encoding="utf-8"))
+            self.assertIn("report_phys", saved)
+            self.assertIn("report_cal", saved)
+
+    def test_v2_raw_fp16_cache_buffered_patches_and_vectorized_d4(self) -> None:
+        import pandas as pd
+        from thesis_sm.modeling.dataset import (
+            PixelZGPUInputPreprocessor,
+            PixelZTemporalDataset,
+            build_v2_raw_fp16_cache,
+        )
+        from thesis_sm.modeling.pixelz_lgbm import FORCING_CHANNELS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cdir = root / "Compiled"
+            ddir = cdir / "downscale"
+            cdir.mkdir(parents=True)
+            ddir.mkdir(parents=True)
+
+            t_len, h, w = 8, 20, 20
+            dyn_names = [
+                "sm_surface", "dSMAP_1d", "prcp", "prcp_lag1", "API_7d", "API_14d", "API_30d",
+                "days_since_rain", "APEI", "VPD", "VPD_3d_mean", "srad", "tmax", "NDVI_smooth",
+                "EVI_smooth", "sin_doy", "cos_doy", "lst_imputed_mask",
+            ]
+            lst_names = list(DEFAULT_LST_4A_NAMES)
+            static_names = list(DEFAULT_STEP_4B_STATIC) + ["theta_sat", "water_mask_1km"]
+            with (cdir / "metadata.json").open("w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "n_days": t_len,
+                        "grid_shape": [h, w],
+                        "dates": [f"2021-05-{d + 1:02d}" for d in range(t_len)],
+                        "dynamic_base_names": dyn_names,
+                        "lst_recon_4a_names": lst_names,
+                        "static_names": static_names,
+                    },
+                    f,
+                )
+            with (ddir / "metadata.json").open("w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "n_days": t_len,
+                        "grid_shape": [h, w],
+                        "static_channels": list(DEFAULT_STEP_4B_STATIC),
+                        "log_static_channels": [],
+                        "dSMAP_1d_day0_fill": 0.0,
+                    },
+                    f,
+                )
+
+            valid_mask = np.ones((h, w), dtype=bool)
+            valid_mask[0, 0] = False
+            np.save(ddir / "valid_land_mask.npy", valid_mask)
+            folds = np.zeros((h, w), dtype=np.int8)
+            folds[:, 10:] = 1
+            np.save(cdir / "spatial_folds.npy", folds)
+
+            rng = np.random.default_rng(19)
+            static_arr = rng.uniform(0.5, 2.0, size=(len(static_names), h, w)).astype(np.float32)
+            static_arr[static_names.index("theta_sat")] = 0.45
+            static_arr[static_names.index("water_mask_1km")] = (~valid_mask).astype(np.float32)
+            np.save(cdir / "static_1km.npy", static_arr)
+
+            scalers = {}
+            all_names = list(FORCING_CHANNELS) + list(DEFAULT_STEP_4B_STATIC)
+            for f_id in range(5):
+                scalers[f"fold_{f_id}"] = {n: {"mean": 0.5, "std": 1.0} for n in all_names}
+                scalers[f"fold_{f_id}"]["srad"] = {"mean": 225.0, "std": 100.0}
+            with (ddir / "scalers.json").open("w", encoding="utf-8") as f:
+                json.dump(scalers, f)
+
+            dyn_mm = np.memmap(cdir / "dynamic_base.dat", dtype=np.float32, mode="w+", shape=(t_len, len(dyn_names), h, w))
+            dyn_mm[:] = rng.uniform(0.05, 0.40, size=dyn_mm.shape).astype(np.float32)
+            dyn_mm[:, dyn_names.index("srad")] = rng.uniform(100.0, 350.0, size=(t_len, h, w)).astype(np.float32)
+            for t in range(t_len):
+                dyn_mm[t, dyn_names.index("sin_doy")] = float(np.sin(2.0 * np.pi * (t + 1) / 365.0))
+                dyn_mm[t, dyn_names.index("cos_doy")] = float(np.cos(2.0 * np.pi * (t + 1) / 365.0))
+            dyn_mm[:, :, ~valid_mask] = np.nan
+            dyn_mm.flush()
+            del dyn_mm
+
+            lst_mm = np.memmap(cdir / "lst_recon_4a.dat", dtype=np.float32, mode="w+", shape=(t_len, len(lst_names), h, w))
+            lst_mm[:] = rng.uniform(275.0, 305.0, size=lst_mm.shape).astype(np.float32)
+            lst_mm[:, lst_names.index("DTR")] = rng.uniform(5.0, 15.0, size=(t_len, h, w)).astype(np.float32)
+            lst_mm[:, :, ~valid_mask] = np.nan
+            lst_mm.flush()
+            del lst_mm
+
+            build_pixel_climatology(cdir, ddir, chunk_t=4, log_path=root / "clim.log")
+
+            obs_rows = []
+            for t in range(t_len):
+                obs_rows.append(
+                    {
+                        "time_idx": t,
+                        "date": f"2021-05-{t + 1:02d}",
+                        "row": 8,
+                        "col": 5,
+                        "fold": 0,
+                        "network": "Mesonet",
+                        "station_id": "M_TEST",
+                        "sensor": "CSI-229L",
+                        "soil_moisture": 0.22 + 0.01 * t,
+                    }
+                )
+            pd.DataFrame(obs_rows).to_parquet(ddir / "ground_station_obs.parquet", index=False)
+
+            ds_raw = PixelZTemporalDataset(cdir, ddir, val_fold=1, allowed_folds=(0,), seq_len=1, patch_size=16)
+            self.assertFalse(ds_raw.use_fp16_cache)
+            pp_raw = PixelZGPUInputPreprocessor(ds_raw, device="cpu")
+
+            build_v2_raw_fp16_cache(cdir, ddir, chunk_t=4, log_path=root / "fp16.log")
+            ds_fp16 = PixelZTemporalDataset(cdir, ddir, val_fold=1, allowed_folds=(0,), seq_len=1, patch_size=16)
+            self.assertTrue(ds_fp16.use_fp16_cache)
+            pp_fp16 = PixelZGPUInputPreprocessor(ds_fp16, device="cpu")
+
+            # Compare full-grid normalized outputs between uncached float32 and cached float16
+            b_raw = next(ds_raw.iter_full_grid_batches([0, 3, 7], batch_size=3))
+            b_fp = next(ds_fp16.iter_full_grid_batches([0, 3, 7], batch_size=3))
+            g_raw = pp_raw.transform_full_grid_batch(b_raw["raw_seq"], day_idx=b_raw["day_idx"])
+            g_fp = pp_fp16.transform_full_grid_batch(b_fp["raw_seq"], day_idx=b_fp["day_idx"])
+            max_norm_diff = float((g_raw["x_seq"] - g_fp["x_seq"]).abs().max().item())
+            self.assertLess(max_norm_diff, 0.05)
+
+            # Verify multi-epoch buffered patch loader + vectorized 3-bit D4 augmentation
+            ep_seen = []
+            for ep_idx, ep_iter in ds_fp16.iter_buffered_train_patch_batches(
+                epochs=[0, 1], batch_size=4, drop_last=True, pin_memory=False
+            ):
+                ep_seen.append(ep_idx)
+                batches = list(ep_iter)
+                self.assertGreaterEqual(len(batches), 1)
+                gb = pp_fp16.transform_train_patch_batch(
+                    batches[0],
+                    running_bias=torch.zeros((h, w), dtype=torch.float32),
+                    spatial_augment=True,
+                    station_dropout_prob=0.2,
+                )
+                self.assertEqual(tuple(gb["x_seq"].shape), (4, 25, 1, 16, 16))
+                self.assertTrue(torch.isfinite(gb["x_seq"]).all())
+            self.assertEqual(ep_seen, [0, 1])
+
 
 if __name__ == "__main__":
     unittest.main()
