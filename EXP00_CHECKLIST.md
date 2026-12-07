@@ -1,6 +1,6 @@
-# Step 4B Implementation Checklist: Gate A + `EXP-00` (Reference Residual Attention U-Net)
+# Step 4B Implementation Checklist: Gate A + `EXP-00` (`v2` Reference Baseline & Ablations)
 
-This checklist turns the locked design decisions from [`Plan.md`](./Plan.md) into an executable, step-by-step engineering runbook for **Gate A** (v2 data contract) and **Gate B** (`EXP-00` reference model + baselines + diagnostics). All subsequent candidate experiments (`EXP-01`–`EXP-05`) will branch off `main` only after Gate B passes.
+This checklist tracks the execution of **Gate A** (v2 data contract) and **Gate B** (`EXP-00` reference models, baselines, and diagnostics) from [`Plan.md`](./Plan.md). Legacy `EXP-00 v1` (two-stage Stage 1 LGBM + 30-band full-grid U-Net) is preserved as the audited superseded baseline; **`EXP-00 v2`** (`Pixel-Z` end-to-end downscaling with `LocalResAttnUNet`, `HydroSTNet`, regularized `Static-FiLM`, and `SPCA`) is now the active Gate B track ready for final combined `Static-FiLM + SPCA` 5-fold CV.
 
 ---
 
@@ -8,17 +8,17 @@ This checklist turns the locked design decisions from [`Plan.md`](./Plan.md) int
 
 | Dimension | Locked Decision |
 | :--- | :--- |
-| **Compute Strategy** | **3-tier portable**: 4 GB VRAM-safe by default on local **RTX 3050 A** (WSL2, Python 3.14), scales to local **RTX 4070 (12 GB)** when available, and reserves **200 Colab compute units/month** strictly for heavy jobs (e.g., final 10-year LOYO-CV or Prithvi extraction). |
-| **Temporal Track** | **Retrospective primary track**: keep existing symmetric Step 4A LST (`lst_recon_4a.dat`, 3,929/3,929 days, 0 land NaNs) + `MCD43A4` 16-day BRDF / 11-day SavGol `NDVI_smooth`/`EVI_smooth`; explicitly declare temporal support in Methods. *(Note: `lst_recon_4a.dat` was inferred using Fold-0 Step 4A weights; Step 4A never saw soil moisture labels, and we stratify Step 4B metrics by `lst_imputed_mask` across all folds.)* |
-| **Ground Truth Pool** | **5 cm point probes only** pooled into 5-fold spatial block CV (`40 km × 40 km` blocks in `spatial_folds.npy`): **`Oklahoma Mesonet` (`CSI-229L`) + `ARM` + `USCRN` + `SOILSCAPE`** (dropping dead `SOILSCAPE` nodes `104, 109, 110, 113`). **Exclude `PBO_H2O`** (GPS-IR ~300 m) and **`COSMOS`** (cosmic-ray ~300–600 m, 15–70 cm) completely due to incompatible sensor physics and footprint. |
-| **Data Contract** | **Non-destructive v2** alongside legacy `Data/Oklahoma/Compiled/` files: verified SMAP timestamps, unified SMAP-aligned ISMN + Mesonet target rule, fixed `ksat_0_5` scaler (`log_static_channels: []`), and `NDVI_smooth`/`EVI_smooth` in `step_4b_dyn`. |
-| **Code Architecture** | Modular Python package + YAML configs under `src/thesis_sm/` (`models/`, `training/`, `eval/`) invoked via `thesis-sm` CLI; thin Jupyter notebooks strictly for plots/diagnostics. |
-| **1 km ↔ 9 km Operator** | Masked **`9 × 9` km non-water block average** on the `167 × 278` 1 km UTM grid (shared identically across Stage 1 LightGBM, Stage 2 mass-conservation loss, and 9 km re-aggregation metrics). |
-| **Stage 1 Proxy** | **Fold-strict LightGBM** (5 models, 1 per outer fold) trained on 9 km blocks of the 28 non-SMAP bands → **residual-corrected 9 km mass-conserving 1 km target** $\Delta\theta_{\text{LGBM}} = \theta_{\text{proxy},1\text{km}} - \overline{\theta_{\text{proxy}}}_{9\text{km}}$, cached per fold as memmaps. |
-| **EXP-00 Backbone** | Compact **32-base Residual Attention U-Net** (`[32, 64, 128, 256]`, ~4–5M params), `GroupNorm(8)`, `SiLU`, Oktay additive Attention Gates on skip connections, bilinear `2×` upsample + `3×3` conv, decoder `Dropout2d(0.15)`, reflection pad `167×278 → 176×288`, residual head $\hat{\theta} = \theta_{\text{SMAP\_L4}} + \Delta\theta$. |
-| **Stage 2 Fine-Tuning** | Freeze shallow encoder blocks; unfreeze bottleneck/deepest encoder block (`1e-6` LR) + decoder (`1e-5` LR). **Year-stratified day sampling** + **equal weight per active 1 km station pixel-day**. 4-component composite loss with **detached per-station running bias $\overline{e}_i$** for batch-size-invariant `ubRMSE` anomaly loss. |
-| **Inner Validation** | **Tune Spatial, Then Refit**: 9-config sweep ($\lambda_{\text{mass}} \in \{0.2, 0.5, 1.0\} \times \lambda_{\text{anom}} \in \{0.25, 0.5, 1.0\}$, fixed $\lambda_{\text{bnd}}=1.0$) on Fold 0's inner split (train Folds `2,3,4` → val Fold `1`; outer Fold `0` locked), lock best weights + epoch budget, then refit all 5 outer folds on their 4 training folds. |
-| **Promotion Gate** | Fold 0 + Fold 1 screen → full 5-fold CV: promote over `EXP-00` only if mean `ubRMSE` improves by **≥ 0.0015 m³/m³** (or **≥ 3% relative**) on **≥ 4/5 folds** with no regression in `|Bias|` (`> 0.003`), 9 km $R^2$ (`> 0.01`), or any individual network (`Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`). |
+| **Compute Strategy** | **3-tier portable**: 4 GB VRAM-safe by default on local **RTX 3050 A** (WSL2, Python 3.14; `S1/S3/S4` `0.60 GB`, `S2` `1.70 GB`), scales to local **RTX 4070 (12 GB)** when available, and reserves **200 Colab compute units/month** strictly for heavy jobs (e.g., final 10-year LOYO-CV or Prithvi extraction). |
+| **Temporal Track** | **Retrospective primary track**: keep existing symmetric Step 4A LST (`lst_recon_4a.dat`, 3,929/3,929 days, 0 land NaNs) + `MCD43A4` 16-day BRDF / 11-day SavGol `NDVI_smooth`/`EVI_smooth`; explicitly declare temporal support in Methods. |
+| **Ground Truth Pool** | **5 cm point probes only** pooled into 5-fold spatial block CV (`40 km × 40 km` blocks in `spatial_folds.npy`): **`Oklahoma Mesonet` (`CSI-229L`) + `ARM` + `USCRN` + `SOILSCAPE`** (`135,771` obs / `126,623` pixel-days, dropping dead `ARM:Tyro` and dead `SOILSCAPE` nodes `104, 109, 110, 113`). **Exclude `PBO_H2O`** and **`COSMOS`** completely. Separate `day_obs_diel` and `day_obs_mat` cell targets for co-located sites (`ARM:Pawhuska` vs. `Mesonet:FORA`). |
+| **Data Contract** | **Non-destructive v2** alongside legacy `Data/Oklahoma/Compiled/` files: verified SMAP `13:30 UTC` (`window_mean` over `[12:00, 15:00]` UTC), fixed `ksat_0_5` scaler (`log_static_channels: []`), `NDVI_smooth`/`EVI_smooth`, and unsupervised per-pixel climatology cache (`pixel_clim_stats.npz`). |
+| **Code Architecture** | Modular Python package + YAML configs under `src/thesis_sm/` (`models/`, `modeling/`, `eval/`) invoked via `thesis-sm` CLI (`build-pixel-clim`, `train-pixelz-lgbm`, `train-v2`, `eval-4b`). |
+| **1 km ↔ 9 km Operator** | Masked **`9 × 9` km non-water block average** on the `167 × 278` 1 km UTM grid (shared across 9 km consistency loss and 9 km re-aggregation evaluation). |
+| **Legacy v1 vs. v2 Baselines** | **Legacy `EXP-00 v1`** (Stage 1 LGBM + 4-level full-grid U-Net) **audited & superseded** (`ubRMSE = 0.0813–0.0876` on Fold 1). **Active tabular baselines:** reproducible 5-fold **`Pixel-Z` LightGBM** (`1d` 25f and `14d` 50f). |
+| **`EXP-00 v2` Inputs & Backbones** | Zero-fingerprint **25 dynamic channels** (`10 Pixel-Z` anomalies + `15` fold-strict forcings), optional regularized **8 static `Static-FiLM`** (`±15%` tanh, `noise=0.15`, `dropout=0.30`, `wd=0.10`), exact porosity head `theta_sat * sigmoid(logit)`. Screened **`LocalResAttnUNet`** (`[32,64]`, `L=1`, `283.6K` params, `1×1` `in_proj` + `h + h0` skip, `PixelGroupNorm`) vs. **`HydroSTNet`** (`L=14` causal dilated TCN `[1,2,4]` + bounded-RF `<=15 km` spatial CNN, `263.4K` params). |
+| **`EXP-00 v2` Training & Loss** | Single-stage end-to-end training on `32 × 32` non-water patches (D4 aug, `20%` station dropout, `Dropout2d(0.10)`). Composite `EndToEndDownscaleLoss`: `Huber(0.04) + 0.5*MSE` station fit (`1.0`) + detached station anomaly loss (`1.0`) + shift/scale-invariant volumetric 9 km correlation (`lambda_9km_corr=0.015`, `min_pearson_r_9km=0.80`) + `TV(0.002)`, plus `S5` Pareto comparator (`lambda_mass_raw=2.0`, `min_r2_9km=0.95`). |
+| **Sensor Physics (`SPCA`)** | Optional 2-parameter `SensorPhysicsAdapter`: anchors unadapted physical `theta_phys` at `(1, 0)` on dielectric probes while learning `(scale_mp, shift_mp)` on heat-dissipation matric-potential probes (`CSI-229L` / `Campbell-229`). Always logs and evaluates **both** `theta_phys` and calibrated `pred_cal`. |
+| **Inner Validation & Promotion** | Fold-0 `inner_val` (`train [2,3,4] -> eval Fold 1`, outer Fold `0` locked) screen `S1–S5` + `S6` (`FiLM + SPCA`), followed by full 5-fold CV (`--mode cv5`). Promote future branches (`EXP-01`+) only if mean `ubRMSE` improves by **≥ 0.0015 m³/m³** (or **≥ 3% relative**) on **≥ 4/5 folds** with no regression in `|Bias|`, 9 km consistency, or any network. |
 | **Temporal Validation** | Annual dry/wet/drought year stratification on 5-fold Spatial CV for all models; **full 10-year Leave-One-Year-Out CV (`2016–2025`, 16-day boundary embargo)** on Colab/RTX 4070 for the single winning finalist. |
 
 ---
@@ -101,7 +101,9 @@ This checklist turns the locked design decisions from [`Plan.md`](./Plan.md) int
   - [x] `test_unet_exp00.py`: forward shape `(B, 30, 167, 278) → (B, 1, 167, 278)`, parameter count (~4–5M), `channels_last` + `fp16` autocast, no `BatchNorm`/`ConvTranspose2d` layers, SMAP-channel dropout mask check.
   - [x] `test_losses_4b.py`: Stage 1 masked `Huber + SSIM` ignores water & held-out fold pixels; Stage 2 loss gradients finite, porosity penalty zero inside `[0, theta_sat]` and positive outside, detached running-bias `ubRMSE` loss invariant to adding a constant per-station offset!
   - [x] `test_metrics_4b.py`: exact `ubRMSE^2 + Bias^2 == RMSE^2` identity, `PSD1`/`PSD2` formulas, per-network and SMAP outage stratification masks.
-- [x] Pass `.venv/bin/python -m unittest discover -s tests -v`.
+- [x] Exclude dead/inverted station `ARM:Tyro` (`ground.dead_stations` in `configs/oklahoma.yaml`), rebuild `Data/Oklahoma/Compiled/downscale/` (`135,771` obs, `126,623` pixel-days), pass `verify-downscale`, and save clean raw SMAP baseline (`Outputs/Step4B/baselines/smap_raw_v2_clean_5fold_metrics.json`).
+- [x] Implement `EXP-00 v2` modules & configs: `src/thesis_sm/modeling/pixel_climatology.py`, `src/thesis_sm/modeling/pixelz_lgbm.py`, `src/thesis_sm/models/local_unet.py` (`LocalResAttnUNet`, `PixelGroupNorm`, `StaticFiLMModulator`, `SensorPhysicsAdapter`), `src/thesis_sm/models/hydro_st_net.py` (`HydroSTNet`), `PixelZTemporalDataset` (slab-buffered patch + `iter_full_grid_batches`), `EndToEndDownscaleLoss` (volumetric `smap_9km` correlation), `src/thesis_sm/modeling/train_v2.py`, `configs/exp00_v2_local_unet.yaml`, `configs/exp00_v2_hydro_st.yaml`, and CLI commands (`build-pixel-clim`, `train-pixelz-lgbm`, `train-v2`).
+- [x] Pass full automated test suite: `.venv/bin/python -m unittest discover -s tests -v` (**Ran 113 tests ... OK**, including `tests/test_v2_models_and_clim.py` and `tests/test_metrics_4b.py`).
 
 ---
 
@@ -140,50 +142,75 @@ This checklist turns the locked design decisions from [`Plan.md`](./Plan.md) int
 
 ---
 
-## Phase 4 — `EXP-00` Stage 2: Sparse Ground Fine-Tuning ("Tune Spatial, Then Refit")
+## Phase 4 — Legacy `EXP-00 v1` Stage 2 (Audited & Superseded)
 
-### 4.1 Smoke Test
-- [ ] Run `thesis-sm train-stage2-unet --config configs/exp00_unet.yaml --fold 0 --mode inner_val --smoke-test`:
-  - [ ] Verify shallow encoder blocks have `requires_grad == False`, bottleneck/deepest block uses `1e-6` LR, decoder uses `1e-5` LR.
-  - [ ] Verify detached running-bias $\overline{e}_i$ initializes cleanly across training stations and produces finite gradients on `micro_bs=4`.
-  - [ ] Verify peak VRAM `< 3.2 GB` and atomic checkpoint save/resume.
+> **Status:** All legacy Stage 2 U-Net runs stalled at Fold-1 `ubRMSE = 0.0813–0.0876` (`R = 0.61–0.64`) due to Stage 1 POLARIS seam noise, ~150 km static fingerprinting, raw `sm_surface` soil-model bias confounding, and strict `r2_9km >= 0.95`. Legacy `Outputs/Step4B/exp00/` and `Checkpoints/Step4B/exp00/` are preserved read-only; do **not** run legacy Phase 4.2/4.3.
 
-### 4.2 Phase 4A — Targeted Fold-0 Inner Spatial Sweep (9 Configs)
-- [ ] Initialize from `Checkpoints/Step4B/exp00/stage1/fold_0/best.pt`.
-- [ ] Split strictly inside Fold 0's training pool: **train Folds `{2, 3, 4}`**, **inner spatial val Fold `1`**, **outer Fold `0` strictly locked/untouched**.
-- [ ] Run 9-config grid over:
-  - [ ] $\lambda_{\text{mass}} \in \{0.2, 0.5, 1.0\}$
-  - [ ] $\lambda_{\text{anom}} \in \{0.25, 0.5, 1.0\}$
-  - [ ] Fixed $\lambda_{\text{bnd}} = 1.0$, year-stratified day sampling, equal per-pixel weight, cosine decay (`1e-5 → 1e-6` decoder; `1e-6 → 1e-7` deepest encoder/bottleneck), EMA weights for validation.
-- [ ] Select winning $(\lambda_{\text{mass}}^*, \lambda_{\text{anom}}^*)$ and optimal epoch budget $E^*$ maximizing inner-val `ubRMSE` subject to 9 km re-aggregation $R^2 \ge 0.95$ and no porosity blowup. Save sweep table to `Outputs/Step4B/exp00/stage2_inner_sweep.json`.
+### 4.1 Smoke Test (Completed on Legacy v1)
+- [x] Run `thesis-sm train-stage2-unet --config configs/exp00_unet.yaml --fold 0 --mode inner_val --smoke-test`:
+  - [x] Verify shallow encoder blocks have `requires_grad == False`, bottleneck/deepest block uses `1e-6` LR, decoder uses `1e-5` LR.
+  - [x] Verify detached running-bias $\overline{e}_i$ initializes cleanly across training stations and produces finite gradients on `micro_bs=4`.
+  - [x] Verify peak VRAM `< 3.2 GB` and atomic checkpoint save/resume.
 
-### 4.3 Phase 4B — 5-Fold Outer Refit (All 4 Training Folds)
-- [ ] Lock $(\lambda_{\text{mass}}^*, \lambda_{\text{anom}}^*, \lambda_{\text{bnd}}=1.0, E^*)$ in `configs/exp00_unet.yaml`.
-- [ ] For each outer fold `k ∈ {0..4}`:
-  - [ ] Load `Checkpoints/Step4B/exp00/stage1/fold_{k}/best.pt`.
-  - [ ] Refit Stage 2 on **all 4 training folds** (`spatial_folds != k`) for $E^*$ epochs (fixed cosine schedule, EMA checkpoint saved to `Checkpoints/Step4B/exp00/stage2/fold_{k}/final_ema.pt`).
-  - [ ] Score once on strictly locked outer test fold `k` and export per-station-day predictions to `Outputs/Step4B/exp00/preds_fold_{k}.parquet`.
+### 4.2 Legacy Phase 4A — Archived (Superseded by `Phase 4-v2`)
+- [x] Archived Fold-1 diagnostic sweep in `Outputs/Step4B/exp00/_bench_fixes/` (confirmed ceiling `val R = 0.637–0.641`, `ubRMSE = 0.0813–0.0816`, proving redesign to `v2` was required).
+
+---
+
+## Phase 4-v2 — `EXP-00 v2`: End-to-End `Pixel-Z` Screen, Ablations & 5-Fold CV
+
+### 4-v2.1 Precomputation, Tabular Baselines & Smoke Tests
+- [x] Build unsupervised pixel climatology cache: `.venv/bin/thesis-sm build-pixel-clim --config configs/exp00_v2_hydro_st.yaml` → `Data/Oklahoma/Compiled/downscale/pixel_clim_stats.npz` (3.72 MB).
+- [x] Run reproducible 5-fold `Pixel-Z` LightGBM baselines: `.venv/bin/thesis-sm train-pixelz-lgbm --config configs/exp00_v2_hydro_st.yaml` → `Outputs/Step4B/exp00_v2/baselines/pixelz_lgbm_{1d,14d}_5fold_metrics.json`:
+  - `1d` (25f): 5-fold `ubRMSE = 0.0713`, `R = 0.7411`, `R² = +0.5491`, `StMed R² = 0.7129` (`Fold 1`: `ubRMSE = 0.0732`, `R = 0.7173`, `R² = +0.4878`, `StMed R² = 0.7341`).
+  - `14d` (50f): 5-fold `ubRMSE = 0.0708`, `R = 0.7453`, `R² = +0.5553`, `StMed R² = 0.7143` (`Fold 1`: `ubRMSE = 0.0720`, `R = 0.7268`, `R² = +0.5009`, `StMed R² = 0.7430`).
+- [x] Verify GPU `--smoke-test` for both `local_res_attn_unet` (`VRAM = 0.58 GB`) and `hydro_st_net` (`eval_batch_size=2`, slab-buffered `iter_full_grid_batches`, `VRAM = 1.66 GB`, `0.0` porosity violations).
+
+### 4-v2.2 Fold 0 (`inner_val` Fold 1, `n = 32,875`) Architecture Screen & Ablations (`S1–S5`)
+- [x] **`S1` (`local_res_attn_unet`, `L=1`, `0.60 GB` VRAM):** `.venv/bin/thesis-sm train-v2 --config configs/exp00_v2_local_unet.yaml --mode inner_val --fold 0 --tag _S1_base`
+  - Fold 1: `ubRMSE = 0.0709`, `R = 0.7353`, `r² = 0.5407`, `R² = +0.4933`, `StMed R² = 0.7050`, `StMean ubRMSE = 0.0523`, `9km_r = 0.8259`, `R2_9km = +0.4481`, `0.0` porosity violations, `bullseye_jump_mean = 0.0`.
+- [x] **`S2` (`hydro_st_net`, `L=14`, 20 ep, `1.70 GB` VRAM):** `.venv/bin/thesis-sm train-v2 --config configs/exp00_v2_hydro_st.yaml --mode inner_val --fold 0 --epochs 20 --tag _S2_base`
+  - Fold 1: `ubRMSE = 0.0704`, `R = 0.7398`, `r² = 0.5473`, `R² = +0.4957`, `StMed R² = 0.7066`, `StMean ubRMSE = 0.0518`, `9km_r = 0.8343`, `R2_9km = +0.4482`, `0.0` porosity violations, `bullseye_jump_mean = 1.93e-6`.
+  - Selection: `local_res_attn_unet` kept as ablation backbone (`S2` within `0.0005` ubRMSE / `+0.0016` `StMed R²` at ~2x runtime & 2.8x VRAM).
+- [x] **`S3` (`+SPCA` on `local_res_attn_unet`):** `--use-spca 1 --tag _S3_spca` (learned `scale_mp = 1.1497`, `shift_mp = +0.0204`):
+  - `theta_phys`: `ubRMSE = 0.0714`, `R = 0.7335`, `R² = +0.5242`, `StMed R² = 0.7085`, `9km_r = 0.8221`, **`R2_9km = +0.6687`** (`bias_9km = +0.0072`).
+  - `pred_cal`: **`ubRMSE = 0.0600`**, **`R = 0.8192`**, **`R² = +0.6252`**, **`StMed R² = 0.7183`**, **`StMean ubRMSE = 0.0496`**.
+- [x] **`S4` (`+Static-FiLM` on `local_res_attn_unet`):** `--use-static-film 1 --tag _S4_film`
+  - Fold 1: **`ubRMSE = 0.0658`**, **`R = 0.7777`**, `r² = 0.6048`, `R² = +0.5193`, **`StMed R² = 0.7112`**, `StMean ubRMSE = 0.0512`, **`9km_r = 0.8644`**, `R2_9km = +0.5354`. Visual inspection confirms zero POLARIS seams and crisp alluvial/terrain texture.
+- [x] **`S5` (Strict 9 km Pareto comparator):** `--lambda-mass-raw 2.0 --min-r2-9km 0.95 --tag _S5_pareto95`
+  - Fold 1: `ubRMSE = 0.0713`, `R = 0.7317`, `R² = +0.5248`, `StMed R² = 0.6961`, `9km_r = 0.8391`, `R2_9km = +0.5907` (documents the strict-9km Pareto tradeoff vs. ground fit).
+- [x] Visually verified all 5 sanity map PNGs (`Outputs/Step4B/exp00_v2/*/sanity_maps_inner_val_fold_0_S*.png`): zero station bullseyes, zero POLARIS county seams.
+
+### 4-v2.3 Next Steps
+- [ ] **Step 1 — Combined Ablation Check (`S6`: `Static-FiLM + SPCA` on Fold 0 `inner_val`):**
+  - Run `.venv/bin/thesis-sm train-v2 --config configs/exp00_v2_local_unet.yaml --mode inner_val --fold 0 --use-static-film 1 --use-spca 1 --tag _S6_film_spca --overwrite`.
+  - Verify whether `Static-FiLM` (`0.0658` ubRMSE) + `SPCA` (`0.0600` `cal_ubRMSE`, `+0.6687` `R2_9km`) combine additively on both `theta_phys` and `pred_cal`, and visually inspect its sanity map PNG.
+- [ ] **Step 2 — Full 5-Fold Outer Spatial CV (`--mode cv5`):**
+  - Run `.venv/bin/thesis-sm train-v2 --config configs/exp00_v2_local_unet.yaml --mode cv5 --use-static-film 1 --use-spca 1 --tag _film_spca` (or the winning `S1–S6` flag set) across all 5 outer folds `{0..4}`.
+  - *(Optional thesis comparator)* Run 5-fold `--mode cv5` for `hydro_st_net` (`configs/exp00_v2_hydro_st.yaml --epochs 20`) if multi-day TCN 5-fold numbers are desired.
+- [ ] **Step 3 — Optional Outer-Fold `eval-4b` Parity & Artifacts:**
+  - Aggregate all 5 outer-fold prediction parquets (`Outputs/Step4B/exp00_v2/.../preds_cv5_fold_*.parquet`) and save unified 5-fold report comparing `Raw SMAP L4 (clean)`, `Legacy Stage 1 LGBM`, `Pixel-Z LGBM (1d & 14d)`, and `EXP-00 v2` (`theta_phys` & `pred_cal`).
 
 ---
 
 ## Phase 5 — Gate B Sign-Off: Full Diagnostics & Reference Artifact Bundle
 
-- [ ] Run `thesis-sm eval-4b --run-dir Outputs/Step4B/exp00` to generate the full paired comparison report (`Raw SMAP L4` vs. `Stage 1 LightGBM` vs. `Stage 1 U-Net` vs. `Stage 2 EXP-00`):
-  - [ ] **Core 5-fold metrics:** `ubRMSE`, `RMSE`, `Bias`, Pearson `R` (5-fold mean ± std across folds, **plus** 4-fold mean over strictly untouched folds `{0, 2, 3, 4}` to verify zero Fold-1 hyperparam-selection optimism).
-  - [ ] **Per-network breakdown:** Separate `ubRMSE`, `RMSE`, `Bias`, `R` for `Mesonet`, `ARM`, `USCRN`, and `SOILSCAPE`.
-  - [ ] **Added-value & physics diagnostics:** `PSD1`, `PSD2`, 9 km re-aggregation $R^2$ & RMSE, and porosity violation fraction (`θ_hat < 0` or `θ_hat > θ_sat`).
+- [ ] Generate the full 5-fold paired comparison report under `Outputs/Step4B/exp00_v2/` (`Raw SMAP L4 clean` vs. `Pixel-Z LGBM 1d/14d` vs. `Legacy EXP-00 v1` vs. `EXP-00 v2` `theta_phys` & `pred_cal`):
+  - [ ] **Core 5-fold metrics:** `ubRMSE`, `RMSE`, `Bias`, Pearson `R`, `r²`, pooled `R²`, `StMed R²` (5-fold mean ± std across folds, **plus** 4-fold mean over strictly untouched folds `{0, 2, 3, 4}`).
+  - [ ] **Per-network breakdown:** Separate metrics for `Mesonet` (`CSI-229L`), `ARM`, `USCRN`, and `SOILSCAPE` (plus learned `SPCA` `(scale_mp, shift_mp)` per fold).
+  - [ ] **Added-value & physics diagnostics:** `PSD1`, `PSD2`, 9 km re-aggregation `pearson_r_9km`, $R^2$, RMSE, Bias, and porosity violation fraction (`0.0`).
   - [ ] **Stratified error breakdowns:**
     - [ ] SMAP outage windows (`2019-06-19..2019-07-23`, `2022-08-06..2022-09-20`) vs. nominal SMAP days.
     - [ ] POLARIS `clay_0_5` texture bins.
     - [ ] `lst_imputed_mask == 0` (clear-sky) vs. `1` (Step 4A cloud-filled), reported per fold.
     - [ ] Winter vs. warm season, plus annual breakdown across all 11 years (`2015–2025`, tagging dry/drought vs. wet/pluvial years).
   - [ ] **Run provenance manifest (`run_manifest.json`):** exact YAML config, git commit hash, parameter count, peak VRAM (GB), wall-clock time per fold, seed, and feature manifest.
-- [ ] Build thin diagnostic notebook `notebooks/visualization/06_exp00_diagnostics.ipynb` reading `Outputs/Step4B/exp00/` to plot:
-  - [ ] 1 km predicted soil moisture & residual ($\Delta\theta$) spatial maps on wet, dry, and storm days (checking for station bullseyes, checkerboard artifacts, and riparian/terrain sharpness).
+- [ ] Build thin diagnostic notebook `notebooks/visualization/06_exp00_diagnostics.ipynb` reading `Outputs/Step4B/exp00_v2/` to plot:
+  - [ ] 1 km predicted soil moisture & residual ($\Delta\theta$) spatial maps on wet, dry, and storm days (checking for station bullseyes, POLARIS seams, and riparian/terrain sharpness).
   - [ ] Predicted vs. observed scatter plots and time series per network (`Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`).
-  - [ ] Baseline progression bar chart (`Raw SMAP → Stage 1 LGBM → Stage 1 U-Net → Stage 2 EXP-00`).
+  - [ ] Baseline progression bar chart (`Raw SMAP → Legacy Stage 1 LGBM → Pixel-Z LGBM 1d/14d → EXP-00 v2`).
 - [ ] **Gate B Sign-Off Criteria (Required before branching `EXP-01`+):**
-  - [ ] `EXP-00` Stage 2 beats raw 9 km SMAP L4 on 5-fold `ubRMSE` and `R` with clean 9 km re-aggregation consistency ($R^2 \ge 0.95$), negligible bound violations, and no visual station bullseyes.
+  - [ ] `EXP-00 v2` decisively beats raw 9 km SMAP L4 and matches/beats `Pixel-Z LGBM` on 5-fold `ubRMSE`, `R`, `R²`, and `StMed R²` with clean 9 km correlation consistency (`pearson_r_9km >= 0.80` alongside documented `S5` Pareto tradeoff), `0.0` porosity violations, and clean visual sanity maps.
   - [ ] Commit & tag `main` at `gate-b-exp00-reference`.
 
 ---

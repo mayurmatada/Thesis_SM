@@ -2,9 +2,12 @@
 
 ## Purpose and Status
 
-This is a proposal for selecting and implementing the next Step 4B experiments; no experiment in this plan has been implemented or selected as the winner. The reference SMAP model is the Residual Attention U-Net described in Section 4B, [`step4b_handoff.md`](./step4b_handoff.md), and the concrete Gate A + `EXP-00` implementation runbook in [`EXP00_CHECKLIST.md`](./EXP00_CHECKLIST.md). That is a specification, not proof that a Step 4B training implementation exists: the modeling directory currently contains the Step 4A LST notebook, so the first implementation task must establish a reproducible Step 4B reference run on the **Retrospective primary track**.
+This document defines the Step 4B downscaling design contract and candidate experiment roadmap. **Current status:**
+* **Gate A (`downscale` v2 data contract) is COMPLETE and verified:** `3,929` daily frames (`2015-03-31`–`2025-12-31`), `167 × 278` `EPSG:32614` grid, verified SMAP `13:30 UTC` (`[12:00, 15:00]` UTC `window_mean`) alignment, `135,771` clean station-days (`126,623` pixel-days) excluding dead `ARM:Tyro`, dead `SOILSCAPE` nodes, `PBO_H2O`, and `COSMOS`, plus unsupervised per-pixel climatology (`pixel_clim_stats.npz`).
+* **Legacy `EXP-00 v1` (two-stage Stage 1 LGBM proxy + 30-band full-grid U-Net) is AUDITED & SUPERSEDED:** Stage 1 `delta_lgbm` learned static POLARIS county-border seam noise (`0.0929 -> 0.0946` 5-fold `ubRMSE`) and all Stage 2 variants stalled on Fold 1 (`ubRMSE = 0.0813–0.0876`, `R = 0.61–0.64`) due to static fingerprinting, global `sm_surface` soil-bias confounding, and strict `r2_9km >= 0.95` enforcement. Legacy v1 artifacts remain untouched under `Outputs/Step4B/exp00/` and `Checkpoints/Step4B/exp00/`.
+* **`EXP-00 v2` (End-to-End `Pixel-Z` Downscaling) is IMPLEMENTED, VERIFIED (`113/113` tests), and SCREENED on Fold 0 (`inner_val` Fold 1):** `S1` (`local_res_attn_unet`), `S2` (`hydro_st_net`, 14-day causal TCN), `S3` (`+SPCA` reaching `cal_ubRMSE = 0.0600`, `cal_R = 0.8192`, `cal_StMed R² = 0.7183`), `S4` (`+Static-FiLM` reaching `ubRMSE = 0.0658`, `R = 0.7777`, `StMed R² = 0.7112`), and `S5` (strict 9 km Pareto) all beat raw SMAP (`0.0833`) and `Pixel-Z` LightGBM (`0.0720–0.0732`) with zero porosity violations and zero bullseyes/seams. **Immediate next step:** run combined `Static-FiLM + SPCA` (`S6` on Fold 0, then 5-fold `--mode cv5`).
 
-The current objective, domain, input stack, ground-truth rules, and validation constraints are retained below as the shared experimental contract. All architecture comparisons must use the same target definition, data dates, masks, folds, and metrics unless an experiment explicitly tests a change in those inputs.
+The objective, domain, ground-truth rules, and validation constraints below serve as the shared experimental contract. All architecture comparisons must use identical target definitions, dates, masks, folds, and metrics unless an experiment explicitly tests an input change.
 
 ## 1. Objective & Spatial-Temporal Domain
 
@@ -21,20 +24,20 @@ Build a reproducible deep learning pipeline to downscale coarse **9 km SMAP L4 s
 ## 2. Ground Truth Rules & Data-Hygiene Guards
 
 * **Primary 5 cm Point-Probe Networks (Pooled into 5-Fold Spatial Block CV):**
-  * `Oklahoma Mesonet` (`CSI-229L`, 5 cm), `ARM` (18 stations), `USCRN` (`Stillwater_2_W`, `Stillwater_5_WNW`), and `SOILSCAPE` (20 nodes near `36.0°N, 98.6°W`, dropping dead nodes `node104`, `node109`, `node110`, `node113`).
-  * All four networks are pooled into the `40 km × 40 km` spatial block CV (`spatial_folds.npy`) so every test fold evaluates strictly unseen spatial blocks while dramatically increasing domain-wide supervision (~125k+ pixel-days). Metrics are reported both pooled and **separately per network** (`Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`) so sensor-methodology differences (`CSI-229L` vs. dielectric probes) stay transparent.
+  * `Oklahoma Mesonet` (`CSI-229L`, 5 cm), `ARM` (18 nominal stations, dropping dead/inverted `Tyro` where raw SMAP correlation was `-0.315`), `USCRN` (`Stillwater_2_W`, `Stillwater_5_WNW`), and `SOILSCAPE` (20 nodes near `36.0°N, 98.6°W`, dropping dead nodes `node104`, `node109`, `node110`, `node113`). Yielded **135,771** clean station-days (**126,623** cell-averaged pixel-days) under the verified `window_mean` contract (`[12:00, 15:00]` UTC centered at `13:30 UTC`).
+  * All four networks are pooled into the `40 km × 40 km` spatial block CV (`spatial_folds.npy`) so every test fold evaluates strictly unseen spatial blocks. Co-located stations from different sensor physics (`ARM:Pawhuska` dielectric vs. `Mesonet:FORA` `CSI-229L` matric-potential sharing one 1 km cell) are aggregated separately into `day_obs_diel` and `day_obs_mat` for `SPCA` routing, while pooled validation reports overall, per-fold, non-SOILSCAPE station median `R²` (`StMed R²`), and per-network (`Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`) breakdowns.
 * **Excluded Networks (Incompatible Footprint / Sensor Physics):**
   * `PBO_H2O` (GPS-IR interferometry, ~300 m footprint, ended ~2018) and `COSMOS` (`ARM-1`, `SMAP-OK`; cosmic-ray neutron probe, ~300–600 m footprint, ~15–70 cm sensing depth): **excluded from both training and validation** because their sensor methodology and spatial support differ fundamentally from 5 cm point probes.
 * **Strict Preprocessing Constraints:**
   * **Zero ML Imputation on Targets:** Leave missing station dates as `NaN` so validation is never circular or inflated.
-  * **Quality Filtering:** Keep only `G` (Good) ISMN flags; drop dead `SOILSCAPE` nodes (`node104`, `node109`, `node110`, `node113`).
-  * **Frozen Soil & Snow Masking:** Mask out observations where **ISMN soil temperature `< 1–2°C`** (or `Daymet`/`ERA5-Land` indicates snow cover / sub-freezing soil) during Stage 2 training and core validation—dielectric probes under-read liquid water in frozen soil even when ISMN flags remain `G` (optionally report winter metrics separately).
-  * **Spatial Aggregation:** Average co-located `G`-flagged stations falling inside the same 1 km `EPSG:32614` cell into one daily target value.
-  * **Temporal Alignment:** Match ISMN observations to the verified SMAP timestamp/window selected above. The current [ground-data compilation notebook](./notebooks/data_processing/compile_ground_data.ipynb) selects the single reading closest to `12:30 UTC`; this differs from the intended three-hour-window average described in earlier notes. Treat the current compiled targets as nearest-observation targets. For the next target build, compare that baseline with a quality-filtered mean over the verified SMAP window (and report the time-offset distribution); select the target definition before model evaluation, not by whichever gives the best test score.
+  * **Quality Filtering:** Keep only `G` (Good) ISMN flags; drop dead `ARM` (`Tyro`) and dead `SOILSCAPE` nodes (`node104`, `node109`, `node110`, `node113`).
+  * **Frozen Soil & Snow Masking:** Mask out observations where **ISMN soil temperature `< 1.5°C`** (or `Daymet`/`ERA5-Land` indicates snow cover / sub-freezing soil) during training and core validation—dielectric probes under-read liquid water in frozen soil even when ISMN flags remain `G` (optionally report winter metrics separately).
+  * **Spatial Aggregation:** Average co-located `G`-flagged stations falling inside the same 1 km `EPSG:32614` cell into one daily target value (and per sensor family `diel` vs. `mat` when `SPCA` is active).
+  * **Temporal Alignment (Locked Gate A Contract):** Inspected exported SMAP L4 GeoTIFF timestamps (`13:30 UTC`, `SPL4SMGP` V8 `12:00–15:00 UTC` 3-hour window) via `thesis-sm audit-timestamps`; locked `window_mean` over `[12:00, 15:00]` UTC in `configs/oklahoma.yaml` before any `EXP-00 v2` training.
 * **Domain-Wide Data Hygiene & Feature Scaling:**
-  * **Permanent Water Mask:** Mask major Northern Oklahoma reservoirs (Kaw, Keystone, Oologah, Grand Lake) consistently across `POLARIS` (`NaN`s), `SPL4SMGP` (`-9999` fill values), and all 1 km inputs before normalization and before computing the 9 km mass-conservation loss.
+  * **Permanent Water Mask:** Mask major Northern Oklahoma reservoirs (Kaw, Keystone, Oologah, Grand Lake) consistently across `POLARIS` (`NaN`s), `SPL4SMGP` (`-9999` fill values), and all 1 km inputs before normalization and before computing the 9 km consistency loss.
   * **Daymet Leap-Year Calendar:** `Daymet V4 R1` omits December 31 on leap years (`2016-12-31`, `2020-12-31`, `2024-12-31`). The current processing code fills these dates using the midpoint of the preceding available day and following January 1; retain this explicit calendar-gap fill and do not generalize it into a blanket temporal interpolation rule.
-  * **Heavy-Tail Transforms & Fold-Strict Standardization:** Apply `log1p(x)` to `prcp`, `prcp_lag1`, `API_*`, `days_since_rain` *before* computing per-channel `mean`/`std` strictly on each training fold's split ([arXiv:2610.16816](https://arxiv.org/html/2610.16816)), saving fold-specific scalers (`scalers_4b_v2.json`) so test-fold statistics never leak. Do **not** apply `log()` to POLARIS `ksat_0_5`, which is already stored in `log10(cm/hr)`.
+  * **Zero-Fingerprint `Pixel-Z` & Fold-Strict Standardization:** To eliminate static spatial fingerprinting without touching validation labels, compute an unsupervised per-pixel temporal climatology (`mean`/`std` over all `3,929` days for 10 land-surface/SMAP channels, applying `log1p` to `API_7d` and `API_30d`, saved to `Data/Oklahoma/Compiled/downscale/pixel_clim_stats.npz`). Compute global fold-strict forcing and static `mean`/`std` strictly on each training fold (`scalers.json`). Do **not** apply `log()` to POLARIS `ksat_0_5`, which is already stored in `log10(cm/hr)`.
 
 ---
 
@@ -69,7 +72,15 @@ The common model calendar is daily, but the source observations have different t
 3. Compare symmetric and past-only LST gap-filling. Use multi-day synthetic cloud masks sampled from real cloud-mask patterns, and report skill by gap duration.
 4. Compare current smoothed NDVI/EVI against unsmoothed and past-only variants. Include the MCD43A4 temporal window and smoothing in any temporal holdout/causality statement.
 
-*Storage & RAM Note (RTX 4070):* Store the 8 static bands once (~1.5 MB) and stream the 22 dynamic bands (~16 GB `float32`, ~8 GB `fp16`) from memory-mapped `.npy` or Zarr chunks rather than loading all 3,928 days into system RAM at once. Pull late-2025 granules directly from NASA Earthdata / NSIDC / ORNL DAAC if Google Earth Engine mirrors lag behind December 2025.
+### EXP-00 v2 Zero-Fingerprint Input Formulation (25 Dynamic + Optional 8 Static-FiLM)
+
+Diagnostic probes proved that passing raw `sm_surface` alongside unregularized static bands on ~35 training station pixels caused severe spatial fingerprinting (`22 Dyn+LST` LGBM `R² = +0.511` vs `30f` `R² = +0.284`), whereas converting slow/biased spatial variables to per-pixel temporal anomalies raised tabular LGBM performance to 5-fold pooled `R² = +0.5553` (`R = 0.7453`, `StMed R² = 0.7143`). `EXP-00 v2` therefore builds on GPU via `PixelZGPUInputPreprocessor`:
+* **10 `Pixel-Z` Anomaly Channels:** `sm_surface`, `VPD`, `APEI`, `log1p(API_7d)`, `log1p(API_30d)`, `NDVI_smooth`, `EVI_smooth`, `LST_Day`, `LST_Night`, `DTR` standardized per pixel using `pixel_clim_stats.npz`.
+* **15 Translation-Invariant Forcing Channels:** `dSMAP_1d`, `log1p(prcp)`, `log1p(prcp_lag1)`, `log1p(API_7d)`, `log1p(API_14d)`, `log1p(API_30d)`, `log1p(days_since_rain)`, `APEI`, `VPD`, `VPD_3d_mean`, `srad`, `tmax`, `sin_doy`, `cos_doy`, `lst_imputed_mask` (fold-strict `mean`/`std` from `scalers.json`).
+* **Optional Regularized `Static-FiLM` (8 POLARIS/Terrain Bands):** Conditioned via a bounded (`±15%` tanh) FiLM modulator with Gaussian noise (`0.15`), `Dropout2d(0.30)`, and high weight decay (`0.10`), disabled in `S1`/`S2`/`S3` controls and enabled in `S4` (`--use-static-film 1`).
+* **Exact Porosity Upper Bound:** Raw `theta_sat` acts strictly as the deterministic physical saturation multiplier $\theta_{\text{phys}} = \theta_{\text{sat}} \cdot \sigma(\text{logit})$ (`0.0` porosity violations guaranteed by construction).
+
+*Storage & RAM Note:* Keep the 8 static bands + pixel climatology cache on GPU/RAM (~5 MB) and read `dynamic_base.dat` / `lst_recon_4a.dat` in bounded 96-day slabs (`PixelZTemporalDataset`, safe within 9.7 GB WSL2 host RAM and 4 GB RTX 3050 A VRAM).
 
 ---
 
@@ -85,7 +96,25 @@ The common model calendar is daily, but the source observations have different t
 * **Optimizer & Stabilization:** Train with **`AdamW`** (`weight_decay = 1e-4`), **linear warmup + cosine LR decay**, **gradient clipping (`norm = 1.0`)**, and **Exponential Moving Average (`EMA`)** weights for validation and final checkpointing (`best.pt`), fixing random seeds per fold ([arXiv:2610.16816](https://arxiv.org/html/2610.16816); [MERRA21C-ML](https://github.com/afahadabdullah/MERRA21C-ML)).
 * **Temporal-Context Ablation:** Keep the 30-band daily stack as the baseline. Compare it with a lightweight temporal branch encoding only pre-target inputs: preceding 3-hourly SMAP states and 7-/30-day daily dynamic sequences. Add event-aligned precipitation features only as a separate ablation. Do not expose future dates to a causal model; keep the symmetric LST/centered-NBAR configuration explicitly labeled retrospective.
 
-#### Reference Control (EXP-00): Residual Attention U-Net
+#### Legacy Reference Control (`EXP-00 v1`, Audited & Superseded)
+
+The original two-stage specification in [`step4b_handoff.md`](./step4b_handoff.md) (`exp00_res_attn_unet` with 30 globally standardized bands, 4-level `~150 km` RF, Stage 1 LGBM residual proxy + `0.15*(1-SSIM)`, and Stage 2 frozen encoder + strict `r2_9km >= 0.95`) was implemented and evaluated on Oklahoma. **Audit result:** all variants stalled at Fold-1 `ubRMSE = 0.0813–0.0876` (`R = 0.61–0.64`) because Stage 1 `delta_lgbm` learned static POLARIS county-border seam noise (`0.0929 -> 0.0946`), global `sm_surface` mixed SMAP regional soil-model biases with temporal signal, the ~150 km RF memorized static training-station patches, and `r2_9km >= 0.95` forced raw SMAP errors onto downscaled predictions.
+
+#### Active Reference Control (`EXP-00 v2`): End-to-End `Pixel-Z` Downscaling
+
+`EXP-00 v2` replaces the two-stage proxy pipeline with single-stage, end-to-end supervised training on random `32 × 32` non-water patches (D4 flip/rot90 augmentation + `20%` station dropout) using two compact architectures with **per-pixel `PixelGroupNorm`** (grid-size invariant, strictly causal/local):
+1. **`LocalResAttnUNet` (`local_res_attn_unet`, `L=1`, `283,603` params, `0.60 GB` VRAM):** `1×1` pointwise `in_proj` (`25 -> 32`) + 2-level Residual Attention U-Net (`[32, 64]`, `Dropout2d(0.10)`, bounded RF) + pointwise residual skip `h + h0` + porosity-bounded head `theta_sat * sigmoid(logit)`.
+2. **`HydroSTNet` (`hydro_st_net`, `L=14`, `263,359` params, `1.70 GB` VRAM):** `1×1` projection + 3-block causal dilated 1D-TCN (`dilations=[1, 2, 4]`, left-only zero padding, attention + latest-frame pool) + bounded-RF multi-scale local spatial CNN (`<= 15 km`) + porosity-bounded head.
+
+* **Optional Regularized `Static-FiLM` (`StaticFiLMModulator`):** Injects static soil/terrain controls via bounded multiplicative/additive modulation (`±15%` tanh, `noise=0.15`, `dropout=0.30`, `wd=0.10`), capturing physical drainage/alluvial contrasts (`S4`) without POLARIS county seams.
+* **Optional 2-Parameter Sensor-Physics Calibration Adapter (`SPCA`, `SensorPhysicsAdapter`):** Anchors unadapted volumetric predictions `theta_phys` at `(1, 0)` on dielectric probes (`ARM`, `USCRN`, `SOILSCAPE`) while applying learned `(scale_mp, shift_mp)` solely to heat-dissipation matric-potential probes (`CSI-229L` / `Campbell-229`). Always reports **both** `theta_phys` and calibrated `pred_cal`.
+* **Single-Stage Composite Loss (`EndToEndDownscaleLoss`):**
+  1. **Masked Station Fit:** `Huber(delta=0.04) + 0.5 * MSE` on `train_station_mask == 1` (`lambda_station = 1.0`, routing matric vs. dielectric targets through `SPCA` when enabled).
+  2. **Detached Anomaly (`ubRMSE`) Fit:** `lambda_anom = 1.0` with per-station running bias `e_bar_i` (`momentum = 0.95`, refreshed periodically on full training grids).
+  3. **Shift/Scale-Invariant 9 km Volumetric Consistency:** `lambda_9km_corr = 0.015` on `(1 - cos_sim(p_z, s_z)) + 0.25 * Huber(p_z, s_z)` between `pred_9km` and volumetric `smap_9km` (`min_pearson_r_9km = 0.80` for primary selection, plus optional `lambda_mass_raw` for strict `r2_9km` Pareto sensitivity checks).
+  4. **Local Smoothness (`TV`):** `lambda_tv = 0.002` across adjacent land pixels.
+
+#### Legacy Reference Control Detail (`EXP-00 v1` Specification)
 
 Use the Step 4B handoff's specified **30 input bands** as the common reference: 17 daily dynamic bands, 5 Step 4A LST-derived bands, and 8 static bands. Keep `theta_sat` and the water mask available for physical constraints and masking, not as ordinary model inputs unless explicitly tested. Pad each `167 × 278` example to `176 × 288`, use the same fold-specific transformations/scalers, and score only the unpadded non-water core.
 
@@ -114,14 +143,29 @@ Use a **4-component composite loss** (computed on non-water cells inside the unp
 
 * **5-Fold Spatial Block Cross-Validation:** Group 1 km station cells (`Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`) into spatially separated `40 km × 40 km` blocks (`spatial_folds.npy`) so clustered probes (`SOILSCAPE`, `Stillwater` USCRN pair) never split across train and test folds. Inside each outer fold, use **Tune Spatial, Then Refit** (inner spatial validation fold for hyperparameter/epoch tuning, then refit on all 4 training folds; outer fold strictly locked).
 * **Temporal & Climate-Regime Evaluation:** Report dry/wet/drought annual breakdowns across all 11 years on the 5-fold Spatial CV for all models, and run **full 10-year Leave-One-Year-Out CV (`2016–2025`, 16-day boundary embargo)** on Colab/RTX 4070 for the single winning finalist to rigorously test inter-annual climate non-stationarity.
-* **Core Metrics (Strictly on Un-Imputed, Unfrozen Test Observations):** `ubRMSE`, `RMSE`, `Bias`, and Pearson `R`.
+* **Core Metrics (Strictly on Un-Imputed, Unfrozen Test Observations):** `ubRMSE`, `RMSE`, `Bias`, Pearson `R`, `r²`, pooled `R²`, and per-station non-SOILSCAPE median `R²` (`StMed R²`) / anomaly `R²` (`StMed Anom R²`).
 * **Added-Value & Consistency Diagnostics:**
   * **Point-Scale Downscaling (`PSD1` & `PSD2`):** Evaluate `PSD1` (station temporal error variance reduction) and `PSD2` (daily spatial correlation across dense `SOILSCAPE` and `ARM` clusters) per [MPhy (2026)](https://www.tandfonline.com/doi/full/10.1080/15481603.2026.2745215).
-  * **9 km Re-Aggregation Consistency:** Report $R^2$ and RMSE between upscaled 1 km predictions and original 9 km `SPL4SMGP` V8.
+  * **9 km Re-Aggregation Consistency & Map Hygiene:** Report Pearson `r_9km`, `R²_9km`, `RMSE_9km`, and `Bias_9km` between upscaled 1 km predictions (`theta_phys`) and original 9 km `SPL4SMGP` V8, `bullseye_jump_mean`, porosity violation rate, and visual sanity-map inspection (`Dry P10`, `Median P50`, `Wet P95`) verifying absence of POLARIS seams or station bullseyes.
+  * **Sensor-Physics Separation (`SPCA`):** When `--use-spca 1` is active, report both unadapted `theta_phys` metrics (`report_phys`) and sensor-calibrated `pred_cal` metrics (`report_cal`) plus the learned `(scale_mp, shift_mp)` parameters.
 * **Stratified Error Breakdowns:**
   * **SMAP Instrument Outage Windows:** Report metrics separately inside vs. outside SMAP brightness-temperature outage periods (June 19–July 23, 2019; Aug 6–Sep 20, 2022), when `SPL4SMGP` V8 runs as an open-loop land-surface model ([MDPI, 2026a](https://www.mdpi.com/2072-4292/18/19/3285)).
   * **Soil Texture, Cloud-Imputation & Winter:** Stratify by POLARIS clay % ([Tai et al., 2025](https://essd.copernicus.org/articles/17/4587/2025/)), `lst_imputed_mask` (`0` vs. `1`), and frozen/winter vs. warm-season periods.
-* **Mandatory Baselines:** Evaluate **raw 9 km SMAP L4** and the **Stage 1 LightGBM 1 km proxy** on the exact same 5-fold CV splits (plus optional unseen Oklahoma Mesonet) to isolate Stage 2 U-Net gains.
+* **Mandatory Baselines:** Evaluate **raw 9 km SMAP L4 (clean)**, **reproducible 5-fold `Pixel-Z` LightGBM (`1d` 25f and `14d` 50f)**, and **legacy `Stage 1 LGBM` / `EXP-00 v1`** on the exact same 5-fold CV splits.
+
+### Fold 0 (`inner_val` Fold 1, `n = 32,875`) `EXP-00 v2` Screening Results (Verified)
+
+| Variant | Fold-1 `ubRMSE` | `R` | Pooled `R²` | `StMed R²` | `StMean ubRMSE` | `9km_r` | `R²_9km` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raw SMAP L4 (clean) | `0.0833` | `0.6207` | `+0.3618` | `0.5666` | `0.0617` | `1.000` | `1.000` |
+| Legacy `EXP-00 v1` Stage 2 Best | `0.0813` | `0.641` | `—` | `—` | `—` | `~0.97` | `>=0.948` |
+| `Pixel-Z` LGBM (`1d`, 25f) | `0.0732` | `0.7173` | `+0.4878` | `0.7341` | `0.0510` | `—` | `—` |
+| `Pixel-Z` LGBM (`14d`, 50f) | `0.0720` | `0.7268` | `+0.5009` | `0.7430` | `0.0503` | `—` | `—` |
+| **`S1`** `local_res_attn_unet` (L=1) | `0.0709` | `0.7353` | `+0.4933` | `0.7050` | `0.0523` | `0.8259` | `+0.4481` |
+| **`S2`** `hydro_st_net` (L=14) | `0.0704` | `0.7398` | `+0.4957` | `0.7066` | `0.0518` | `0.8343` | `+0.4482` |
+| **`S3`** `local_unet + SPCA` (`theta_phys` / `pred_cal`) | `0.0714` / **`0.0600`** | `0.7335` / **`0.8192`** | `+0.5242` / **`+0.6252`** | `0.7085` / **`0.7183`** | `0.0519` / **`0.0496`** | `0.8221` | **`+0.6687`** |
+| **`S4`** `local_unet + Static-FiLM` | **`0.0658`** | **`0.7777`** | `+0.5193` | **`0.7112`** | `0.0512` | **`0.8644`** | `+0.5354` |
+| **`S5`** `local_unet` Strict 9km Pareto (`lambda_mass_raw=2.0`) | `0.0713` | `0.7317` | `+0.5248` | `0.6961` | `0.0527` | `0.8391` | `+0.5907` |
 
 ---
 
@@ -226,15 +270,15 @@ The [Granite WxC downscaling model](https://huggingface.co/ibm-granite/granite-g
 
 ---
 
-## 8. Proposed Run Order and Selection
+## 8. Run Order and Next Steps
 
-1. **Gate A — Data contract:** finalize timestamp/target alignment and choose retrospective versus causal track. If the causal contract is chosen, regenerate or exclude non-causal inputs before comparing architectures.
-2. **Gate B — EXP-00 reference:** implement and reproduce the reference U-Net on the fixed folds; save predictions, station-level metrics, runtime, and config. Do not rank new architectures until this is stable.
-3. **Screen inputs first:** run EXP-01 rainfall windows, then EXP-02 temporal convolution. These directly test the strongest physical hypothesis and are cheaper to interpret than a larger model.
+1. **Gate A — Data contract (`DONE`):** SMAP `13:30 UTC` / `window_mean` locked, `ARM:Tyro` excluded (`135,771` clean obs verified), and `pixel_clim_stats.npz` built.
+2. **Gate B — `EXP-00 v2` reference (`IN PROGRESS — Fold-0 Screen DONE`):**
+   * Reproducible 5-fold `Pixel-Z` LightGBM (`1d`/`14d`) baselines and Fold-0 `S1–S5` screen completed.
+   * **Immediate Next Steps:** Confirm combined **`S6` (`LocalResAttnUNet + Static-FiLM + SPCA`)** on Fold 0 `inner_val`, run full 5-fold CV (`--mode cv5`) on the winning variant (plus optional 5-fold `HydroSTNet` comparison), and lock Gate B diagnostics (`06_exp00_diagnostics.ipynb` + `gate-b-exp00-reference`).
+3. **Screen inputs first:** run EXP-01 rainfall windows, then extend EXP-02 temporal convolution (building on `HydroSTNet` `S2` by adding pre-target 3-hourly SMAP and 7-/30-day weather sequences).
 4. **Screen Transformer variants:** run EXP-03 with the same sequence as EXP-02; run EXP-03S separately to isolate spatial attention at the bottleneck.
 5. **Foundation model:** run EXP-04 if HLS access and temporal alignment are feasible; begin frozen, then selectively fine-tune only if justified.
 6. **Graph experiment:** run EXP-05 after the U-Net residual diagnostics are available; begin with the spatial local-edge graph, then test terrain edges. Attempt the short spatiotemporal graph only if the spatial graph adds value.
 7. **Separate LST/weather experiments:** EXP-06 and EXP-07 do not enter the main soil-moisture leaderboard unless they produce independently validated inputs.
 8. **Finalist confirmation:** rerun only the strongest one or two candidates with multiple seeds and the rolling-origin/contiguous-year evaluation. Select based on consistent held-out station performance, uncertainty, calibration/bias, subgroup robustness, and coarse-scale consistency—not one best fold.
-
-This plan intentionally leaves the winning architecture undecided. The next decision is which experiment(s) to implement after EXP-00 and the data-availability gates are confirmed.
