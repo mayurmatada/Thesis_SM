@@ -182,14 +182,17 @@ This checklist tracks the execution of **Gate A** (v2 data contract) and **Gate 
 - [x] Visually verified all 5 sanity map PNGs (`Outputs/Step4B/exp00_v2/*/sanity_maps_inner_val_fold_0_S*.png`): zero station bullseyes, zero POLARIS county seams.
 
 ### 4-v2.3 Next Steps
-- [ ] **Step 1 — Combined Ablation Check (`S6`: `Static-FiLM + SPCA` on Fold 0 `inner_val`):**
-  - Run `.venv/bin/thesis-sm train-v2 --config configs/exp00_v2_local_unet.yaml --mode inner_val --fold 0 --use-static-film 1 --use-spca 1 --tag _S6_film_spca --overwrite`.
-  - Verify whether `Static-FiLM` (`0.0658` ubRMSE) + `SPCA` (`0.0600` `cal_ubRMSE`, `+0.6687` `R2_9km`) combine additively on both `theta_phys` and `pred_cal`, and visually inspect its sanity map PNG.
-- [ ] **Step 2 — Full 5-Fold Outer Spatial CV (`--mode cv5`):**
-  - Run `.venv/bin/thesis-sm train-v2 --config configs/exp00_v2_local_unet.yaml --mode cv5 --use-static-film 1 --use-spca 1 --tag _film_spca` (or the winning `S1–S6` flag set) across all 5 outer folds `{0..4}`.
-  - *(Optional thesis comparator)* Run 5-fold `--mode cv5` for `hydro_st_net` (`configs/exp00_v2_hydro_st.yaml --epochs 20`) if multi-day TCN 5-fold numbers are desired.
-- [ ] **Step 3 — Optional Outer-Fold `eval-4b` Parity & Artifacts:**
-  - Aggregate all 5 outer-fold prediction parquets (`Outputs/Step4B/exp00_v2/.../preds_cv5_fold_*.parquet`) and save unified 5-fold report comparing `Raw SMAP L4 (clean)`, `Legacy Stage 1 LGBM`, `Pixel-Z LGBM (1d & 14d)`, and `EXP-00 v2` (`theta_phys` & `pred_cal`).
+- [x] **Step 1 — Combined Ablation Check (`S6`: `Static-FiLM + SPCA` on Fold 0 `inner_val`):**
+  - Stabilized `StaticFiLMModulator` (clamped inputs `[-4, 4]`, `PixelGroupNorm(4, 16)`, `static_lr_scale=0.5`) and ran `.venv/bin/thesis-sm train-v2 --config configs/exp00_v2_local_unet.yaml --mode inner_val --fold 0 --use-static-film 1 --use-spca 1 --tag _S6_film_spca --overwrite` (`1.31 GB` VRAM, learned `scale_mp = 1.1508`, `shift_mp = +0.0193`):
+  - `theta_phys`: **`ubRMSE = 0.0658`**, `RMSE = 0.0663`, `Bias = -0.0081`, **`R = 0.7818`**, **`R² = +0.5978`**, `StMed R² = 0.7089`, `StMean ubRMSE = 0.0509`, **`9km_r = 0.8745`**, **`R2_9km = +0.7635`**, `0.0` porosity violations, `bullseye_jump_mean = 0.0`.
+  - `pred_cal`: **`ubRMSE = 0.0554`**, `RMSE = 0.0607`, `Bias = +0.0247`, **`R = 0.8482`**, **`R² = +0.6634`**, **`StMed R² = 0.7200`**, **`StMean ubRMSE = 0.0485`**. Visually verified `sanity_maps_inner_val_fold_0_S6_film_spca.png` (zero seams, zero bullseyes).
+- [x] **Step 2 — Full 5-Fold Outer Spatial CV (`--mode cv5`):**
+  - Ran `.venv/bin/thesis-sm train-v2 --config configs/exp00_v2_local_unet.yaml --mode cv5 --use-static-film 1 --use-spca 1 --tag _film_spca` across all 5 outer folds `{0..4}` (`21m 07s` total with `v2_raw_fp16.dat` + `torch.compile` + multi-epoch patch buffer, `0.0` porosity violations, `9km_r = 0.8779`, `R2_9km = +0.7485`):
+  - `theta_phys` (`n = 135,771`): `ubRMSE = 0.0735`, `RMSE = 0.0807`, `Bias = -0.0333`, `R = 0.7225`, `R² = +0.4227`, `StMed R² = 0.6778` (`fold_ubRMSE = 0.0717 ± 0.0058`).
+  - `pred_cal` (`n = 135,771`): **`ubRMSE = 0.0697`**, **`RMSE = 0.0699`**, **`Bias = +0.0050`**, **`R = 0.7581`**, **`R² = +0.5665`**, `StMed R² = 0.6954` (`fold_ubRMSE = 0.0692 ± 0.0073`).
+  - *(Optional thesis comparator)* `hydro_st_net` (`configs/exp00_v2_hydro_st.yaml --epochs 20`) skipped for now since `local_res_attn_unet` was selected as the Gate B reference backbone.
+- [x] **Step 3 — Outer-Fold `eval-4b` Parity & Unified Artifacts:**
+  - Aggregated all 5 outer-fold prediction parquets (`Outputs/Step4B/exp00_v2/local_unet/cv5_film_spca/preds_fold_{0..4}.parquet`) into `eval_report.json`, `summary_9km_and_porosity.json`, and `run_manifest.json`, and saved the unified 5-fold parity comparison (`Outputs/Step4B/exp00_v2/exp00_v2_5fold_comparison.{json,md}`) comparing `Raw SMAP L4 (clean)`, `Legacy Stage 1 LGBM (clean parity)`, `Pixel-Z LGBM (1d & 14d)`, and `EXP-00 v2` (`theta_phys` & `pred_cal`).
 
 ---
 
