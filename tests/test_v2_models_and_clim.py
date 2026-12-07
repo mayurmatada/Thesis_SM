@@ -419,6 +419,257 @@ class TestV2ModelsClimAndLosses(unittest.TestCase):
                 self.assertTrue(torch.isfinite(gb["x_seq"]).all())
             self.assertEqual(ep_seen, [0, 1])
 
+    def test_sensor_group_encoding_and_mixed_probe_blending(self) -> None:
+        from thesis_sm.modeling.sensor_groups import compute_obs_weight_matrix, encode_obs_profiles
+
+        pairs = [
+            ("ARM", "Stevens-Hydraprobe-Digital"),
+            ("ARM", "SMP1"),
+            ("ARM", "SMP1+Stevens-Hydraprobe-Digital"),
+            ("ARM", "Campbell-229"),
+            ("ARM", "Campbell-229+SMP1"),
+            ("ARM", "Campbell-229+Stevens-Hydraprobe-Digital"),
+            ("Mesonet", "CSI-229L"),
+            ("USCRN", "Stevens-Hydraprobe-Digital"),
+            ("SOILSCAPE", "Meter-EC5"),
+            ("UNKNOWN", "MysteryProbe"),
+        ]
+        nets = [p[0] for p in pairs]
+        sens = [p[1] for p in pairs]
+
+        pids_sf, w_sf, grp_sf = encode_obs_profiles(nets, sens, "sensor_family")
+        self.assertEqual(grp_sf, ("hydraprobe", "mesonet_csi229l", "arm_smp1", "arm_c229", "soilscape_ec5"))
+        w_obs_sf = compute_obs_weight_matrix(nets, sens, "sensor_family")
+        np.testing.assert_allclose(w_sf[pids_sf], w_obs_sf, atol=1e-6)
+        # Mixed SMP1+Hydraprobe -> [0.5, 0, 0.5, 0, 0]
+        np.testing.assert_allclose(w_obs_sf[2], [0.5, 0.0, 0.5, 0.0, 0.0], atol=1e-6)
+        # USCRN Hydraprobe -> [1, 0, 0, 0, 0]
+        np.testing.assert_allclose(w_obs_sf[7], [1.0, 0.0, 0.0, 0.0, 0.0], atol=1e-6)
+        # Unknown fallback -> anchor [1, 0, 0, 0, 0]
+        np.testing.assert_allclose(w_obs_sf[9], [1.0, 0.0, 0.0, 0.0, 0.0], atol=1e-6)
+
+        _, _, grp_net = encode_obs_profiles(nets, sens, "network")
+        self.assertEqual(grp_net, ("ARM", "Mesonet", "USCRN", "SOILSCAPE"))
+        w_obs_net = compute_obs_weight_matrix(nets, sens, "network")
+        np.testing.assert_allclose(w_obs_net[6], [0.0, 1.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(w_obs_net[9], [1.0, 0.0, 0.0, 0.0], atol=1e-6)
+
+        pids_bin, w_bin, grp_bin = encode_obs_profiles(nets, sens, "binary")
+        self.assertEqual(grp_bin, ("dielectric", "matric"))
+        self.assertEqual(int(pids_bin[0]), 0)
+        self.assertEqual(int(pids_bin[3]), 1)
+        self.assertEqual(int(pids_bin[6]), 1)
+        self.assertEqual(w_bin.shape, (2, 2))
+
+    def test_multigroup_spca_anchor_unseen_freeze_and_gradients(self) -> None:
+        from thesis_sm.modeling.sensor_groups import build_profile_table
+        from thesis_sm.models.local_unet import MultiGroupSensorAdapter
+
+        groups = ("hydraprobe", "mesonet_csi229l", "arm_smp1", "arm_c229", "soilscape_ec5")
+        adapter = MultiGroupSensorAdapter(groups, anchor_idx=0, spca_mode="sensor_family")
+        # Group 4 (soilscape_ec5) unseen in training fold
+        adapter.set_active_groups([True, True, True, True, False])
+        _, w_np = build_profile_table("sensor_family")
+        w_prof = torch.from_numpy(w_np)
+
+        theta_phys = torch.full((2, 1, 4, 4), 0.25, requires_grad=True)
+        theta_sat = torch.full((2, 1, 4, 4), 0.40)
+        prof_slots = torch.zeros((2, 3, 4, 4), dtype=torch.long)
+        prof_slots[:, 0] = 0  # anchor hydraprobe
+        prof_slots[:, 1] = 5  # 50/50 arm_smp1 + hydraprobe
+        prof_slots[:, 2] = 4  # unseen soilscape_ec5
+
+        opt = torch.optim.AdamW(adapter.parameters(), lr=0.1, weight_decay=0.0)
+        out = adapter.apply_profiles(theta_phys, w_prof, prof_slots, theta_sat=theta_sat)
+        self.assertTrue(bool(((out >= 1e-4 - 1e-7) & (out <= theta_sat - 1e-4 + 1e-7)).all().item()))
+
+        target = torch.full_like(out, 0.30)
+        loss = ((out - target) ** 2).mean()
+        loss.backward()
+
+        self.assertEqual(float(adapter.log_scales.grad[0].item()), 0.0)
+        self.assertEqual(float(adapter.shifts.grad[0].item()), 0.0)
+        self.assertEqual(float(adapter.log_scales.grad[4].item()), 0.0)
+        self.assertEqual(float(adapter.shifts.grad[4].item()), 0.0)
+        self.assertGreater(abs(float(adapter.log_scales.grad[2].item())), 0.0)
+        self.assertGreater(abs(float(adapter.shifts.grad[2].item())), 0.0)
+        self.assertTrue(torch.isfinite(theta_phys.grad).all())
+
+        opt.step()
+        scales, shifts = adapter.get_group_params()
+        self.assertAlmostEqual(float(scales[0].item()), 1.0, places=6)
+        self.assertAlmostEqual(float(shifts[0].item()), 0.0, places=6)
+        self.assertAlmostEqual(float(scales[4].item()), 1.0, places=6)
+        self.assertAlmostEqual(float(shifts[4].item()), 0.0, places=6)
+
+    def test_multigroup_colocated_slots_d4_aug_and_profile_bias(self) -> None:
+        import pandas as pd
+        from thesis_sm.modeling.dataset import PixelZGPUInputPreprocessor, PixelZTemporalDataset
+        from thesis_sm.modeling.losses import StationRunningBiasTracker
+        from thesis_sm.modeling.pixel_climatology import build_pixel_climatology
+        from thesis_sm.modeling.pixelz_lgbm import FORCING_CHANNELS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cdir = root / "Compiled"
+            ddir = cdir / "downscale"
+            cdir.mkdir(parents=True)
+            ddir.mkdir(parents=True)
+
+            t_len, h, w = 4, 20, 20
+            dyn_names = [
+                "sm_surface", "dSMAP_1d", "prcp", "prcp_lag1", "API_7d", "API_14d", "API_30d",
+                "days_since_rain", "APEI", "VPD", "VPD_3d_mean", "srad", "tmax", "NDVI_smooth",
+                "EVI_smooth", "sin_doy", "cos_doy", "lst_imputed_mask",
+            ]
+            lst_names = list(DEFAULT_LST_4A_NAMES)
+            static_names = list(DEFAULT_STEP_4B_STATIC) + ["theta_sat", "water_mask_1km"]
+            (cdir / "metadata.json").write_text(
+                json.dumps(
+                    {
+                        "n_days": t_len,
+                        "grid_shape": [h, w],
+                        "dates": [f"2021-05-{d + 1:02d}" for d in range(t_len)],
+                        "dynamic_base_names": dyn_names,
+                        "lst_recon_4a_names": lst_names,
+                        "static_names": static_names,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (ddir / "metadata.json").write_text(
+                json.dumps(
+                    {
+                        "n_days": t_len,
+                        "grid_shape": [h, w],
+                        "static_channels": list(DEFAULT_STEP_4B_STATIC),
+                        "log_static_channels": [],
+                        "dSMAP_1d_day0_fill": 0.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            valid_mask = np.ones((h, w), dtype=bool)
+            np.save(ddir / "valid_land_mask.npy", valid_mask)
+            folds = np.zeros((h, w), dtype=np.int8)
+            folds[:, 10:] = 1
+            np.save(cdir / "spatial_folds.npy", folds)
+            static_arr = np.ones((len(static_names), h, w), dtype=np.float32)
+            static_arr[static_names.index("theta_sat")] = 0.45
+            static_arr[static_names.index("water_mask_1km")] = 0.0
+            np.save(cdir / "static_1km.npy", static_arr)
+
+            scalers = {
+                f"fold_{f_id}": {n: {"mean": 0.5, "std": 1.0} for n in list(FORCING_CHANNELS) + list(DEFAULT_STEP_4B_STATIC)}
+                for f_id in range(5)
+            }
+            (ddir / "scalers.json").write_text(json.dumps(scalers), encoding="utf-8")
+
+            rng = np.random.default_rng(5)
+            dyn_mm = np.memmap(cdir / "dynamic_base.dat", dtype=np.float32, mode="w+", shape=(t_len, len(dyn_names), h, w))
+            dyn_mm[:] = rng.uniform(0.1, 0.3, size=dyn_mm.shape).astype(np.float32)
+            dyn_mm.flush()
+            del dyn_mm
+            lst_mm = np.memmap(cdir / "lst_recon_4a.dat", dtype=np.float32, mode="w+", shape=(t_len, len(lst_names), h, w))
+            lst_mm[:] = rng.uniform(280.0, 300.0, size=lst_mm.shape).astype(np.float32)
+            lst_mm.flush()
+            del lst_mm
+            build_pixel_climatology(cdir, ddir, chunk_t=2, log_path=root / "clim.log")
+
+            # Co-located ARM + Mesonet at exact same (t, row=8, col=5)
+            obs_rows = []
+            for t in range(t_len):
+                obs_rows.append(
+                    {
+                        "time_idx": t, "date": f"2021-05-{t + 1:02d}", "row": 8, "col": 5,
+                        "fold": 0, "network": "ARM", "station_id": "A1",
+                        "sensor": "Stevens-Hydraprobe-Digital", "soil_moisture": 0.20,
+                    }
+                )
+                obs_rows.append(
+                    {
+                        "time_idx": t, "date": f"2021-05-{t + 1:02d}", "row": 8, "col": 5,
+                        "fold": 0, "network": "Mesonet", "station_id": "M1",
+                        "sensor": "CSI-229L", "soil_moisture": 0.28,
+                    }
+                )
+            pd.DataFrame(obs_rows).to_parquet(ddir / "ground_station_obs.parquet", index=False)
+
+            ds = PixelZTemporalDataset(cdir, ddir, val_fold=1, allowed_folds=(0,), seq_len=1, patch_size=16, spca_mode="sensor_family")
+            pp = PixelZGPUInputPreprocessor(ds, device="cpu")
+            tracker = StationRunningBiasTracker(ds.grid_shape, momentum=0.95, num_profiles=ds.num_profiles)
+
+            sum_e = torch.zeros((ds.num_profiles, h, w), dtype=torch.float32)
+            cnt_e = torch.zeros((ds.num_profiles, h, w), dtype=torch.float32)
+            sum_e[0, 8, 5] = 0.03
+            sum_e[1, 8, 5] = -0.05
+            cnt_e[0, 8, 5] = 1.0
+            cnt_e[1, 8, 5] = 1.0
+            tracker.set_epoch_biases(sum_e, cnt_e)
+
+            batch = next(ds.iter_train_patch_batches(epoch=0, batch_size=2, drop_last=True))
+            gb = pp.transform_train_patch_batch(
+                batch, running_bias=tracker.get_bias_map(), spatial_augment=True, station_dropout_prob=0.0
+            )
+            ms = gb["mask_slots"]
+            # Both slots must be active at the exact same transformed pixel
+            coloc_count = int((ms[:, 0] & ms[:, 1]).sum().item())
+            self.assertEqual(coloc_count, 2)
+            self.assertEqual(int(gb["prof_slots"][0, 0][ms[0, 0]].item()), 0)
+            self.assertEqual(int(gb["prof_slots"][0, 1][ms[0, 1]].item()), 1)
+            self.assertAlmostEqual(float(gb["running_bias"][0, 0][ms[0, 0]].item()), 0.03, places=5)
+            self.assertAlmostEqual(float(gb["running_bias"][0, 1][ms[0, 1]].item()), -0.05, places=5)
+
+            # Verify loss_anom is invariant to adding independent constant offsets per profile
+            crit = EndToEndDownscaleLoss(lambda_station=1.0, lambda_anom=1.0, lambda_9km_corr=0.0, lambda_tv=0.0)
+            p_phys = torch.full((2, 1, 16, 16), 0.22)
+            p_slots = torch.zeros_like(gb["y_slots"])
+            p_slots[:, 0] = 0.23
+            p_slots[:, 1] = 0.23
+            _, parts_a = crit(
+                p_phys, p_phys, gb["y_all"], gb["mask_all"], gb["y_diel"], gb["mask_diel"],
+                gb["y_mat"], gb["mask_mat"], gb["sm_surface"], gb["sm_surface_z"], gb["land_mask"],
+                running_bias=gb["running_bias"], pred_slots=p_slots, y_slots=gb["y_slots"], mask_slots=ms,
+            )
+            p_slots_shift = p_slots.clone()
+            p_slots_shift[:, 0] += 0.04
+            p_slots_shift[:, 1] -= 0.06
+            rb_shift = gb["running_bias"].clone()
+            rb_shift[:, 0] += 0.04
+            rb_shift[:, 1] -= 0.06
+            _, parts_b = crit(
+                p_phys, p_phys, gb["y_all"], gb["mask_all"], gb["y_diel"], gb["mask_diel"],
+                gb["y_mat"], gb["mask_mat"], gb["sm_surface"], gb["sm_surface_z"], gb["land_mask"],
+                running_bias=rb_shift, pred_slots=p_slots_shift, y_slots=gb["y_slots"], mask_slots=ms,
+            )
+            self.assertAlmostEqual(float(parts_a["loss_anom"].item()), float(parts_b["loss_anom"].item()), places=5)
+
+    def test_binary_spca_backward_compatibility(self) -> None:
+        from thesis_sm.models.local_unet import SensorPhysicsAdapter
+
+        for arch, kwargs in (
+            ("local_res_attn_unet", {"channels": (32, 64)}),
+            ("hydro_st_net", {"hidden_channels": 32, "temporal_dilations": (1, 2)}),
+        ):
+            m_def = build_model(arch, in_channels=25, use_spca=True, **kwargs)
+            m_bin = build_model(arch, in_channels=25, use_spca=True, spca_mode="binary", **kwargs)
+            self.assertIsInstance(m_def.spca, SensorPhysicsAdapter)
+            self.assertIsInstance(m_bin.spca, SensorPhysicsAdapter)
+            self.assertEqual(set(m_def.state_dict().keys()), set(m_bin.state_dict().keys()))
+            self.assertIn("spca.log_scale_mp", m_bin.state_dict())
+            self.assertIn("spca.shift_mp", m_bin.state_dict())
+            m_bin.load_state_dict(m_def.state_dict(), strict=True)
+            m_def.eval()
+            m_bin.eval()
+            x = torch.randn(1, 25, 16, 16)
+            sat = torch.full((1, 1, 16, 16), 0.42)
+            with torch.no_grad():
+                p1, mp1 = m_def(x, theta_sat=sat, return_phys_and_mp=True)
+                p2, mp2 = m_bin(x, theta_sat=sat, return_phys_and_mp=True)
+            self.assertAlmostEqual(float((p1 - p2).abs().max().item()), 0.0, places=6)
+            self.assertAlmostEqual(float((mp1 - mp2).abs().max().item()), 0.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

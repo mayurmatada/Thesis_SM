@@ -32,6 +32,7 @@ from thesis_sm.eval.metrics import compute_core_metrics
 from thesis_sm.modeling.config import ExperimentConfig
 from thesis_sm.modeling.dataset import PixelZGPUInputPreprocessor, PixelZTemporalDataset, is_matric_sensor
 from thesis_sm.modeling.losses import EndToEndDownscaleLoss, StationRunningBiasTracker
+from thesis_sm.modeling.sensor_groups import compute_obs_weight_matrix
 from thesis_sm.modeling.runtime import (
     EMA,
     MLflowRunLogger,
@@ -55,6 +56,7 @@ from thesis_sm.modeling.train_stage2 import (
     resolve_stage2_folds,
 )
 from thesis_sm.models import build_model
+from thesis_sm.models.local_unet import MultiGroupSensorAdapter, SensorPhysicsAdapter
 
 
 def build_v2_model(exp_cfg: ExperimentConfig, device: torch.device) -> nn.Module:
@@ -73,6 +75,7 @@ def build_v2_model(exp_cfg: ExperimentConfig, device: torch.device) -> nn.Module
             static_channels=8,
             use_static_film=v2.use_static_film,
             use_spca=v2.use_spca,
+            spca_mode=v2.spca_mode,
             static_noise_std=v2.static_noise_std,
             static_dropout=v2.static_dropout,
         )
@@ -89,6 +92,7 @@ def build_v2_model(exp_cfg: ExperimentConfig, device: torch.device) -> nn.Module
             static_channels=8,
             use_static_film=v2.use_static_film,
             use_spca=v2.use_spca,
+            spca_mode=v2.spca_mode,
             static_noise_std=v2.static_noise_std,
             static_dropout=v2.static_dropout,
         )
@@ -157,6 +161,21 @@ def _build_day_lookup_tensors(
     }
 
 
+def _build_day_slot_lookup_tensors(
+    lookup: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    device: torch.device,
+) -> dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    return {
+        int(t): (
+            torch.as_tensor(rr, dtype=torch.int64, device=device),
+            torch.as_tensor(cc, dtype=torch.int64, device=device),
+            torch.as_tensor(vals, dtype=torch.float32, device=device),
+            torch.as_tensor(np.array(pids, copy=True), dtype=torch.int64, device=device),
+        )
+        for t, (_, rr, cc, vals, pids) in lookup.items()
+    }
+
+
 @torch.inference_mode()
 def compute_exact_v2_bias(
     model: nn.Module,
@@ -173,21 +192,37 @@ def compute_exact_v2_bias(
     ]
     | None = None,
     pad_eval_bs: int = 0,
+    bias_slot_map: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute exact epoch-start per-station-pixel residual bias across training days."""
     h, w = ds.grid_shape
-    sum_err = torch.zeros((h, w), dtype=torch.float64, device=device)
-    cnt = torch.zeros((h, w), dtype=torch.float64, device=device)
+    v2 = exp_cfg.v2
+    is_multigroup = bool(v2.use_spca and v2.spca_mode != "binary")
+    buf_shape: tuple[int, ...] = (ds.num_profiles, h, w) if is_multigroup else (h, w)
+    sum_err = torch.zeros(buf_shape, dtype=torch.float64, device=device)
+    cnt = torch.zeros(buf_shape, dtype=torch.float64, device=device)
     if len(days) == 0:
         return sum_err.float().cpu(), cnt.float().cpu()
 
-    v2 = exp_cfg.v2
-    if bias_maps is None:
-        map_all = _build_day_lookup_tensors(ds.day_obs_all, device) if not v2.use_spca else {}
-        map_diel = _build_day_lookup_tensors(ds.day_obs_diel, device) if v2.use_spca else {}
-        map_mat = _build_day_lookup_tensors(ds.day_obs_mat, device) if v2.use_spca else {}
+    if is_multigroup:
+        slot_map = _build_day_slot_lookup_tensors(ds.day_obs_slots, device) if bias_slot_map is None else bias_slot_map
+        spca_mod = unwrap_model(model).spca
+        assert isinstance(spca_mod, MultiGroupSensorAdapter)
+        scales, shifts = spca_mod.get_group_params()
+        w_mat = preproc.profile_weights.to(device=device, dtype=torch.float32)
+        prof_scales = w_mat @ scales.float()
+        prof_shifts = w_mat @ shifts.float()
+        map_all, map_diel, map_mat = {}, {}, {}
     else:
-        map_all, map_diel, map_mat = bias_maps
+        slot_map = {}
+        prof_scales = None
+        prof_shifts = None
+        if bias_maps is None:
+            map_all = _build_day_lookup_tensors(ds.day_obs_all, device) if not v2.use_spca else {}
+            map_diel = _build_day_lookup_tensors(ds.day_obs_diel, device) if v2.use_spca else {}
+            map_mat = _build_day_lookup_tensors(ds.day_obs_mat, device) if v2.use_spca else {}
+        else:
+            map_all, map_diel, map_mat = bias_maps
 
     was_training = model.training
     model.eval()
@@ -212,7 +247,19 @@ def compute_exact_v2_bias(
             p_mp = p_mp[:cur_b]
             for b_i, t_val in enumerate(d_list):
                 t_i = int(t_val)
-                if v2.use_spca:
+                if is_multigroup:
+                    assert prof_scales is not None and prof_shifts is not None
+                    item_s = slot_map.get(t_i)
+                    if item_s is not None:
+                        rr_s, cc_s, y_s, prof_s = item_s
+                        p_raw = p_phys[b_i, 0, rr_s, cc_s].float()
+                        p_cal = p_raw * prof_scales[prof_s] + prof_shifts[prof_s]
+                        sat_s = preproc.theta_sat[0, 0, rr_s, cc_s].float().clamp(min=2e-4)
+                        p_cal = torch.minimum(torch.maximum(p_cal, torch.full_like(p_cal, 1e-4)), sat_s - 1e-4)
+                        err_s = p_cal - y_s
+                        sum_err.index_put_((prof_s, rr_s, cc_s), err_s.to(torch.float64), accumulate=True)
+                        cnt.index_put_((prof_s, rr_s, cc_s), torch.ones_like(err_s, dtype=torch.float64), accumulate=True)
+                elif v2.use_spca:
                     item_d = map_diel.get(t_i)
                     if item_d is not None:
                         rr_d, cc_d, y_d = item_d
@@ -285,10 +332,19 @@ def evaluate_v2_split(
     unique_days = np.sort(np.unique(np.asarray(eval_days, dtype=np.int32)))
     n_batches = max(1, int(math.ceil(len(unique_days) / max(1, v2.eval_batch_size))))
     use_bar = bool(show_progress and sys.stderr.isatty())
+    is_multigroup = bool(v2.use_spca and v2.spca_mode != "binary")
+    scales_np: np.ndarray | None = None
+    shifts_np: np.ndarray | None = None
 
     ctx = ema.average_parameters(model) if ema is not None else torch.no_grad()
     try:
         with ctx:
+            if is_multigroup:
+                spca_mod = unwrap_model(model).spca
+                assert isinstance(spca_mod, MultiGroupSensorAdapter)
+                sc_t, sh_t = spca_mod.get_group_params()
+                scales_np = sc_t.detach().cpu().numpy().astype(np.float32)
+                shifts_np = sh_t.detach().cpu().numpy().astype(np.float32)
             with tqdm(
                 total=n_batches,
                 desc=desc,
@@ -319,7 +375,7 @@ def evaluate_v2_split(
                         acc_9km.update(p_phys, gb["sm_surface"][:cur_b], assume_finite=True)
                         acc_por.update(p_phys, assume_finite=True)
                     _gather_station_preds(p_phys, d_list, day_map, phys_parts, pos_parts)
-                    if v2.use_spca:
+                    if v2.use_spca and (not is_multigroup):
                         for b_i, d_t in enumerate(d_list):
                             item = day_map.get(int(d_t))
                             if item is None:
@@ -337,7 +393,21 @@ def evaluate_v2_split(
         phys_arr = np.full(len(df_out), np.nan, dtype=np.float32)
         phys_arr[all_pos] = all_phys
         df_out["pred_phys"] = phys_arr
-        if v2.use_spca and mp_parts:
+        if is_multigroup and scales_np is not None and shifts_np is not None:
+            nets = df_out["network"] if "network" in df_out.columns else [""] * len(df_out)
+            w_obs = compute_obs_weight_matrix(nets, df_out["sensor"], v2.spca_mode)
+            eff_sc = w_obs @ scales_np
+            eff_sh = w_obs @ shifts_np
+            cal_raw = phys_arr * eff_sc + eff_sh
+            sat_obs = ds.theta_sat[
+                df_out["row"].to_numpy(dtype=np.int64),
+                df_out["col"].to_numpy(dtype=np.int64),
+            ].astype(np.float32)
+            sat_hi = np.maximum(2e-4, sat_obs) - 1e-4
+            cal_clamped = np.clip(cal_raw, 1e-4, sat_hi).astype(np.float32)
+            df_out["pred_cal"] = np.where(np.isfinite(phys_arr), cal_clamped, np.nan).astype(np.float32)
+            df_out["pred"] = df_out["pred_cal"]
+        elif v2.use_spca and mp_parts:
             all_mp = torch.cat(mp_parts, dim=0).cpu().numpy()
             mp_arr = np.full(len(df_out), np.nan, dtype=np.float32)
             mp_arr[all_pos] = all_mp
@@ -566,6 +636,7 @@ def train_v2_fold(
         slab_days=v2.slab_days,
         seed=fold_seed,
         year_stratified=v2.year_stratified_sampling,
+        spca_mode=v2.spca_mode,
     )
     eval_ds = PixelZTemporalDataset(
         compiled_dir=exp_cfg.data.compiled_dir,
@@ -577,9 +648,11 @@ def train_v2_fold(
         slab_days=v2.slab_days,
         seed=fold_seed,
         year_stratified=False,
+        spca_mode=v2.spca_mode,
     )
     df_all = load_enriched_ground_obs(exp_cfg.data.compiled_dir, exp_cfg.data.downscale_dir)
     eval_df = df_all[df_all["fold"] == eval_fold].copy().reset_index(drop=True)
+    del df_all
     eval_days = np.sort(eval_df["time_idx"].unique().astype(np.int32))
     if smoke_test:
         eval_days = eval_days[: min(16, len(eval_days))]
@@ -594,7 +667,12 @@ def train_v2_fold(
     preproc_tr = PixelZGPUInputPreprocessor(train_ds, device=dev, channels_last=use_cl)
     preproc_ev = PixelZGPUInputPreprocessor(eval_ds, device=dev, channels_last=use_cl)
 
+    is_multigroup = bool(v2.use_spca and v2.spca_mode != "binary")
     model = build_v2_model(exp_cfg, device=dev)
+    if is_multigroup:
+        spca_init = unwrap_model(model).spca
+        assert isinstance(spca_init, MultiGroupSensorAdapter)
+        spca_init.set_active_groups(train_ds.seen_group_mask)
     if use_cl:
         model = model.to(memory_format=torch.channels_last)
     param_count = int(sum(p.numel() for p in model.parameters()))
@@ -613,7 +691,11 @@ def train_v2_fold(
         block_size=exp_cfg.data.block_size_9km,
         min_valid_frac_9km=exp_cfg.data.min_valid_frac_9km,
     ).to(device=dev)
-    bias_tracker = StationRunningBiasTracker(train_ds.grid_shape, momentum=v2.bias_ema_momentum).to(device=dev)
+    bias_tracker = StationRunningBiasTracker(
+        train_ds.grid_shape,
+        momentum=v2.bias_ema_momentum,
+        num_profiles=train_ds.num_profiles if is_multigroup else None,
+    ).to(device=dev)
 
     use_amp = bool(rt.use_amp and dev.type == "cuda")
     scaler = torch.amp.GradScaler("cuda", enabled=True) if use_amp else torch.amp.GradScaler("cpu", enabled=False)
@@ -626,7 +708,11 @@ def train_v2_fold(
     print("=" * 72, flush=True)
     print(f"EXP-00 v2 ({exp_cfg.name}) | arch={v2.arch} | mode={mode} | fold={fold} (eval_fold={eval_fold})", flush=True)
     print(f"Device: {_device_label(dev)} | AMP={use_amp} | ch_last={use_cl} | compile={use_compile} | fp16_cache={train_ds.use_fp16_cache} | seq_len={effective_seq_len} | patch={v2.patch_size} | params={param_count:,}", flush=True)
-    print(f"Static-FiLM={v2.use_static_film} | SPCA={v2.use_spca} | l_9km_corr={v2.lambda_9km_corr} | l_mass_raw={v2.lambda_mass_raw}", flush=True)
+    print(f"Static-FiLM={v2.use_static_film} | SPCA={v2.use_spca} ({v2.spca_mode}) | l_9km_corr={v2.lambda_9km_corr} | l_mass_raw={v2.lambda_mass_raw}", flush=True)
+    if is_multigroup:
+        act_g = [g for i, g in enumerate(train_ds.group_names) if i != 0 and bool(train_ds.seen_group_mask[i])]
+        uns_g = [g for i, g in enumerate(train_ds.group_names) if i != 0 and not bool(train_ds.seen_group_mask[i])]
+        print(f"SPCA groups: anchor={train_ds.group_names[0]} | active={act_g} | unseen={uns_g}", flush=True)
     print(f"Train folds={list(train_folds)} ({n_train_days:,} active days) | Eval fold={eval_fold} ({len(eval_df):,} obs)", flush=True)
     print("=" * 72, flush=True)
 
@@ -687,10 +773,15 @@ def train_v2_fold(
     bias_maps = (
         (
             _build_day_lookup_tensors(train_ds.day_obs_all, dev) if not v2.use_spca else {},
-            _build_day_lookup_tensors(train_ds.day_obs_diel, dev) if v2.use_spca else {},
-            _build_day_lookup_tensors(train_ds.day_obs_mat, dev) if v2.use_spca else {},
+            _build_day_lookup_tensors(train_ds.day_obs_diel, dev) if (v2.use_spca and not is_multigroup) else {},
+            _build_day_lookup_tensors(train_ds.day_obs_mat, dev) if (v2.use_spca and not is_multigroup) else {},
         )
-        if v2.lambda_anom > 0.0
+        if (v2.lambda_anom > 0.0 and not is_multigroup)
+        else None
+    )
+    bias_slot_map = (
+        _build_day_slot_lookup_tensors(train_ds.day_obs_slots, dev)
+        if (v2.lambda_anom > 0.0 and is_multigroup)
         else None
     )
 
@@ -805,6 +896,7 @@ def train_v2_fold(
                         use_amp=use_amp,
                         bias_maps=bias_maps,
                         pad_eval_bs=pad_eval_bs,
+                        bias_slot_map=bias_slot_map,
                     )
                     bias_tracker.set_epoch_biases(sum_e, cnt_e)
 
@@ -857,6 +949,17 @@ def train_v2_fold(
                                 gb["x_static"],
                                 v2.use_static_film,
                             )
+                            if is_multigroup:
+                                spca_mod = unwrap_model(model).spca
+                                assert isinstance(spca_mod, MultiGroupSensorAdapter)
+                                p_slots = spca_mod.apply_profiles(
+                                    p_phys,
+                                    preproc_tr.profile_weights,
+                                    gb["prof_slots"],
+                                    theta_sat=gb["theta_sat"],
+                                )
+                            else:
+                                p_slots = None
                             loss, parts = criterion(
                                 p_phys,
                                 p_mp,
@@ -871,6 +974,9 @@ def train_v2_fold(
                                 gb["land_mask"],
                                 use_spca=v2.use_spca,
                                 running_bias=gb.get("running_bias"),
+                                pred_slots=p_slots,
+                                y_slots=gb.get("y_slots") if is_multigroup else None,
+                                mask_slots=gb.get("mask_slots") if is_multigroup else None,
                             )
                         finite_ok = finite_ok & torch.isfinite(loss.detach())
                         scaler.scale(loss / float(grad_accum)).backward()
@@ -908,7 +1014,7 @@ def train_v2_fold(
 
                             if use_bar and (global_step % 10 == 0):
                                 pbar.set_postfix(
-                                    loss=f"{float(parts['loss_total'].item()):.4f}",
+                                    loss=f"{float(tr_tot.item()) / max(1, mb_cnt):.4f}",
                                     c9=f"{float(parts['loss_9km_corr'].item()):.3f}",
                                     lr=f"{lr_now:.1e}",
                                     refresh=False,
@@ -959,7 +1065,7 @@ def train_v2_fold(
 
                 if run_eval_now:
                     if (not smoke_test) and mode == "inner_val":
-                        eval_stride = 12 if effective_seq_len > 1 else 2
+                        eval_stride = 12 if effective_seq_len > 1 else 4
                         eval_days_fast = eval_days[::eval_stride]
                         eval_df_fast = eval_df[eval_df["time_idx"].isin(set(eval_days_fast.tolist()))].reset_index(drop=True)
                     else:
@@ -1042,18 +1148,24 @@ def train_v2_fold(
                         }
                     )
                     if v2.use_spca and "cal_ubrmse" in val_m:
-                        with ema.average_parameters(model):
-                            sc_v, sh_v = unwrap_model(model).spca.get_params()  # type: ignore[union-attr]
-                            sc_f, sh_f = float(sc_v.item()), float(sh_v.item())
                         log_dict.update(
                             {
                                 "val/cal_ubrmse": float(val_m["cal_ubrmse"]),
                                 "val/cal_r": float(val_m["cal_r"]),
                                 "val/cal_r2": float(val_m["cal_r2"]),
-                                "spca/scale_mp": sc_f,
-                                "spca/shift_mp": sh_f,
                             }
                         )
+                        with ema.average_parameters(model):
+                            spca_mod = unwrap_model(model).spca
+                            if isinstance(spca_mod, MultiGroupSensorAdapter):
+                                sc_v, sh_v = spca_mod.get_group_params()
+                                for g_i, g_name in enumerate(spca_mod.group_names):
+                                    log_dict[f"spca/{g_name}_scale"] = float(sc_v[g_i].item())
+                                    log_dict[f"spca/{g_name}_shift"] = float(sh_v[g_i].item())
+                            elif isinstance(spca_mod, SensorPhysicsAdapter):
+                                sc_v, sh_v = spca_mod.get_params()
+                                log_dict["spca/scale_mp"] = float(sc_v.item())
+                                log_dict["spca/shift_mp"] = float(sh_v.item())
                 mlog.log_metrics(log_dict, step=epoch)
 
                 history.append({"epoch": epoch, **log_dict})
@@ -1131,11 +1243,15 @@ def train_v2_fold(
             pad_eval_bs=pad_eval_bs,
         )
         assert df_preds is not None
-        spca_params: dict[str, float] | None = None
+        spca_params: dict[str, Any] | None = None
         if v2.use_spca and unwrap_model(model).spca is not None:
             with ema.average_parameters(model):
-                sc_v, sh_v = unwrap_model(model).spca.get_params()  # type: ignore[union-attr]
-                spca_params = {"scale_mp": float(sc_v.item()), "shift_mp": float(sh_v.item())}
+                spca_mod = unwrap_model(model).spca
+                if isinstance(spca_mod, MultiGroupSensorAdapter):
+                    spca_params = spca_mod.export_params_dict()
+                elif isinstance(spca_mod, SensorPhysicsAdapter):
+                    sc_v, sh_v = spca_mod.get_params()
+                    spca_params = {"scale_mp": float(sc_v.item()), "shift_mp": float(sh_v.item())}
 
         final_log: dict[str, float] = {
             "test/ubrmse": float(final_m["ubrmse"]),
@@ -1159,10 +1275,15 @@ def train_v2_fold(
                     "test/cal_r2": float(final_m["cal_r2"]),
                     "test/cal_st_med_r2": float(final_m["cal_st_med_r2"]),
                     "test/cal_st_mean_ubrmse": float(final_m["cal_st_mean_ubrmse"]),
-                    "spca/final_scale_mp": spca_params["scale_mp"],
-                    "spca/final_shift_mp": spca_params["shift_mp"],
                 }
             )
+            if "groups" in spca_params:
+                for g_name, g_vals in spca_params["groups"].items():
+                    final_log[f"spca/final_{g_name}_scale"] = float(g_vals["scale"])
+                    final_log[f"spca/final_{g_name}_shift"] = float(g_vals["shift"])
+            else:
+                final_log["spca/final_scale_mp"] = float(spca_params["scale_mp"])
+                final_log["spca/final_shift_mp"] = float(spca_params["shift_mp"])
         mlog.log_metrics(final_log, step=epochs)
 
         pred_name = f"preds_inner_val_fold_{fold}{run_name_suffix}.parquet" if mode == "inner_val" else f"preds_fold_{fold}.parquet"

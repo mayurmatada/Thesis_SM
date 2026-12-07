@@ -130,20 +130,27 @@ class Stage1HuberSSIMLoss(nn.Module):
 
 
 class StationRunningBiasTracker(nn.Module):
-    """Detached `(H, W)` per-station-pixel running residual bias e_bar_i for batch-invariant ubRMSE loss."""
+    """Detached `(H, W)` or `(N_prof, H, W)` per-station-pixel running residual bias for ubRMSE loss."""
 
     def __init__(
         self,
         grid_shape: tuple[int, int],
         momentum: float = 0.95,
+        num_profiles: int | None = None,
     ) -> None:
         super().__init__()
         if not (0.0 <= momentum < 1.0):
             raise ValueError(f"momentum must be in [0, 1), got {momentum}")
         self.grid_shape = (int(grid_shape[0]), int(grid_shape[1]))
         self.momentum = float(momentum)
-        self.register_buffer("bias_map", torch.zeros(self.grid_shape, dtype=torch.float32))
-        self.register_buffer("initialized", torch.zeros(self.grid_shape, dtype=torch.bool))
+        self.num_profiles = None if num_profiles is None else int(num_profiles)
+        buf_shape: tuple[int, ...] = (
+            self.grid_shape
+            if self.num_profiles is None
+            else (self.num_profiles, self.grid_shape[0], self.grid_shape[1])
+        )
+        self.register_buffer("bias_map", torch.zeros(buf_shape, dtype=torch.float32))
+        self.register_buffer("initialized", torch.zeros(buf_shape, dtype=torch.bool))
 
     @torch.no_grad()
     def reset(self) -> None:
@@ -396,6 +403,9 @@ class EndToEndDownscaleLoss(nn.Module):
         land_mask: torch.Tensor,
         use_spca: bool = False,
         running_bias: torch.Tensor | None = None,
+        pred_slots: torch.Tensor | None = None,
+        y_slots: torch.Tensor | None = None,
+        mask_slots: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         with torch.amp.autocast(device_type=theta_phys.device.type, enabled=False):
             p_phys = theta_phys.float()
@@ -404,7 +414,27 @@ class EndToEndDownscaleLoss(nn.Module):
             smap_z = sm_surface_z.float()
             land_bool = _align_mask(land_mask, p_phys)
 
-            if use_spca:
+            if pred_slots is not None:
+                assert y_slots is not None and mask_slots is not None
+                ms = mask_slots.to(device=p_phys.device, dtype=torch.bool)
+                ms_f = ms.to(dtype=torch.float32)
+                st_denom = ms_f.sum().clamp(min=1.0)
+                err_s = torch.where(ms, pred_slots.float() - y_slots.float(), torch.zeros_like(pred_slots, dtype=torch.float32))
+                loss_station = self._blend_err_loss(err_s, ms_f, st_denom)
+                if self.lambda_anom > 0.0:
+                    if running_bias is not None:
+                        eb = running_bias.detach().to(device=p_phys.device, dtype=torch.float32)
+                        if eb.ndim == 2:
+                            eb = eb.unsqueeze(0).unsqueeze(0)
+                        elif eb.ndim == 3:
+                            eb = eb.unsqueeze(1)
+                        anom_s = torch.where(ms, err_s - eb, torch.zeros_like(err_s))
+                    else:
+                        anom_s = err_s
+                    loss_anom = self._blend_err_loss(anom_s, ms_f, st_denom)
+                else:
+                    loss_anom = torch.zeros((), device=p_phys.device, dtype=torch.float32)
+            elif use_spca:
                 md = _align_mask(mask_diel, p_phys)
                 mm = _align_mask(mask_mat, p_phys)
                 yd = y_diel.float()

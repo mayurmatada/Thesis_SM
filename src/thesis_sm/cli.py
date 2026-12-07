@@ -221,6 +221,13 @@ def _cmd_train_v2(args: argparse.Namespace) -> None:
         exp_cfg.v2.use_static_film = bool(args.use_static_film)
     if args.use_spca is not None:
         exp_cfg.v2.use_spca = bool(args.use_spca)
+    if args.spca_mode is not None:
+        exp_cfg.v2.spca_mode = str(args.spca_mode)
+    if exp_cfg.v2.spca_mode in ("network", "sensor_family"):
+        if args.use_spca is None:
+            exp_cfg.v2.use_spca = True
+        elif args.use_spca == 0:
+            raise ValueError("--spca-mode network/sensor_family cannot be combined with --use-spca 0")
     if args.lambda_mass_raw is not None:
         exp_cfg.v2.lambda_mass_raw = float(args.lambda_mass_raw)
     if args.min_r2_9km is not None:
@@ -478,6 +485,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_v2.add_argument("--epochs", type=int, default=None)
     p_v2.add_argument("--use-static-film", type=int, choices=[0, 1], default=None)
     p_v2.add_argument("--use-spca", type=int, choices=[0, 1], default=None)
+    p_v2.add_argument("--spca-mode", choices=["binary", "network", "sensor_family"], default=None)
     p_v2.add_argument("--lambda-mass-raw", type=float, default=None)
     p_v2.add_argument("--min-r2-9km", type=float, default=None)
     p_v2.add_argument("--tag", type=str, default="", help="Optional suffix for checkpoint/output/MLflow names")
