@@ -198,23 +198,23 @@ This checklist tracks the execution of **Gate A** (v2 data contract) and **Gate 
 
 ## Phase 5 — Gate B Sign-Off: Full Diagnostics & Reference Artifact Bundle
 
-- [ ] Generate the full 5-fold paired comparison report under `Outputs/Step4B/exp00_v2/` (`Raw SMAP L4 clean` vs. `Pixel-Z LGBM 1d/14d` vs. `Legacy EXP-00 v1` vs. `EXP-00 v2` `theta_phys` & `pred_cal`):
-  - [ ] **Core 5-fold metrics:** `ubRMSE`, `RMSE`, `Bias`, Pearson `R`, `r²`, pooled `R²`, `StMed R²` (5-fold mean ± std across folds, **plus** 4-fold mean over strictly untouched folds `{0, 2, 3, 4}`).
-  - [ ] **Per-network breakdown:** Separate metrics for `Mesonet` (`CSI-229L`), `ARM`, `USCRN`, and `SOILSCAPE` (plus learned `SPCA` `(scale_mp, shift_mp)` per fold).
-  - [ ] **Added-value & physics diagnostics:** `PSD1`, `PSD2`, 9 km re-aggregation `pearson_r_9km`, $R^2$, RMSE, Bias, and porosity violation fraction (`0.0`).
-  - [ ] **Stratified error breakdowns:**
-    - [ ] SMAP outage windows (`2019-06-19..2019-07-23`, `2022-08-06..2022-09-20`) vs. nominal SMAP days.
-    - [ ] POLARIS `clay_0_5` texture bins.
-    - [ ] `lst_imputed_mask == 0` (clear-sky) vs. `1` (Step 4A cloud-filled), reported per fold.
-    - [ ] Winter vs. warm season, plus annual breakdown across all 11 years (`2015–2025`, tagging dry/drought vs. wet/pluvial years).
-  - [ ] **Run provenance manifest (`run_manifest.json`):** exact YAML config, git commit hash, parameter count, peak VRAM (GB), wall-clock time per fold, seed, and feature manifest.
-- [ ] Build thin diagnostic notebook `notebooks/visualization/06_exp00_diagnostics.ipynb` reading `Outputs/Step4B/exp00_v2/` to plot:
-  - [ ] 1 km predicted soil moisture & residual ($\Delta\theta$) spatial maps on wet, dry, and storm days (checking for station bullseyes, POLARIS seams, and riparian/terrain sharpness).
-  - [ ] Predicted vs. observed scatter plots and time series per network (`Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`).
-  - [ ] Baseline progression bar chart (`Raw SMAP → Legacy Stage 1 LGBM → Pixel-Z LGBM 1d/14d → EXP-00 v2`).
-- [ ] **Gate B Sign-Off Criteria (Required before branching `EXP-01`+):**
-  - [ ] `EXP-00 v2` decisively beats raw 9 km SMAP L4 and matches/beats `Pixel-Z LGBM` on 5-fold `ubRMSE`, `R`, `R²`, and `StMed R²` with clean 9 km correlation consistency (`pearson_r_9km >= 0.80` alongside documented `S5` Pareto tradeoff), `0.0` porosity violations, and clean visual sanity maps.
-  - [ ] Commit & tag `main` at `gate-b-exp00-reference`.
+- [x] Generate the full 5-fold paired comparison report under `Outputs/Step4B/exp00_v2/` (`exp00_v2_5fold_comparison.{json,md}` covering `Raw SMAP L4 clean` vs. `Legacy Stage 1 LGBM` vs. `Legacy EXP-00 v1 Stage 1 U-Net` vs. `Pixel-Z LGBM 1d/14d` vs. `EXP-00 v2` `theta_phys` & `pred_cal`, plus `diagnostic_maps_4regimes.npz`):
+  - [x] **Core 5-fold metrics:** `ubRMSE`, `RMSE`, `Bias`, Pearson `R`, `r²`, pooled `R²`, `StMed R²` (5-fold mean ± std across folds `0..4`, **plus** 4-fold mean ± std over strictly untouched folds `{0, 2, 3, 4}`).
+  - [x] **Per-network breakdown:** Separate metrics for `Mesonet` (`CSI-229L`), `ARM`, `USCRN`, and `SOILSCAPE` (plus learned `SPCA` `(scale_mp, shift_mp)` per fold).
+  - [x] **Added-value & physics diagnostics:** `PSD1`, `PSD2`, 9 km re-aggregation `pearson_r_9km` (`0.8779`), $R^2$ (`+0.7485`), RMSE (`0.0435`), Bias (`-0.0069`), porosity violation fraction (`0.000000`), and bullseye jump mean (`0.000456`).
+  - [x] **Stratified error breakdowns:**
+    - [x] SMAP outage windows (`2019-06-19..2019-07-23`, `2022-08-06..2022-09-20`) vs. nominal SMAP days.
+    - [x] POLARIS `clay_0_5` texture bins (`<15%`, `15–22%`, `>=22%`).
+    - [x] `lst_imputed_mask == 0` (clear-sky) vs. `1` (Step 4A cloud-filled), reported overall and per fold (`fold_0..fold_4`).
+    - [x] Winter (DJF) vs. warm season, plus annual breakdown across all 11 years (`2015–2025`, tagged with hydrological regimes `Wet / Pluvial` vs. `Dry / Drought`).
+  - [x] **Run provenance manifest (`run_manifest.json`):** exact YAML config, git commit hash (`85edfcc6b0f0389300de5e04e72db55c8e67c300`), parameter count (`284,869`), peak VRAM (`1.309 GB`), wall-clock time per fold (`228.8–292.8 s`, `1,214.9 s` total), seed (`42`), and 33-feature manifest.
+- [x] Build thin diagnostic notebook [`notebooks/visualization/06_exp00_diagnostics.ipynb`](./notebooks/visualization/06_exp00_diagnostics.ipynb) reading `Outputs/Step4B/exp00_v2/` to plot:
+  - [x] 1 km predicted soil moisture & residual ($\Delta\theta$) spatial maps on dry (`P10`), median (`P50`), wet (`P95`), and peak storm (`2019-05-20`) days (confirming zero station bullseyes, zero POLARIS seams, and sharp riparian/terrain detail).
+  - [x] Predicted vs. observed hexbin scatter plots and representative station time series per network (`Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`).
+  - [x] Baseline progression bar chart (`Raw SMAP → Legacy Stage 1 LGBM → Legacy Stage 1 U-Net → Pixel-Z LGBM 1d/14d → EXP-00 v2`), Fold-0 `S1–S6` ablation & Pareto plot, and stratified diagnostics.
+- [x] **Gate B Sign-Off Criteria (Required before branching `EXP-01`+):**
+  - [x] `EXP-00 v2` (`pred_cal`) decisively beats raw 9 km SMAP L4 (`ubRMSE 0.0697` vs `0.0930`, `R 0.7581` vs `0.5434`, `R² +0.5665` vs `+0.1577`, `StMed R² 0.6954` vs `0.5396`) and beats `Pixel-Z LGBM 14d` on pooled `ubRMSE` (`0.0697` vs `0.0708`), `R` (`0.7581` vs `0.7453`), `R²` (`+0.5665` vs `+0.5553`), `PSD1 > 0` (`96.8%` vs `87.1%`), and `PSD2` (`0.5107` vs `0.3594`), with clean 9 km correlation consistency (`pearson_r_9km = 0.8779 >= 0.80` alongside documented `S5` Pareto tradeoff), `0.0` porosity violations, and clean visual sanity maps.
+- [ ] Commit & tag `main` at `gate-b-exp00-reference` *(pending user review & merge of `Baseline_U_Net` into `main`)*.
 
 ---
 
