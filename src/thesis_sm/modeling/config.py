@@ -156,37 +156,161 @@ class Stage2UNetConfig:
 
     epochs: int = 25
     freeze_encoder_levels: tuple[int, ...] = (0, 1, 2)
+    freeze_bottleneck: bool = False
+    freeze_decoder_levels: tuple[int, ...] = ()
+    decoder_dropout_override: float | None = None
     encoder_deep_lr: float = 1e-6
     encoder_deep_min_lr: float = 1e-7
     decoder_lr: float = 1e-5
     decoder_min_lr: float = 1e-6
+    lr_scheduler: str = "cosine"
+    warmup_epochs: int = 0
+    plateau_factor: float = 0.5
+    plateau_patience: int = 2
+    plateau_min_delta: float = 1e-4
+    plateau_cooldown: int = 0
+    reset_head_to_zero: bool = False
     weight_decay: float = 1e-4
     grad_clip: float = 1.0
     ema_decay: float = 0.995
     huber_delta: float = 0.02
+    lambda_station: float = 1.0
     lambda_mass: float = 0.5
     lambda_anom: float = 0.5
     lambda_bnd: float = 1.0
+    lambda_tv: float = 0.0
+    lambda_delta: float = 0.0
     lambda_mass_grid: tuple[float, ...] = (0.2, 0.5, 1.0)
     lambda_anom_grid: tuple[float, ...] = (0.25, 0.5, 1.0)
     inner_val_fold: int = 1
     inner_r2_9km_min: float = 0.95
     bias_ema_momentum: float = 0.95
     year_stratified_sampling: bool = True
+    early_stop_patience: int = 7
+    inner_max_porosity_viol: float = 0.01
+    patch_size: int | None = None
+    spatial_augment: bool = False
+    station_dropout_prob: float = 0.0
     save_every_steps: int = 200
 
     def __post_init__(self) -> None:
         self.freeze_encoder_levels = tuple(int(i) for i in self.freeze_encoder_levels)
+        self.freeze_decoder_levels = tuple(int(i) for i in self.freeze_decoder_levels)
         self.lambda_mass_grid = tuple(float(v) for v in self.lambda_mass_grid)
         self.lambda_anom_grid = tuple(float(v) for v in self.lambda_anom_grid)
+        if self.decoder_dropout_override is not None:
+            self.decoder_dropout_override = float(self.decoder_dropout_override)
+            if not (0.0 <= self.decoder_dropout_override < 1.0):
+                raise ValueError(f"decoder_dropout_override must be in [0, 1), got {self.decoder_dropout_override}")
         if self.epochs < 1:
             raise ValueError(f"epochs must be >= 1, got {self.epochs}")
         if self.encoder_deep_lr <= 0.0 or self.decoder_lr <= 0.0:
             raise ValueError("Stage 2 learning rates must be > 0")
-        if self.huber_delta <= 0.0 or self.lambda_mass < 0.0 or self.lambda_anom < 0.0 or self.lambda_bnd < 0.0:
+        if self.encoder_deep_min_lr < 0.0 or self.decoder_min_lr < 0.0:
+            raise ValueError("Stage 2 minimum learning rates must be >= 0")
+        self.lr_scheduler = str(self.lr_scheduler).strip().lower()
+        if self.lr_scheduler not in ("cosine", "warmup_cosine", "plateau"):
+            raise ValueError(
+                f"lr_scheduler must be 'cosine', 'warmup_cosine', or 'plateau', got {self.lr_scheduler!r}"
+            )
+        self.warmup_epochs = int(self.warmup_epochs)
+        if self.warmup_epochs < 0:
+            raise ValueError(f"warmup_epochs must be >= 0, got {self.warmup_epochs}")
+        self.plateau_factor = float(self.plateau_factor)
+        if not (0.0 < self.plateau_factor < 1.0):
+            raise ValueError(f"plateau_factor must be in (0, 1), got {self.plateau_factor}")
+        self.plateau_patience = int(self.plateau_patience)
+        if self.plateau_patience < 0:
+            raise ValueError(f"plateau_patience must be >= 0, got {self.plateau_patience}")
+        self.plateau_min_delta = float(self.plateau_min_delta)
+        if self.plateau_min_delta < 0.0:
+            raise ValueError(f"plateau_min_delta must be >= 0, got {self.plateau_min_delta}")
+        self.plateau_cooldown = int(self.plateau_cooldown)
+        if self.plateau_cooldown < 0:
+            raise ValueError(f"plateau_cooldown must be >= 0, got {self.plateau_cooldown}")
+        self.reset_head_to_zero = bool(self.reset_head_to_zero)
+        if (
+            self.huber_delta <= 0.0
+            or self.lambda_station < 0.0
+            or self.lambda_mass < 0.0
+            or self.lambda_anom < 0.0
+            or self.lambda_bnd < 0.0
+            or self.lambda_tv < 0.0
+            or self.lambda_delta < 0.0
+        ):
             raise ValueError("Loss weights must be non-negative and huber_delta > 0")
         if not (0.0 <= self.bias_ema_momentum < 1.0):
             raise ValueError(f"bias_ema_momentum must be in [0, 1), got {self.bias_ema_momentum}")
+        if self.early_stop_patience < 0:
+            raise ValueError(f"early_stop_patience must be >= 0, got {self.early_stop_patience}")
+        if not (0.0 <= self.inner_max_porosity_viol <= 1.0):
+            raise ValueError(f"inner_max_porosity_viol must be in [0, 1], got {self.inner_max_porosity_viol}")
+        if self.patch_size is not None:
+            self.patch_size = int(self.patch_size)
+            if self.patch_size < 16:
+                raise ValueError(f"patch_size must be >= 16 when set, got {self.patch_size}")
+        if not (0.0 <= float(self.station_dropout_prob) < 1.0):
+            raise ValueError(f"station_dropout_prob must be in [0, 1), got {self.station_dropout_prob}")
+
+
+@dataclass
+class V2TrainConfig:
+    """End-to-end training & architecture config for EXP-00 v2 (LocalResAttnUNet / HydroSTNet)."""
+
+    arch: str = "hydro_st_net"
+    in_channels: int = 25
+    seq_len: int = 14
+    patch_size: int = 32
+    slab_days: int = 96
+    hidden_channels: int = 64
+    unet_channels: tuple[int, ...] = (32, 64)
+    temporal_dilations: tuple[int, ...] = (1, 2, 4)
+    norm_groups: int = 8
+    pad_multiple: int = 8
+    temporal_dropout: float = 0.15
+    spatial_dropout: float = 0.20
+    use_static_film: bool = False
+    use_spca: bool = False
+    static_noise_std: float = 0.15
+    static_dropout: float = 0.30
+    static_weight_decay: float = 0.10
+
+    epochs: int = 30
+    warmup_epochs: int = 2
+    lr: float = 1e-3
+    min_lr: float = 1e-5
+    weight_decay: float = 1e-3
+    grad_clip: float = 1.0
+    ema_decay: float = 0.995
+    batch_size: int = 16
+    grad_accum_steps: int = 1
+    eval_batch_size: int = 4
+
+    huber_delta: float = 0.04
+    mse_weight: float = 0.5
+    lambda_station: float = 1.0
+    lambda_anom: float = 1.0
+    lambda_9km_corr: float = 0.15
+    lambda_mass_raw: float = 0.0
+    lambda_tv: float = 0.002
+
+    bias_ema_momentum: float = 0.95
+    year_stratified_sampling: bool = True
+    spatial_augment: bool = True
+    station_dropout_prob: float = 0.20
+    early_stop_patience: int = 8
+    inner_val_fold: int = 1
+    min_pearson_r_9km: float = 0.90
+    min_r2_9km: float | None = None
+    save_every_steps: int = 200
+
+    def __post_init__(self) -> None:
+        self.unet_channels = tuple(int(c) for c in self.unet_channels)
+        self.temporal_dilations = tuple(int(d) for d in self.temporal_dilations)
+        if self.seq_len < 1 or self.patch_size < 16 or self.slab_days < self.seq_len:
+            raise ValueError("Invalid seq_len / patch_size / slab_days in V2TrainConfig")
+        if self.epochs < 1 or self.lr <= 0.0:
+            raise ValueError("epochs must be >= 1 and lr > 0")
 
 
 @dataclass
@@ -232,6 +356,7 @@ class ExperimentConfig:
     stage1_lgbm: Stage1LGBMConfig = field(default_factory=Stage1LGBMConfig)
     stage1_unet: Stage1UNetConfig = field(default_factory=Stage1UNetConfig)
     stage2_unet: Stage2UNetConfig = field(default_factory=Stage2UNetConfig)
+    v2: V2TrainConfig = field(default_factory=V2TrainConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
 
     def to_dict(self) -> dict[str, Any]:
@@ -256,5 +381,6 @@ def load_experiment_config(path: str | Path) -> ExperimentConfig:
         stage1_lgbm=Stage1LGBMConfig(**(raw.get("stage1_lgbm") or {})),
         stage1_unet=Stage1UNetConfig(**(raw.get("stage1_unet") or {})),
         stage2_unet=Stage2UNetConfig(**(raw.get("stage2_unet") or {})),
+        v2=V2TrainConfig(**(raw.get("v2") or {})),
         runtime=RuntimeConfig(**(raw.get("runtime") or {})),
     )
