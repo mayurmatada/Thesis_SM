@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Sequence
 
 from thesis_sm.config import load_config
+from thesis_sm.data.audit import audit_timestamps
 from thesis_sm.data.compile_dataset import compile_all, verify_compiled_dataset
+from thesis_sm.data.downscale_dataset import prepare_downscale_dataset, verify_downscale_dataset
 from thesis_sm.data.gee_export import export_all, summarize_tasks, sync_drive
 from thesis_sm.data.ground_compile import compile_total_ground
 from thesis_sm.data.ground_ismn import compile_ismn_to_parquet
@@ -44,6 +46,18 @@ def _cmd_info(args: argparse.Namespace) -> None:
         ):
             p = cfg.compiled_dir / fname
             print(f"  - {fname:<24s}: {'present' if p.exists() else 'missing'}")
+        downscale_files = (
+            "valid_land_mask.npy",
+            "ground_train.dat",
+            "ground_station_obs.parquet",
+            "scalers.json",
+            "metadata.json",
+        )
+        if cfg.downscale_dir.exists():
+            print(f"Downscale Dir   : {cfg.downscale_dir}")
+            for fname in downscale_files:
+                p = cfg.downscale_dir / fname
+                print(f"  - {fname:<28s}: {'present' if p.exists() else 'missing'}")
 
 
 def _cmd_export_gee(args: argparse.Namespace) -> None:
@@ -89,6 +103,174 @@ def _cmd_compile_dataset(args: argparse.Namespace) -> None:
 def _cmd_verify(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     verify_compiled_dataset(cfg, check_4b=args.check_4b)
+
+
+def _cmd_audit_timestamps(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    audit_timestamps(cfg, output_json=args.output, show_progress=not args.no_progress)
+
+
+def _cmd_prepare_downscale(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    prepare_downscale_dataset(cfg, overwrite=args.overwrite, show_progress=not args.no_progress)
+
+
+def _cmd_verify_downscale(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    verify_downscale_dataset(cfg, show_progress=not args.no_progress)
+
+
+def _cmd_eval_smap_baseline(args: argparse.Namespace) -> None:
+    from thesis_sm.eval.baselines import evaluate_raw_smap_baseline
+    from thesis_sm.modeling.config import load_experiment_config
+
+    exp_cfg = load_experiment_config(args.config)
+    evaluate_raw_smap_baseline(exp_cfg, overwrite=args.overwrite)
+
+
+def _cmd_train_stage1_lgbm(args: argparse.Namespace) -> None:
+    from thesis_sm.modeling.config import load_experiment_config
+    from thesis_sm.modeling.stage1_lgbm import run_stage1_lgbm
+
+    exp_cfg = load_experiment_config(args.config)
+    run_stage1_lgbm(
+        exp_cfg,
+        fold=args.fold,
+        smoke_test=args.smoke_test,
+        overwrite=args.overwrite,
+        n_jobs=args.n_jobs,
+        skip_maps=args.skip_maps,
+    )
+
+
+def _cmd_train_stage1_unet(args: argparse.Namespace) -> None:
+    from thesis_sm.modeling.config import load_experiment_config
+    from thesis_sm.modeling.train_stage1 import run_stage1_unet
+
+    exp_cfg = load_experiment_config(args.config)
+    run_stage1_unet(
+        exp_cfg,
+        fold=args.fold,
+        smoke_test=args.smoke_test,
+        no_compile=args.no_compile,
+        resume=args.resume,
+        overwrite=args.overwrite,
+        eval_only=args.eval_only,
+        show_progress=not args.no_progress,
+        launch_mlflow_ui=not args.no_mlflow_ui,
+        mlflow_port=args.mlflow_port,
+    )
+
+
+def _cmd_train_stage2_unet(args: argparse.Namespace) -> None:
+    from thesis_sm.modeling.config import load_experiment_config
+    from thesis_sm.modeling.train_stage2 import run_stage2_unet
+
+    exp_cfg = load_experiment_config(args.config)
+    run_stage2_unet(
+        exp_cfg,
+        fold=args.fold,
+        mode=args.mode,
+        smoke_test=args.smoke_test,
+        no_compile=args.no_compile,
+        resume=args.resume,
+        overwrite=args.overwrite,
+        eval_only=args.eval_only,
+        epochs=args.epochs,
+        lambda_mass=args.lambda_mass,
+        lambda_anom=args.lambda_anom,
+        show_progress=not args.no_progress,
+        launch_mlflow_ui=not args.no_mlflow_ui,
+        mlflow_port=args.mlflow_port,
+    )
+
+
+def _cmd_eval_4b(args: argparse.Namespace) -> None:
+    from thesis_sm.eval.diagnostics import run_eval_4b
+
+    run_eval_4b(run_dir=args.run_dir, config_path=args.config, output_json=args.output)
+
+
+def _cmd_build_pixel_clim(args: argparse.Namespace) -> None:
+    from thesis_sm.modeling.config import load_experiment_config
+    from thesis_sm.modeling.pixel_climatology import build_pixel_climatology
+
+    exp_cfg = load_experiment_config(args.config)
+    build_pixel_climatology(
+        compiled_dir=exp_cfg.data.compiled_dir,
+        downscale_dir=exp_cfg.data.downscale_dir,
+        overwrite=args.overwrite,
+        log_path=exp_cfg.runtime.progress_log_path,
+    )
+
+
+def _cmd_train_pixelz_lgbm(args: argparse.Namespace) -> None:
+    from thesis_sm.modeling.config import load_experiment_config
+    from thesis_sm.modeling.pixelz_lgbm import run_pixelz_lgbm_baseline
+
+    exp_cfg = load_experiment_config(args.config)
+    run_pixelz_lgbm_baseline(exp_cfg, overwrite=args.overwrite, n_jobs=args.n_jobs)
+
+
+def _cmd_train_v2(args: argparse.Namespace) -> None:
+    from thesis_sm.modeling.config import load_experiment_config
+    from thesis_sm.modeling.train_v2 import run_v2_experiment
+
+    exp_cfg = load_experiment_config(args.config)
+    if args.use_static_film is not None:
+        exp_cfg.v2.use_static_film = bool(args.use_static_film)
+    if args.use_spca is not None:
+        exp_cfg.v2.use_spca = bool(args.use_spca)
+    if args.lambda_mass_raw is not None:
+        exp_cfg.v2.lambda_mass_raw = float(args.lambda_mass_raw)
+    if args.min_r2_9km is not None:
+        exp_cfg.v2.min_r2_9km = float(args.min_r2_9km)
+    if args.epochs is not None:
+        exp_cfg.v2.epochs = int(args.epochs)
+
+    run_v2_experiment(
+        exp_cfg,
+        mode=args.mode,
+        fold=args.fold,
+        smoke_test=args.smoke_test,
+        resume=args.resume,
+        overwrite=args.overwrite,
+        show_progress=not args.no_progress,
+        launch_mlflow_ui=not args.no_mlflow_ui,
+        mlflow_port=args.mlflow_port,
+        run_name_suffix=args.tag,
+    )
+
+
+def _cmd_build_phase5_report(args: argparse.Namespace) -> None:
+    from thesis_sm.eval.diagnostics import build_v2_comparison_report, export_v2_diagnostic_maps
+    from thesis_sm.modeling.config import load_experiment_config
+
+    exp_cfg = load_experiment_config(args.config)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report = build_v2_comparison_report(
+        v2_run_dir=args.run_dir,
+        out_json=out_dir / "exp00_v2_5fold_comparison.json",
+        out_md=out_dir / "exp00_v2_5fold_comparison.md",
+        compiled_dir=exp_cfg.data.compiled_dir,
+        downscale_dir=exp_cfg.data.downscale_dir,
+    )
+    print(
+        f"Phase 5 comparison report saved -> {(out_dir / 'exp00_v2_5fold_comparison.json').as_posix()} "
+        f"(models={len(report.get('models', {}))}, gate_b_passed={report.get('gate_b_signoff', {}).get('gate_b_passed')})"
+    )
+    if not args.skip_maps:
+        map_meta = export_v2_diagnostic_maps(
+            exp_cfg=exp_cfg,
+            checkpoints_dir=exp_cfg.data.checkpoints_dir,
+            out_npz=out_dir / "diagnostic_maps_4regimes.npz",
+            tag=args.tag,
+        )
+        print(
+            f"Phase 5 4-regime maps saved -> {map_meta['npz_path']} "
+            f"(folds={map_meta['n_folds_loaded']}, por_viol={map_meta['porosity_violations_mean_map'].get('frac_total_violation', float('nan')):.6f})"
+        )
 
 
 def _cmd_run_local(args: argparse.Namespace) -> None:
@@ -162,6 +344,158 @@ def build_parser() -> argparse.ArgumentParser:
     add_cfg(p_ver)
     p_ver.add_argument("--check-4b", action="store_true", help="Also verify Step 4A lst_recon_4a.dat & scalers_4b.json")
     p_ver.set_defaults(func=_cmd_verify)
+
+    p_aud = sub.add_parser("audit-timestamps", help="Audit raw SMAP L4 UTC timestamps and ground matching policies")
+    add_cfg(p_aud)
+    p_aud.add_argument("--output", type=Path, default=None, help="Optional output JSON report path")
+    p_aud.add_argument("--no-progress", action="store_true", help="Disable tqdm progress bars")
+    p_aud.set_defaults(func=_cmd_audit_timestamps)
+
+    p_prep = sub.add_parser(
+        "prepare-downscale",
+        help="Prepare downscaling ground targets, valid mask, and fold scalers under Compiled/downscale/",
+    )
+    add_cfg(p_prep)
+    p_prep.add_argument("--overwrite", action="store_true")
+    p_prep.add_argument("--no-progress", action="store_true", help="Disable tqdm progress bars")
+    p_prep.set_defaults(func=_cmd_prepare_downscale)
+
+    p_vds = sub.add_parser(
+        "verify-downscale",
+        help="Run downscale dataset integrity, NaN, scaler, and base-file safety checks",
+    )
+    add_cfg(p_vds)
+    p_vds.add_argument("--no-progress", action="store_true", help="Disable tqdm progress bars")
+    p_vds.set_defaults(func=_cmd_verify_downscale)
+
+    p_smap_bl = sub.add_parser(
+        "eval-smap-baseline",
+        help="Evaluate raw 9 km SMAP L4 baseline across all 5 outer spatial folds",
+    )
+    add_cfg(p_smap_bl)
+    p_smap_bl.add_argument("--overwrite", action="store_true")
+    p_smap_bl.set_defaults(func=_cmd_eval_smap_baseline)
+
+    p_s1_lgbm = sub.add_parser(
+        "train-stage1-lgbm",
+        help="Train fold-strict Stage 1 LightGBM 9 km -> 1 km residual proxy",
+    )
+    add_cfg(p_s1_lgbm)
+    p_s1_lgbm.add_argument("--fold", type=int, default=None, help="Optional single outer fold (0..4)")
+    p_s1_lgbm.add_argument("--smoke-test", action="store_true", help="Run a fast synthetic/subset smoke pass")
+    p_s1_lgbm.add_argument("--overwrite", action="store_true")
+    p_s1_lgbm.add_argument("--n-jobs", type=int, default=None, help="Override LightGBM thread count")
+    p_s1_lgbm.add_argument("--skip-maps", action="store_true", help="Skip generating PNG sanity maps")
+    p_s1_lgbm.set_defaults(func=_cmd_train_stage1_lgbm)
+
+    p_s1_unet = sub.add_parser(
+        "train-stage1-unet",
+        help="Run Stage 1 dense proxy U-Net pretraining and zero-shot evaluation",
+    )
+    add_cfg(p_s1_unet)
+    p_s1_unet.add_argument("--fold", type=int, default=None, help="Optional single outer spatial CV fold (0..4)")
+    p_s1_unet.add_argument("--smoke-test", action="store_true", help="Run a fast VRAM/loss smoke test")
+    p_s1_unet.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
+    p_s1_unet.add_argument("--resume", action="store_true", help="Resume from last.pt if present")
+    p_s1_unet.add_argument("--overwrite", action="store_true", help="Overwrite completed checkpoints")
+    p_s1_unet.add_argument("--eval-only", action="store_true", help="Skip training and score existing best.pt checkpoints")
+    p_s1_unet.add_argument("--no-progress", action="store_true", help="Disable live tqdm progress bars")
+    p_s1_unet.add_argument("--no-mlflow-ui", action="store_true", help="Do not auto-launch the MLflow UI web server")
+    p_s1_unet.add_argument(
+        "--mlflow-port",
+        type=int,
+        default=5000,
+        help="Port for MLflow UI links and auto-launch (default: 5000)",
+    )
+    p_s1_unet.set_defaults(func=_cmd_train_stage1_unet)
+
+    p_s2_unet = sub.add_parser(
+        "train-stage2-unet",
+        help="Run Stage 2 sparse ground fine-tuning (inner_val, inner_sweep, or refit)",
+    )
+    add_cfg(p_s2_unet)
+    p_s2_unet.add_argument("--fold", type=int, default=None, help="Optional outer spatial CV fold (0..4)")
+    p_s2_unet.add_argument(
+        "--mode",
+        choices=["inner_val", "inner_sweep", "refit"],
+        default="refit",
+        help="Stage 2 mode: inner validation, 9-config inner sweep, or full 4-fold outer refit",
+    )
+    p_s2_unet.add_argument("--smoke-test", action="store_true", help="Run a fast VRAM/loss smoke test")
+    p_s2_unet.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
+    p_s2_unet.add_argument("--resume", action="store_true", help="Resume from last.pt / partial sweep if present")
+    p_s2_unet.add_argument("--overwrite", action="store_true", help="Overwrite completed checkpoints")
+    p_s2_unet.add_argument("--eval-only", action="store_true", help="Skip training and score existing Stage 2 checkpoints")
+    p_s2_unet.add_argument("--epochs", type=int, default=None, help="Override Stage 2 epoch budget")
+    p_s2_unet.add_argument("--lambda-mass", type=float, default=None, help="Override Stage 2 lambda_mass weight")
+    p_s2_unet.add_argument("--lambda-anom", type=float, default=None, help="Override Stage 2 lambda_anom weight")
+    p_s2_unet.add_argument("--no-progress", action="store_true", help="Disable live tqdm progress bars")
+    p_s2_unet.add_argument("--no-mlflow-ui", action="store_true", help="Do not auto-launch the MLflow UI web server")
+    p_s2_unet.add_argument(
+        "--mlflow-port",
+        type=int,
+        default=5000,
+        help="Port for MLflow UI links and auto-launch (default: 5000)",
+    )
+    p_s2_unet.set_defaults(func=_cmd_train_stage2_unet)
+
+    p_e4b = sub.add_parser(
+        "eval-4b",
+        help="Compute full Step 4B core, network, PSD1/PSD2, and stratified diagnostics",
+    )
+    p_e4b.add_argument("--run-dir", type=Path, required=True, help="Directory with preds_fold_*.parquet")
+    p_e4b.add_argument("--config", type=Path, default=None, help="Optional experiment YAML for clay/LST enrichment")
+    p_e4b.add_argument("--output", type=Path, default=None, help="Optional output JSON report path")
+    p_e4b.set_defaults(func=_cmd_eval_4b)
+
+    p_clim = sub.add_parser(
+        "build-pixel-clim",
+        help="Compute unsupervised per-pixel climatology stats (mean/std) for Pixel-Z normalization",
+    )
+    add_cfg(p_clim)
+    p_clim.add_argument("--overwrite", action="store_true")
+    p_clim.set_defaults(func=_cmd_build_pixel_clim)
+
+    p_pz_lgbm = sub.add_parser(
+        "train-pixelz-lgbm",
+        help="Train & score zero-fingerprint 1d and 14d Pixel-Z LightGBM baselines across 5-fold CV",
+    )
+    add_cfg(p_pz_lgbm)
+    p_pz_lgbm.add_argument("--overwrite", action="store_true")
+    p_pz_lgbm.add_argument("--n-jobs", type=int, default=4)
+    p_pz_lgbm.set_defaults(func=_cmd_train_pixelz_lgbm)
+
+    p_v2 = sub.add_parser(
+        "train-v2",
+        help="Train & evaluate EXP-00 v2 end-to-end models (local_res_attn_unet / hydro_st_net)",
+    )
+    add_cfg(p_v2)
+    p_v2.add_argument("--mode", choices=["inner_val", "screen", "cv5"], default="inner_val")
+    p_v2.add_argument("--fold", type=int, default=None)
+    p_v2.add_argument("--smoke-test", action="store_true")
+    p_v2.add_argument("--resume", action="store_true")
+    p_v2.add_argument("--overwrite", action="store_true")
+    p_v2.add_argument("--epochs", type=int, default=None)
+    p_v2.add_argument("--use-static-film", type=int, choices=[0, 1], default=None)
+    p_v2.add_argument("--use-spca", type=int, choices=[0, 1], default=None)
+    p_v2.add_argument("--lambda-mass-raw", type=float, default=None)
+    p_v2.add_argument("--min-r2-9km", type=float, default=None)
+    p_v2.add_argument("--tag", type=str, default="", help="Optional suffix for checkpoint/output/MLflow names")
+    p_v2.add_argument("--no-progress", action="store_true")
+    p_v2.add_argument("--no-mlflow-ui", action="store_true")
+    p_v2.add_argument("--mlflow-port", type=int, default=5000)
+    p_v2.set_defaults(func=_cmd_train_v2)
+
+    p_p5 = sub.add_parser(
+        "build-phase5-report",
+        help="Build full Phase 5 Gate B comparison JSON/Markdown and 4-regime diagnostic maps",
+    )
+    add_cfg(p_p5)
+    p_p5.add_argument("--run-dir", type=Path, required=True, help="v2 cv5 run directory (with preds_fold_*.parquet)")
+    p_p5.add_argument("--out-dir", type=Path, default=Path("Outputs/Step4B/exp00_v2"), help="Output directory for Phase 5 bundle")
+    p_p5.add_argument("--tag", type=str, default="_film_spca", help="Checkpoint suffix tag (default: _film_spca)")
+    p_p5.add_argument("--skip-maps", action="store_true", help="Skip exporting 4-regime 1 km diagnostic maps")
+    p_p5.set_defaults(func=_cmd_build_phase5_report)
 
     return parser
 

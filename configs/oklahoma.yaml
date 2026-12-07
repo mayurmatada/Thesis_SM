@@ -1,4 +1,4 @@
-# Northern Oklahoma baseline configuration (matches existing Data/Oklahoma/Compiled/ artifacts)
+# Northern Oklahoma canonical configuration
 
 region:
   name: Oklahoma
@@ -12,9 +12,10 @@ region:
 time:
   start_date: "2015-03-31"
   end_date: "2025-12-31"
-  target_utc_time: "12:30"
-  overpass_window_utc: ["10:30", "13:30"]
-  ismn_match_policy: nearest
+  target_utc_time: "13:30"
+  overpass_window_utc: ["12:00", "15:00"]
+  ismn_match_policy: window_mean
+  nearest_max_offset_min: 90
 
 gee:
   project_id: thesis-downscale
@@ -36,11 +37,12 @@ datasets:
   extra_sources: []
 
 ground:
-  primary_networks: [ARM, USCRN, PBO_H2O, SOILSCAPE]
-  cosmos_networks: [COSMOS]
-  excluded_networks: []
+  primary_networks: [ARM, USCRN, SOILSCAPE, Mesonet]
+  cosmos_networks: []
+  excluded_networks: [PBO_H2O, COSMOS]
   dead_stations:
     SOILSCAPE: [node104, node109, node110, node113]
+    ARM: [Tyro]
   surface_max_depth_from_m: 0.05
   surface_max_depth_to_m: 0.10
   frozen_temp_thresh_c: 1.5
@@ -51,8 +53,8 @@ ground:
       raw_parquet: Data/Oklahoma/Ground_SM/Mesonet/parquet/mesonet_all.parquet
       geoinfo_csv: Data/Oklahoma/Ground_SM/Mesonet/geoinfo.csv
       derived_parquet: Data/Oklahoma/Ground_SM/mesonet_soil_moisture_derived.parquet
-      dataset_role: mesonet_unseen_holdout
-      optional: true
+      dataset_role: primary_train_eval
+      optional: false
 
 processing:
   batch_size: 16
@@ -82,7 +84,38 @@ compile:
     - API_14d
     - API_30d
     - days_since_rain
-  # NOTE: Existing Oklahoma scalers_4a.json / scalers_4b.json were generated when ksat_0_5 was
-  # listed in log_static_channels, even though POLARIS ksat_0_5 is already in log10(cm/hr).
-  # Keep [] for new regions/rebuilds (or set [ksat_0_5] only if matching legacy scalers exactly).
+  # POLARIS ksat_0_5 is already stored in log10(cm/hr); keep empty to avoid double-log clipping.
   log_static_channels: []
+  step_4b_dyn:
+    - sm_surface
+    - dSMAP_1d
+    - prcp
+    - prcp_lag1
+    - API_7d
+    - API_14d
+    - API_30d
+    - days_since_rain
+    - APEI
+    - VPD
+    - VPD_3d_mean
+    - srad
+    - tmax
+    - NDVI_smooth
+    - EVI_smooth
+    - sin_doy
+    - cos_doy
+  step_4b_static:
+    - sand_0_5
+    - clay_0_5
+    - bd_0_5
+    - ksat_0_5
+    - dem_1km
+    - slope_1km
+    - slope_std_1km
+    - twi_1km
+  lst_4a_names:
+    - LST_Day
+    - LST_Night
+    - DTR
+    - lst_uncertainty
+    - lst_imputed_mask
