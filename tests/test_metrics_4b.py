@@ -17,13 +17,16 @@ from thesis_sm.cli import main
 from thesis_sm.config import DEFAULT_LST_4A_NAMES, DEFAULT_STEP_4B_STATIC
 from thesis_sm.eval import (
     build_run_manifest,
+    build_v2_comparison_report,
     check_promotion_gate,
+    classify_annual_hydro_regimes,
     compute_9km_consistency,
     compute_core_metrics,
     compute_porosity_violations,
     compute_psd1,
     compute_psd2,
     evaluate_predictions_table,
+    export_v2_diagnostic_maps,
     run_eval_4b,
     tag_clay_bins,
     tag_season,
@@ -310,6 +313,288 @@ class TestMetricsAndDiagnostics4B(unittest.TestCase):
             self.assertEqual(rep_st["station_summary"]["non_soilscape"]["n_stations"], 2)
             self.assertGreater(rep_st["station_summary"]["non_soilscape"]["median_r2_anom"], 0.95)
             self.assertGreater(rep_st["station_summary"]["non_soilscape"]["median_r_sq"], 0.95)
+
+    def test_classify_annual_hydro_regimes(self) -> None:
+        stats = {
+            "2015": {"days": 276, "mean_sm": 0.255, "total_prcp_mm": 1100.0, "prcp_per_day": 1100.0 / 276.0},
+            "2019": {"days": 365, "mean_sm": 0.285, "total_prcp_mm": 1335.0, "prcp_per_day": 1335.0 / 365.0},
+            "2020": {"days": 366, "mean_sm": 0.240, "total_prcp_mm": 1120.0, "prcp_per_day": 1120.0 / 366.0},
+            "2022": {"days": 365, "mean_sm": 0.190, "total_prcp_mm": 720.0, "prcp_per_day": 720.0 / 365.0},
+        }
+        tagged = classify_annual_hydro_regimes(stats)
+        self.assertEqual(tagged["2019"]["regime"], "Wet / Pluvial")
+        self.assertEqual(tagged["2022"]["regime"], "Dry / Drought")
+        self.assertIn("(partial yr)", tagged["2015"]["regime"])
+        self.assertEqual(tagged["2020"]["regime"], "Normal")
+
+    def test_build_v2_comparison_report_full_phase5_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdir = root / "baselines"
+            vbdir = root / "v2_baselines"
+            leg_dir = root / "legacy_exp00"
+            v2_root = root / "exp00_v2"
+            rdir = v2_root / "local_unet" / "cv5_film_spca"
+            for d in (bdir, vbdir, leg_dir / "_bench_fixes", v2_root / "local_unet", rdir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            rng = np.random.default_rng(21)
+            rows = []
+            for f_id in range(5):
+                for t_idx, d_str in enumerate(["2019-06-25", "2020-01-15", "2022-07-01", "2022-08-20"]):
+                    obs = 0.22 + 0.04 * np.sin(t_idx)
+                    rows.append(
+                        {
+                            "time_idx": t_idx,
+                            "row": 1,
+                            "col": f_id,
+                            "date": d_str,
+                            "fold": f_id,
+                            "network": ["Mesonet", "ARM", "USCRN", "SOILSCAPE"][t_idx % 4],
+                            "station_id": f"ST_{f_id}_{t_idx % 4}",
+                            "obs": obs,
+                            "smap": float(obs + rng.normal(0.0, 0.05)),
+                            "clay_0_5": 12.0 if t_idx == 0 else (18.0 if t_idx == 1 else 25.0),
+                            "lst_imputed_mask": float(t_idx % 2),
+                            "pred_phys": float(obs + rng.normal(0.0, 0.02)),
+                            "pred_cal": float(obs + rng.normal(0.0, 0.012)),
+                            "pred": float(obs + rng.normal(0.0, 0.012)),
+                        }
+                    )
+            df = pd.DataFrame(rows)
+            for f_id in range(5):
+                df[df["fold"] == f_id].to_parquet(rdir / f"preds_fold_{f_id}.parquet", index=False)
+
+            (rdir / "summary_9km_and_porosity.json").write_text(
+                json.dumps(
+                    {
+                        "consistency_9km": {
+                            "r2_9km": 0.75,
+                            "pearson_r_9km": 0.88,
+                            "rmse_9km": 0.04,
+                            "by_fold": {
+                                f"fold_{k}": {"n_blocks": 100, "r2_9km": 0.75, "rmse_9km": 0.04, "bias_9km": -0.005, "pearson_r_9km": 0.88}
+                                for k in range(5)
+                            },
+                        },
+                        "porosity_violations": {"frac_total_violation": 0.0, "mean_frac_total_violation": 0.0},
+                        "bullseye_jump_mean": 0.0004,
+                        "bullseye_jump_by_fold": {f"fold_{k}": 0.0004 for k in range(5)},
+                        "spca_params_by_fold": {f"fold_{k}": {"scale_mp": 1.18, "shift_mp": 0.015} for k in range(5)},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (rdir / "run_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "created_utc": "2026-12-07T10:51:58+00:00",
+                        "git_commit": "abc1234",
+                        "seed": 42,
+                        "param_count": 284869,
+                        "peak_vram_gb": 1.309,
+                        "wall_time_s_by_fold": {"0": 10.0, "1": 11.0},
+                        "n_features": 33,
+                        "feature_names": ["sm_surface_z"],
+                        "mode": "cv5",
+                        "tag": "_film_spca",
+                        "config": {"name": "exp00_v2_local_unet", "v2": {"arch": "local_res_attn_unet"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Synthetic Raw SMAP & Pixel-Z LGBM metrics JSONs
+            df_smap = df.copy()
+            df_smap["pred"] = df_smap["smap"]
+            (bdir / "smap_raw_v2_clean_5fold_metrics.json").write_text(
+                json.dumps(evaluate_predictions_table(df_smap)), encoding="utf-8"
+            )
+            df_pz = df.copy()
+            df_pz["pred"] = df["obs"] + rng.normal(0.0, 0.025, size=len(df))
+            rep_pz = evaluate_predictions_table(df_pz)
+            (vbdir / "pixelz_lgbm_1d_5fold_metrics.json").write_text(json.dumps(rep_pz), encoding="utf-8")
+            (vbdir / "pixelz_lgbm_14d_5fold_metrics.json").write_text(json.dumps(rep_pz), encoding="utf-8")
+
+            # Legacy Stage 1 LGBM + Legacy Stage 1 U-Net + Stage 2 audit
+            df_leg = df.copy()
+            df_leg["pred"] = df_smap["smap"] + rng.normal(0.0, 0.01, size=len(df))
+            df_leg.to_parquet(bdir / "stage1_lgbm_station_preds.parquet", index=False)
+            df_leg.to_parquet(leg_dir / "stage1_unet_station_preds.parquet", index=False)
+            (leg_dir / "stage1_unet_5fold_metrics.json").write_text(
+                json.dumps({"overall": {"n": len(df_leg), "ubrmse": 0.094, "r": 0.54}}), encoding="utf-8"
+            )
+            (leg_dir / "stage2_inner_sweep.json").write_text(
+                json.dumps({"selected": {"best_val_metrics": {"ubrmse": 0.0816, "r": 0.637, "r2_9km": 0.975}}}),
+                encoding="utf-8",
+            )
+
+            # Synthetic Fold-0 ablation summaries
+            (v2_root / "local_unet" / "summary_inner_val_fold_0_S1_base.json").write_text(
+                json.dumps(
+                    {
+                        "arch": "local_res_attn_unet",
+                        "param_count": 283603,
+                        "peak_vram_gb": 0.60,
+                        "wall_time_s": 100.0,
+                        "best_epoch": 15,
+                        "final_metrics": {
+                            "ubrmse": 0.0709, "rmse": 0.073, "bias": -0.01, "r": 0.735, "r2": 0.493,
+                            "st_med_r2": 0.705, "st_mean_ubrmse": 0.052, "pearson_r_9km": 0.826, "r2_9km": 0.448, "rmse_9km": 0.05, "porosity_viol": 0.0,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            out_j = v2_root / "exp00_v2_5fold_comparison.json"
+            out_m = v2_root / "exp00_v2_5fold_comparison.md"
+            payload = build_v2_comparison_report(
+                v2_run_dir=rdir,
+                out_json=out_j,
+                out_md=out_m,
+                baselines_dir=bdir,
+                v2_baselines_dir=vbdir,
+                legacy_exp00_dir=leg_dir,
+                v2_root_dir=v2_root,
+                compiled_dir=None,
+                downscale_dir=None,
+            )
+            self.assertIn("legacy_stage1_unet_clean", payload["models"])
+            self.assertIn("fold_mean_std", payload["models"]["exp00_v2_pred_cal"])
+            self.assertIn("untouched_4fold_mean_std", payload["models"]["exp00_v2_pred_cal"])
+            self.assertAlmostEqual(payload["models"]["exp00_v2_theta_phys"]["consistency_9km"]["bias_9km"], -0.005, places=6)
+            self.assertEqual(len(payload["ablations_inner_val"]), 1)
+            self.assertTrue(payload["gate_b_signoff"]["gate_b_passed"])
+            md_txt = out_m.read_text(encoding="utf-8")
+            self.assertIn("Untouched 4-Fold", md_txt)
+            self.assertIn("Step 4A Clear-Sky vs. Cloud-Filled Per-Fold", md_txt)
+            self.assertIn("Fold-0 `inner_val` Ablation Screen", md_txt)
+
+    def test_export_v2_diagnostic_maps_synthetic(self) -> None:
+        import torch
+        from thesis_sm.modeling.config import ExperimentConfig
+        from thesis_sm.modeling.pixel_climatology import build_pixel_climatology
+        from thesis_sm.modeling.pixelz_lgbm import FORCING_CHANNELS
+        from thesis_sm.modeling.train_v2 import build_v2_model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cdir = root / "Compiled"
+            ddir = cdir / "downscale"
+            ckpt_dir = root / "Checkpoints"
+            cdir.mkdir(parents=True)
+            ddir.mkdir(parents=True)
+            ckpt_dir.mkdir(parents=True)
+
+            t_len, h, w = 8, 16, 16
+            dyn_names = [
+                "sm_surface", "dSMAP_1d", "prcp", "prcp_lag1", "API_7d", "API_14d", "API_30d",
+                "days_since_rain", "APEI", "VPD", "VPD_3d_mean", "srad", "tmax", "NDVI_smooth",
+                "EVI_smooth", "sin_doy", "cos_doy", "lst_imputed_mask",
+            ]
+            lst_names = list(DEFAULT_LST_4A_NAMES)
+            static_names = list(DEFAULT_STEP_4B_STATIC) + ["theta_sat", "water_mask_1km"]
+            with (cdir / "metadata.json").open("w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "n_days": t_len,
+                        "grid_shape": [h, w],
+                        "dates": [f"2021-05-{d + 1:02d}" for d in range(t_len)],
+                        "dynamic_base_names": dyn_names,
+                        "lst_recon_4a_names": lst_names,
+                        "static_names": static_names,
+                    },
+                    f,
+                )
+            with (ddir / "metadata.json").open("w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "n_days": t_len,
+                        "grid_shape": [h, w],
+                        "static_channels": list(DEFAULT_STEP_4B_STATIC),
+                        "log_static_channels": [],
+                        "dSMAP_1d_day0_fill": 0.0,
+                    },
+                    f,
+                )
+
+            valid_mask = np.ones((h, w), dtype=bool)
+            valid_mask[0, :2] = False
+            np.save(ddir / "valid_land_mask.npy", valid_mask)
+            folds = np.zeros((h, w), dtype=np.int8)
+            folds[:, 8:] = 1
+            np.save(cdir / "spatial_folds.npy", folds)
+
+            rng = np.random.default_rng(7)
+            static_arr = rng.uniform(0.5, 2.0, size=(len(static_names), h, w)).astype(np.float32)
+            static_arr[static_names.index("theta_sat")] = 0.45
+            static_arr[static_names.index("water_mask_1km")] = (~valid_mask).astype(np.float32)
+            np.save(cdir / "static_1km.npy", static_arr)
+
+            scalers = {
+                f"fold_{f_id}": {n: {"mean": 0.5, "std": 1.0} for n in (list(FORCING_CHANNELS) + list(DEFAULT_STEP_4B_STATIC))}
+                for f_id in range(5)
+            }
+            with (ddir / "scalers.json").open("w", encoding="utf-8") as f:
+                json.dump(scalers, f)
+
+            dyn_mm = np.memmap(cdir / "dynamic_base.dat", dtype=np.float32, mode="w+", shape=(t_len, len(dyn_names), h, w))
+            for t in range(t_len):
+                dyn_mm[t] = 0.2
+                dyn_mm[t, dyn_names.index("sm_surface")] = 0.12 + 0.03 * t
+                dyn_mm[t, dyn_names.index("prcp")] = 50.0 if t == 2 else 1.0
+                dyn_mm[t, dyn_names.index("sin_doy")] = float(np.sin(2.0 * np.pi * (t + 1) / 365.0))
+                dyn_mm[t, dyn_names.index("cos_doy")] = float(np.cos(2.0 * np.pi * (t + 1) / 365.0))
+            dyn_mm[:, :, ~valid_mask] = np.nan
+            dyn_mm.flush()
+            del dyn_mm
+
+            lst_mm = np.memmap(cdir / "lst_recon_4a.dat", dtype=np.float32, mode="w+", shape=(t_len, len(lst_names), h, w))
+            lst_mm[:] = 290.0
+            lst_mm[:, :, ~valid_mask] = np.nan
+            lst_mm.flush()
+            del lst_mm
+
+            build_pixel_climatology(cdir, ddir, chunk_t=4, log_path=root / "clim.log")
+            pd.DataFrame(
+                [{"time_idx": 0, "date": "2021-05-01", "row": 4, "col": 4, "fold": 0, "network": "ARM", "station_id": "A1", "sensor": "Hydra", "soil_moisture": 0.2}]
+            ).to_parquet(ddir / "ground_station_obs.parquet", index=False)
+
+            exp_cfg = ExperimentConfig()
+            exp_cfg.data.compiled_dir = cdir
+            exp_cfg.data.downscale_dir = ddir
+            exp_cfg.data.n_folds = 2
+            exp_cfg.v2.arch = "local_res_attn_unet"
+            exp_cfg.v2.unet_channels = (16, 32)
+            exp_cfg.v2.use_static_film = True
+            exp_cfg.v2.use_spca = True
+            exp_cfg.runtime.use_amp = False
+            exp_cfg.runtime.use_channels_last = False
+
+            for k in range(2):
+                m = build_v2_model(exp_cfg, device=torch.device("cpu"))
+                fdir = ckpt_dir / f"cv5_fold_{k}_film_spca"
+                fdir.mkdir(parents=True)
+                torch.save({"model_state_dict": m.state_dict(), "config": exp_cfg.to_dict()}, fdir / "best.pt")
+
+            out_npz = root / "diagnostic_maps_4regimes.npz"
+            meta_out = export_v2_diagnostic_maps(
+                exp_cfg=exp_cfg,
+                checkpoints_dir=ckpt_dir,
+                out_npz=out_npz,
+                tag="_film_spca",
+                device="cpu",
+            )
+            self.assertEqual(meta_out["n_folds_loaded"], 2)
+            self.assertEqual(meta_out["porosity_violations_mean_map"]["frac_total_violation"], 0.0)
+            arrs = np.load(out_npz)
+            self.assertEqual(arrs["pred_phys_folds"].shape, (2, 4, h, w))
+            self.assertEqual(arrs["pred_phys_mean"].shape, (4, h, w))
+            self.assertTrue(np.all(np.isfinite(arrs["pred_phys_mean"][:, valid_mask])))
+            self.assertTrue(np.all(np.isnan(arrs["pred_phys_mean"][:, ~valid_mask])))
+            # Peak storm day is index 2 (prcp=50.0)
+            self.assertEqual(int(arrs["day_indices"][3]), 2)
 
 
 if __name__ == "__main__":
