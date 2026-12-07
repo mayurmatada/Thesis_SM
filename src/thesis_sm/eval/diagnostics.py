@@ -113,6 +113,7 @@ def evaluate_predictions_table(
     obs_col: str = "obs",
     coarse_col: str = "smap",
     untouched_folds: Sequence[int] = UNTOUCHED_FOLDS_EXP00,
+    fast_eval: bool = False,
 ) -> dict[str, Any]:
     """Compute complete Step 4B core, fold, network, PSD1/PSD2, and stratified breakdowns."""
     pdf = _to_pandas(df)
@@ -125,7 +126,7 @@ def evaluate_predictions_table(
         "overall": compute_core_metrics(pred, obs),
     }
 
-    if "fold" in pdf.columns:
+    if (not fast_eval) and "fold" in pdf.columns:
         by_fold: dict[str, dict[str, Any]] = {}
         fold_vals = sorted(int(v) for v in pdf["fold"].dropna().unique())
         for f in fold_vals:
@@ -135,7 +136,7 @@ def evaluate_predictions_table(
         report["fold_mean_std"] = _aggregate_fold_stats(by_fold, fold_vals)
         report["untouched_4fold_mean_std"] = _aggregate_fold_stats(by_fold, untouched_folds)
 
-    if "network" in pdf.columns:
+    if (not fast_eval) and "network" in pdf.columns:
         by_network: dict[str, dict[str, Any]] = {}
         for net, grp in pdf.groupby("network", sort=True):
             by_network[str(net)] = compute_core_metrics(grp[pred_col].to_numpy(), grp[obs_col].to_numpy())
@@ -179,6 +180,9 @@ def evaluate_predictions_table(
             "non_soilscape": _summarize_station_rows(non_soilscape),
             "by_network": st_by_net,
         }
+
+    if fast_eval:
+        return report
 
     report["psd1"] = compute_psd1(pdf, pred_col=pred_col, obs_col=obs_col, coarse_col=coarse_col)
     report["psd2"] = compute_psd2(pdf, pred_col=pred_col, obs_col=obs_col, coarse_col=coarse_col)
@@ -414,6 +418,20 @@ def run_eval_4b(
                 del lst_mm
 
     report = evaluate_predictions_table(df)
+    base_snapshot = {k: v for k, v in report.items()}
+    if "pred_phys" in df.columns:
+        report["report_phys"] = (
+            dict(base_snapshot)
+            if ("pred" in df.columns and np.allclose(df["pred"].fillna(-999.0), df["pred_phys"].fillna(-999.0)))
+            else evaluate_predictions_table(df, pred_col="pred_phys")
+        )
+    if "pred_cal" in df.columns:
+        report["report_cal"] = (
+            dict(base_snapshot)
+            if ("pred" in df.columns and np.allclose(df["pred"].fillna(-999.0), df["pred_cal"].fillna(-999.0)))
+            else evaluate_predictions_table(df, pred_col="pred_cal")
+        )
+
     summary_file = rdir / "summary_9km_and_porosity.json"
     if summary_file.exists():
         with summary_file.open("r", encoding="utf-8") as f:
@@ -439,4 +457,204 @@ def run_eval_4b(
         f"R2={ov.get('r2', float('nan')):+.4f}"
         f"{st_str}"
     )
+    if "report_phys" in report and "report_cal" in report:
+        ov_p = report["report_phys"].get("overall", {})
+        st_p = (
+            report["report_phys"].get("station_summary", {}).get("non_soilscape", {})
+            or report["report_phys"].get("station_summary", {}).get("overall", {})
+        )
+        st_p_str = (
+            f" | StMed_r={st_p.get('median_r', float('nan')):.4f}"
+            f" (StMed_r2={st_p.get('median_r_sq', float('nan')):.4f})"
+            if st_p
+            else ""
+        )
+        print(
+            f"  [theta_phys] n={ov_p.get('n', 0):,} | "
+            f"ubRMSE={ov_p.get('ubrmse', float('nan')):.4f} | "
+            f"RMSE={ov_p.get('rmse', float('nan')):.4f} | "
+            f"Bias={ov_p.get('bias', float('nan')):+.4f} | "
+            f"R={ov_p.get('r', float('nan')):.4f} | "
+            f"R2={ov_p.get('r2', float('nan')):+.4f}"
+            f"{st_p_str}"
+        )
     return report
+
+
+def _summarize_model_entry(label: str, rep: dict[str, Any], extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    ov = rep.get("overall", {})
+    st_ns = rep.get("station_summary", {}).get("non_soilscape", {}) or {}
+    fms = rep.get("fold_mean_std", {}) or {}
+    u4 = rep.get("untouched_4fold_mean_std", {}) or {}
+    entry: dict[str, Any] = {
+        "label": label,
+        "n": int(ov.get("n", 0)),
+        "ubrmse": float(ov.get("ubrmse", float("nan"))),
+        "rmse": float(ov.get("rmse", float("nan"))),
+        "bias": float(ov.get("bias", float("nan"))),
+        "r": float(ov.get("r", float("nan"))),
+        "r_sq": float(ov.get("r_sq", float("nan"))),
+        "r2": float(ov.get("r2", float("nan"))),
+        "mae": float(ov.get("mae", float("nan"))),
+        "st_med_r": float(st_ns.get("median_r", float("nan"))),
+        "st_med_r2": float(st_ns.get("median_r_sq", float("nan"))),
+        "st_mean_ubrmse": float(st_ns.get("mean_ubrmse", float("nan"))),
+        "fold_ubrmse_mean": float(fms.get("ubrmse", {}).get("mean", float("nan"))),
+        "fold_ubrmse_std": float(fms.get("ubrmse", {}).get("std", float("nan"))),
+        "untouched_4fold_ubrmse_mean": float(u4.get("ubrmse", {}).get("mean", float("nan"))),
+        "untouched_4fold_ubrmse_std": float(u4.get("ubrmse", {}).get("std", float("nan"))),
+        "by_fold": rep.get("by_fold", {}),
+        "by_network": rep.get("by_network", {}),
+        "psd1": rep.get("psd1", {}),
+        "psd2": rep.get("psd2", {}),
+        "by_smap_outage": rep.get("by_smap_outage", {}),
+        "by_season": rep.get("by_season", {}),
+        "by_year": rep.get("by_year", {}),
+        "by_clay_bin": rep.get("by_clay_bin", {}),
+        "by_lst_imputed": rep.get("by_lst_imputed", {}),
+    }
+    if extra:
+        entry.update(extra)
+    return entry
+
+
+def build_v2_comparison_report(
+    v2_run_dir: str | Path,
+    out_json: str | Path,
+    out_md: str | Path | None = None,
+    baselines_dir: str | Path = Path("Outputs/Step4B/baselines"),
+    v2_baselines_dir: str | Path = Path("Outputs/Step4B/exp00_v2/baselines"),
+) -> dict[str, Any]:
+    """Build unified 5-fold comparison JSON & Markdown across Raw SMAP, Legacy LGBM, Pixel-Z LGBM, and EXP-00 v2."""
+    rdir = Path(v2_run_dir)
+    bdir = Path(baselines_dir)
+    vbdir = Path(v2_baselines_dir)
+
+    eval_path = rdir / "eval_report.json"
+    if not eval_path.exists():
+        run_eval_4b(run_dir=rdir, config_path=None)
+    with eval_path.open("r", encoding="utf-8") as f:
+        v2_rep = json.load(f)
+
+    models: dict[str, Any] = {}
+
+    smap_clean_path = bdir / "smap_raw_v2_clean_5fold_metrics.json"
+    if smap_clean_path.exists():
+        with smap_clean_path.open("r", encoding="utf-8") as f:
+            smap_rep = json.load(f)
+        models["raw_smap_l4_clean"] = _summarize_model_entry("Raw SMAP L4 (clean)", smap_rep)
+
+    lgbm_preds_path = bdir / "stage1_lgbm_station_preds.parquet"
+    lgbm_legacy_metrics_path = bdir / "stage1_lgbm_5fold_metrics.json"
+    if lgbm_preds_path.exists():
+        df_lg = pd.read_parquet(lgbm_preds_path)
+        if {"network", "station_id"}.issubset(df_lg.columns):
+            df_lg_clean = df_lg[~((df_lg["network"] == "ARM") & (df_lg["station_id"] == "Tyro"))].reset_index(drop=True)
+        else:
+            df_lg_clean = df_lg
+        rep_lg_clean = evaluate_predictions_table(df_lg_clean)
+        legacy_extra: dict[str, Any] = {}
+        if lgbm_legacy_metrics_path.exists():
+            with lgbm_legacy_metrics_path.open("r", encoding="utf-8") as f:
+                leg_raw = json.load(f)
+            legacy_extra["legacy_pre_tyro_exclusion"] = leg_raw.get("overall", {})
+        models["legacy_stage1_lgbm_clean"] = _summarize_model_entry(
+            "Legacy Stage 1 LGBM (clean parity)", rep_lg_clean, extra=legacy_extra
+        )
+
+    for key_name, label, fname in (
+        ("pixelz_lgbm_1d", "Pixel-Z LGBM (1d, 25f)", "pixelz_lgbm_1d_5fold_metrics.json"),
+        ("pixelz_lgbm_14d", "Pixel-Z LGBM (14d, 50f)", "pixelz_lgbm_14d_5fold_metrics.json"),
+    ):
+        p = vbdir / fname
+        if p.exists():
+            with p.open("r", encoding="utf-8") as f:
+                rep_pz = json.load(f)
+            models[key_name] = _summarize_model_entry(label, rep_pz)
+
+    c9 = v2_rep.get("consistency_9km", {})
+    por = v2_rep.get("porosity_violations", {})
+    v2_extra = {
+        "consistency_9km": c9,
+        "porosity_violations": por,
+        "bullseye_jump_mean": v2_rep.get("bullseye_jump_mean"),
+        "spca_params_by_fold": v2_rep.get("spca_params_by_fold", {}),
+    }
+    if "report_phys" in v2_rep:
+        models["exp00_v2_theta_phys"] = _summarize_model_entry("EXP-00 v2 (theta_phys)", v2_rep["report_phys"], extra=v2_extra)
+    else:
+        models["exp00_v2_theta_phys"] = _summarize_model_entry("EXP-00 v2 (theta_phys)", v2_rep, extra=v2_extra)
+    if "report_cal" in v2_rep:
+        models["exp00_v2_pred_cal"] = _summarize_model_entry("EXP-00 v2 (pred_cal, SPCA)", v2_rep["report_cal"], extra=v2_extra)
+
+    payload = {
+        "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "v2_run_dir": str(rdir),
+        "models": models,
+    }
+    out_j = Path(out_json)
+    _atomic_write_json(out_j, payload)
+
+    out_m = Path(out_md) if out_md is not None else out_j.with_suffix(".md")
+    lines: list[str] = [
+        "# EXP-00 v2 5-Fold Spatial Cross-Validation Comparison",
+        "",
+        f"Generated: `{payload['created_utc']}` | Run dir: `{rdir.as_posix()}`",
+        "",
+        "## Overall 5-Fold Parity Table (`n = 135,771`, excluding `ARM:Tyro`)",
+        "",
+        "| Model | n | ubRMSE | RMSE | Bias | R | R² | StMed R² | StMean ubRMSE |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for m_key in (
+        "raw_smap_l4_clean",
+        "legacy_stage1_lgbm_clean",
+        "pixelz_lgbm_1d",
+        "pixelz_lgbm_14d",
+        "exp00_v2_theta_phys",
+        "exp00_v2_pred_cal",
+    ):
+        if m_key not in models:
+            continue
+        m = models[m_key]
+        lines.append(
+            f"| {m['label']} | {m['n']:,} | {m['ubrmse']:.4f} | {m['rmse']:.4f} | "
+            f"{m['bias']:+.4f} | {m['r']:.4f} | {m['r2']:+.4f} | "
+            f"{m['st_med_r2']:.4f} | {m['st_mean_ubrmse']:.4f} |"
+        )
+
+    if "legacy_stage1_lgbm_clean" in models and "legacy_pre_tyro_exclusion" in models["legacy_stage1_lgbm_clean"]:
+        leg = models["legacy_stage1_lgbm_clean"]["legacy_pre_tyro_exclusion"]
+        lines.extend(
+            [
+                "",
+                f"> Note: Legacy Stage 1 LGBM pre-exclusion (`n={leg.get('n', 0):,}` including `ARM:Tyro`): "
+                f"`ubRMSE={leg.get('ubrmse', float('nan')):.4f}`, `R={leg.get('r', float('nan')):.4f}`.",
+            ]
+        )
+
+    if c9:
+        lines.extend(
+            [
+                "",
+                "## Physics & Consistency Checks (`EXP-00 v2`)",
+                "",
+                f"- **9 km consistency (`theta_phys` vs `sm_surface`):** `pearson_r_9km = {c9.get('pearson_r_9km', float('nan')):.4f}`, "
+                f"`R2_9km = {c9.get('r2_9km', float('nan')):+.4f}`, `rmse_9km = {c9.get('rmse_9km', float('nan')):.4f}`",
+                f"- **Porosity violations:** `max_frac = {por.get('frac_total_violation', float('nan')):.6f}`",
+                f"- **Bullseye jump mean:** `{v2_rep.get('bullseye_jump_mean', float('nan')):.6f}`",
+            ]
+        )
+
+    spca_folds = v2_rep.get("spca_params_by_fold", {})
+    if spca_folds:
+        lines.extend(["", "## Learned SPCA Parameters by Outer Fold", "", "| Fold | scale_mp | shift_mp |", "| :--- | ---: | ---: |"])
+        for fk in sorted(spca_folds.keys()):
+            sp = spca_folds[fk]
+            lines.append(f"| {fk} | {sp['scale_mp']:.4f} | {sp['shift_mp']:+.4f} |")
+
+    out_m.parent.mkdir(parents=True, exist_ok=True)
+    tmp_m = out_m.with_name(out_m.name + ".tmp")
+    tmp_m.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp_m, out_m)
+    return payload
