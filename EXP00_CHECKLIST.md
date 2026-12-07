@@ -218,9 +218,4 @@ This checklist tracks the execution of **Gate A** (v2 data contract) and **Gate 
 
 ---
 
-## Phase 6 — Post-EXP-00 Rules (For Future Branches)
 
-- [ ] Implement each candidate experiment on its own git branch off `gate-b-exp00-reference` (`exp/01-stage4-precip`, `exp/02-causal-tcn`, `exp/03-transformers`, `exp/04-prithvi-hls`, `exp/05-grid-graph`), reusing `v2` data, `spatial_folds.npy`, and `eval-4b` identically.
-- [ ] For `EXP-01`, use **NOAA NCEP Stage IV (~4 km hourly radar+gauge QPE)** over `[t-6h, t]`, `[t-24h, t]`, `[t-72h, t]` with explicit coverage masks.
-- [ ] Apply the **two-step promotion gate** to every candidate: must beat `EXP-00` on **Fold 0 + Fold 1** first → then run full 5-fold CV and promote only if mean `ubRMSE` improves by **≥ 0.0015 m³/m³** (or **≥ 3% relative**) on **≥ 4/5 folds** with no regression in `|Bias|` (`> 0.003`), 9 km $R^2$ (`> 0.01`), or any individual network.
-- [ ] Run **Finalist Confirmation** on the winning model (plus `EXP-00` control) using **multi-seed 5-fold CV** and **full 10-year Leave-One-Year-Out CV (`2016–2025`, 16-day boundary embargo)** on Colab / RTX 4070.
