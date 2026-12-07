@@ -274,6 +274,7 @@ class V2TrainConfig:
     static_noise_std: float = 0.15
     static_dropout: float = 0.30
     static_weight_decay: float = 0.10
+    static_lr_scale: float = 0.5
 
     epochs: int = 30
     warmup_epochs: int = 2
@@ -311,6 +312,8 @@ class V2TrainConfig:
             raise ValueError("Invalid seq_len / patch_size / slab_days in V2TrainConfig")
         if self.epochs < 1 or self.lr <= 0.0:
             raise ValueError("epochs must be >= 1 and lr > 0")
+        if self.static_lr_scale <= 0.0:
+            raise ValueError(f"static_lr_scale must be > 0, got {self.static_lr_scale}")
 
 
 @dataclass

@@ -30,6 +30,7 @@ v2:
   static_noise_std: 0.15
   static_dropout: 0.30
   static_weight_decay: 0.10
+  static_lr_scale: 0.5
 
   epochs: 25
   warmup_epochs: 2
@@ -40,7 +41,7 @@ v2:
   ema_decay: 0.995
   batch_size: 16
   grad_accum_steps: 1
-  eval_batch_size: 8
+  eval_batch_size: 24
 
   huber_delta: 0.04
   mse_weight: 0.5
@@ -69,6 +70,6 @@ runtime:
   loader_prefetch: 4
   use_amp: true
   use_channels_last: true
-  use_compile: false
+  use_compile: true
   mlflow_experiment: Thesis_SM_Step4B
   progress_log_path: /tmp/thesis_sm_progress.log

@@ -121,6 +121,7 @@ class StaticFiLMModulator(nn.Module):
         self.max_scale = float(max_scale)
         self.net = nn.Sequential(
             nn.Conv2d(self.static_channels, int(hidden_dim), kernel_size=1),
+            PixelGroupNorm(4, int(hidden_dim)),
             nn.SiLU(),
             nn.Conv2d(int(hidden_dim), 2 * self.feature_channels, kernel_size=1),
         )
@@ -130,7 +131,7 @@ class StaticFiLMModulator(nn.Module):
     def forward(self, h: torch.Tensor, x_static: torch.Tensor | None) -> torch.Tensor:
         if x_static is None:
             return h
-        s = x_static
+        s = x_static.clamp(min=-4.0, max=4.0)
         if self.training:
             if self.noise_std > 0.0:
                 s = s + torch.randn_like(s) * self.noise_std
