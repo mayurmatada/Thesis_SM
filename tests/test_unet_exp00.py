@@ -116,6 +116,45 @@ class TestExp00UNet(unittest.TestCase):
                 self.assertTrue(torch.equal(p, frozen_before[(lvl, name)]), f"Frozen parameter {(lvl, name)} changed!")
         self.assertFalse(torch.equal(model.head_conv.weight, head_before))
 
+    def test_stage2_freeze_bottleneck_and_decoder_levels_with_dropout_override(self) -> None:
+        model = Exp00ResAttnUNet(in_channels=30, out_channels=1, channels=(32, 64, 128, 256))
+        groups = model.get_stage2_param_groups(
+            freeze_encoder_levels=(0, 1, 2, 3),
+            freeze_bottleneck=True,
+            freeze_decoder_levels=(0, 1),
+            decoder_dropout_override=0.25,
+            decoder_lr=3e-5,
+            weight_decay=1e-2,
+        )
+        self.assertEqual(len(groups), 1)
+        self.assertAlmostEqual(groups[0]["lr"], 3e-5)
+        self.assertAlmostEqual(groups[0]["weight_decay"], 1e-2)
+        trainable = model.count_parameters(trainable_only=True)
+        self.assertLess(trainable, 150_000)
+
+        for lvl in (0, 1, 2, 3):
+            self.assertTrue(all(not p.requires_grad for p in model.enc_blocks[lvl].parameters()))
+        self.assertTrue(all(not p.requires_grad for p in model.bottleneck.parameters()))
+        for dlvl in (0, 1):
+            self.assertTrue(all(not p.requires_grad for p in model.up_blocks[dlvl].parameters()))
+            self.assertTrue(all(not p.requires_grad for p in model.attn_gates[dlvl].parameters()))
+            self.assertTrue(all(not p.requires_grad for p in model.dec_blocks[dlvl].parameters()))
+        for dlvl in (2, 3):
+            self.assertTrue(all(p.requires_grad for p in model.dec_blocks[dlvl].parameters()))
+        for dec_blk in model.dec_blocks:
+            for mod in dec_blk.modules():
+                if isinstance(mod, nn.Dropout2d):
+                    self.assertAlmostEqual(mod.p, 0.25)
+
+        frozen_dec0 = model.dec_blocks[0].conv1.weight.detach().clone()
+        head_w = model.head_conv.weight.detach().clone()
+        opt = torch.optim.AdamW(groups)
+        loss = model(torch.randn(1, 30, 32, 32)).pow(2).mean()
+        loss.backward()
+        opt.step()
+        self.assertTrue(torch.equal(model.dec_blocks[0].conv1.weight, frozen_dec0))
+        self.assertFalse(torch.equal(model.head_conv.weight, head_w))
+
     def test_channels_last_and_smap_dropout_invariance(self) -> None:
         model = Exp00ResAttnUNet().eval()
         x = torch.randn(1, 30, 167, 278)

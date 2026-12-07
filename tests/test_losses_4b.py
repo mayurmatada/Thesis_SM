@@ -190,6 +190,41 @@ class TestStep4BLosses(unittest.TestCase):
         )
         self.assertAlmostEqual(float(comps_base["loss_anom"].item()), float(comps_shift["loss_anom"].item()), places=6)
 
+    def test_stage2_station_weight_tv_smoothness_and_delta_l2(self) -> None:
+        crit = Stage2CompositeLoss(
+            lambda_station=0.1,
+            lambda_mass=0.0,
+            lambda_anom=0.0,
+            lambda_bnd=0.0,
+            lambda_tv=0.5,
+            lambda_delta=0.2,
+        )
+        land = torch.ones((1, 1, 9, 9), dtype=torch.bool)
+        land[0, 0, 0, 0] = False  # water pixel
+        st = torch.zeros((1, 1, 9, 9), dtype=torch.bool)
+        st[0, 0, 4, 4] = True
+        smap = torch.full((1, 1, 9, 9), 0.25)
+        sat = torch.full((1, 1, 9, 9), 0.45)
+        y = torch.full((1, 1, 9, 9), 0.30)
+
+        # Spatially constant delta=0 -> tv=0, delta=0
+        pred_zero = smap.clone()
+        loss_0, comps_0 = crit(pred_zero, y, st, smap, sat, land)
+        self.assertAlmostEqual(float(comps_0["loss_tv"].item()), 0.0, places=7)
+        self.assertAlmostEqual(float(comps_0["loss_delta"].item()), 0.0, places=7)
+        self.assertAlmostEqual(float(loss_0.item()), 0.1 * float(comps_0["loss_station"].item()), places=7)
+
+        # 1-pixel spike at (4,4) -> strictly positive loss_tv and loss_delta
+        pred_spike = smap.clone()
+        pred_spike[0, 0, 4, 4] += 0.10
+        pred_spike[0, 0, 0, 0] = float("nan")  # water NaN ignored
+        pred_spike.requires_grad_(True)
+        loss_s, comps_s = crit(pred_spike, y, st, smap, sat, land)
+        self.assertGreater(float(comps_s["loss_tv"].item()), 0.0)
+        self.assertGreater(float(comps_s["loss_delta"].item()), 0.0)
+        loss_s.backward()
+        self.assertTrue(torch.isfinite(pred_spike.grad[land]).all())
+
 
 if __name__ == "__main__":
     unittest.main()

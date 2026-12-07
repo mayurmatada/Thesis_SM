@@ -40,6 +40,9 @@ class TestMetricsAndDiagnostics4B(unittest.TestCase):
         self.assertEqual(m["n"], 200)
         self.assertAlmostEqual(m["ubrmse"] ** 2 + m["bias"] ** 2, m["rmse"] ** 2, places=10)
         self.assertGreater(m["r"], 0.90)
+        self.assertAlmostEqual(m["r_sq"], m["r"] ** 2, places=12)
+        expected_r2 = 1.0 - np.sum((pred - obs) ** 2) / np.sum((obs - np.mean(obs)) ** 2)
+        self.assertAlmostEqual(m["r2"], expected_r2, places=12)
 
         # Edge cases: empty, all-NaN, single sample, constant prediction, mixed NaN filtering
         m_empty = compute_core_metrics(np.array([]), np.array([]))
@@ -281,6 +284,32 @@ class TestMetricsAndDiagnostics4B(unittest.TestCase):
             )
             self.assertEqual(manifest["param_count"], 4_366_385)
             self.assertEqual(manifest["n_features"], 2)
+
+            # Station summary with >= 20 obs per station & r2_anom identity
+            rng_st = np.random.default_rng(17)
+            st_rows = []
+            for st_idx, (net, st_name) in enumerate([("ARM", "A1"), ("Mesonet", "M1"), ("SOILSCAPE", "S1")]):
+                t_vals = np.linspace(0.0, 2.0 * np.pi, 30)
+                obs_s = 0.20 + 0.05 * st_idx + 0.06 * np.sin(t_vals)
+                pred_s = 0.20 + 0.06 * np.sin(t_vals) + rng_st.normal(0.0, 0.005, size=30)
+                for k_i in range(30):
+                    st_rows.append(
+                        {
+                            "date": f"2021-05-{(k_i % 28) + 1:02d}",
+                            "fold": st_idx % 5,
+                            "network": net,
+                            "station_id": st_name,
+                            "obs": float(obs_s[k_i]),
+                            "smap": float(obs_s[k_i] + 0.02),
+                            "pred": float(pred_s[k_i]),
+                        }
+                    )
+            rep_st = evaluate_predictions_table(pd.DataFrame(st_rows))
+            self.assertIn("station_summary", rep_st)
+            self.assertEqual(rep_st["station_summary"]["overall"]["n_stations"], 3)
+            self.assertEqual(rep_st["station_summary"]["non_soilscape"]["n_stations"], 2)
+            self.assertGreater(rep_st["station_summary"]["non_soilscape"]["median_r2_anom"], 0.95)
+            self.assertGreater(rep_st["station_summary"]["non_soilscape"]["median_r_sq"], 0.95)
 
 
 if __name__ == "__main__":

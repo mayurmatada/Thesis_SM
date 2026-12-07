@@ -536,13 +536,51 @@ class TestModelingConfigRuntimeAndDataset(unittest.TestCase):
         self.assertIsNone(a2_all.fold)
         self.assertFalse(a2_all.no_mlflow_ui)
         self.assertEqual(a2_all.mlflow_port, 5000)
-        a3 = parser.parse_args(["train-stage2-unet", "--config", "c.yaml", "--fold", "0", "--mode", "inner_sweep"])
-        self.assertEqual((a3.command, a3.fold, a3.mode), ("train-stage2-unet", 0, "inner_sweep"))
+        a3 = parser.parse_args(
+            [
+                "train-stage2-unet",
+                "--config",
+                "c.yaml",
+                "--fold",
+                "0",
+                "--mode",
+                "inner_sweep",
+                "--overwrite",
+                "--eval-only",
+                "--epochs",
+                "12",
+                "--lambda-mass",
+                "0.5",
+                "--lambda-anom",
+                "0.25",
+                "--no-mlflow-ui",
+                "--mlflow-port",
+                "5056",
+            ]
+        )
+        self.assertEqual(
+            (
+                a3.command,
+                a3.fold,
+                a3.mode,
+                a3.overwrite,
+                a3.eval_only,
+                a3.epochs,
+                a3.lambda_mass,
+                a3.lambda_anom,
+                a3.no_mlflow_ui,
+                a3.mlflow_port,
+            ),
+            ("train-stage2-unet", 0, "inner_sweep", True, True, 12, 0.5, 0.25, True, 5056),
+        )
+        a3_all = parser.parse_args(["train-stage2-unet", "--config", "c.yaml"])
+        self.assertIsNone(a3_all.fold)
+        self.assertEqual(a3_all.mode, "refit")
+        self.assertFalse(a3_all.no_mlflow_ui)
+        self.assertEqual(a3_all.mlflow_port, 5000)
+
         a4 = parser.parse_args(["eval-4b", "--run-dir", "Outputs/Step4B/exp00", "--config", "configs/exp00_unet.yaml"])
         self.assertEqual(a4.command, "eval-4b")
-
-        with self.assertRaises(NotImplementedError):
-            main(["train-stage2-unet", "--config", "c.yaml", "--fold", "0"])
 
 
 if __name__ == "__main__":
