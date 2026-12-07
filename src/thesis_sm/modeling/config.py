@@ -271,6 +271,7 @@ class V2TrainConfig:
     spatial_dropout: float = 0.20
     use_static_film: bool = False
     use_spca: bool = False
+    spca_mode: str = "binary"
     static_noise_std: float = 0.15
     static_dropout: float = 0.30
     static_weight_decay: float = 0.10
@@ -314,6 +315,11 @@ class V2TrainConfig:
             raise ValueError("epochs must be >= 1 and lr > 0")
         if self.static_lr_scale <= 0.0:
             raise ValueError(f"static_lr_scale must be > 0, got {self.static_lr_scale}")
+        self.spca_mode = str(self.spca_mode).strip().lower()
+        if self.spca_mode not in ("binary", "network", "sensor_family"):
+            raise ValueError(
+                f"spca_mode must be 'binary', 'network', or 'sensor_family', got {self.spca_mode!r}"
+            )
 
 
 @dataclass

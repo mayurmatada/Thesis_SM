@@ -967,10 +967,33 @@ def build_v2_comparison_report(
 
     spca_folds = v2_rep.get("spca_params_by_fold", {})
     if spca_folds:
-        lines.extend(["", "### Learned SPCA Parameters by Outer Fold (`Mesonet CSI-229L`)", "", "| Fold | scale_mp | shift_mp |", "| :--- | ---: | ---: |"])
-        for fk in sorted(spca_folds.keys()):
-            sp = spca_folds[fk]
-            lines.append(f"| {fk} | {sp['scale_mp']:.4f} | {sp['shift_mp']:+.4f} |")
+        first_sp = next(iter(spca_folds.values()))
+        if isinstance(first_sp, dict) and "groups" in first_sp:
+            grp_names = list(first_sp["groups"].keys())
+            mode_lbl = first_sp.get("spca_mode", "multigroup")
+            header = "| Fold | " + " | ".join(f"{g} (scale / shift)" for g in grp_names) + " |"
+            sep = "| :--- | " + " | ".join(":---:" for _ in grp_names) + " |"
+            lines.extend(["", f"### Learned SPCA Parameters by Outer Fold (`{mode_lbl}`)", "", header, sep])
+            for fk in sorted(spca_folds.keys()):
+                grps = spca_folds[fk].get("groups", {})
+                cells = []
+                for g in grp_names:
+                    gv = grps.get(g, {})
+                    sc_v = float(gv.get("scale", 1.0))
+                    sh_v = float(gv.get("shift", 0.0))
+                    if gv.get("is_anchor", False):
+                        tag_s = " [anchor]"
+                    elif not gv.get("active", True):
+                        tag_s = " [unseen->id]"
+                    else:
+                        tag_s = ""
+                    cells.append(f"{sc_v:.4f} / {sh_v:+.4f}{tag_s}")
+                lines.append(f"| {fk} | " + " | ".join(cells) + " |")
+        else:
+            lines.extend(["", "### Learned SPCA Parameters by Outer Fold (`Mesonet CSI-229L`)", "", "| Fold | scale_mp | shift_mp |", "| :--- | ---: | ---: |"])
+            for fk in sorted(spca_folds.keys()):
+                sp = spca_folds[fk]
+                lines.append(f"| {fk} | {sp['scale_mp']:.4f} | {sp['shift_mp']:+.4f} |")
 
     lines.extend(
         [
@@ -1234,7 +1257,7 @@ def export_v2_diagnostic_maps(
         for attr in (
             "arch", "in_channels", "seq_len", "hidden_channels", "unet_channels",
             "temporal_dilations", "norm_groups", "pad_multiple", "temporal_dropout",
-            "spatial_dropout", "use_static_film", "use_spca", "static_noise_std", "static_dropout",
+            "spatial_dropout", "use_static_film", "use_spca", "spca_mode", "static_noise_std", "static_dropout",
         ):
             if attr in ckpt_v2:
                 val = ckpt_v2[attr]

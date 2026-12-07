@@ -8,8 +8,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from thesis_sm.modeling.sensor_groups import get_group_names, normalize_spca_mode
 from thesis_sm.models.local_unet import (
     LocalResBlock,
+    MultiGroupSensorAdapter,
     PixelGroupNorm,
     SensorPhysicsAdapter,
     StaticFiLMModulator,
@@ -109,6 +111,7 @@ class HydroSTNet(nn.Module):
         static_channels: int = 8,
         use_static_film: bool = False,
         use_spca: bool = False,
+        spca_mode: str = "binary",
         static_noise_std: float = 0.15,
         static_dropout: float = 0.30,
     ) -> None:
@@ -121,6 +124,7 @@ class HydroSTNet(nn.Module):
         self.static_channels = int(static_channels)
         self.use_static_film = bool(use_static_film)
         self.use_spca = bool(use_spca)
+        self.spca_mode = normalize_spca_mode(spca_mode)
 
         c = self.hidden_channels
         self.in_proj = nn.Conv3d(self.in_channels, c, kernel_size=1)
@@ -165,7 +169,16 @@ class HydroSTNet(nn.Module):
         nn.init.zeros_(self.head_conv.bias)
         nn.init.normal_(self.head_conv.weight, mean=0.0, std=1e-2)
 
-        self.spca = SensorPhysicsAdapter() if self.use_spca else None
+        if not self.use_spca:
+            self.spca: SensorPhysicsAdapter | MultiGroupSensorAdapter | None = None
+        elif self.spca_mode == "binary":
+            self.spca = SensorPhysicsAdapter()
+        else:
+            self.spca = MultiGroupSensorAdapter(
+                group_names=get_group_names(self.spca_mode),
+                anchor_idx=0,
+                spca_mode=self.spca_mode,
+            )
 
     def forward(
         self,
@@ -202,7 +215,11 @@ class HydroSTNet(nn.Module):
         theta_phys = theta_sat.float() * prob if theta_sat is not None else prob
 
         if return_phys_and_mp:
-            theta_mp = self.spca(theta_phys, theta_sat=theta_sat) if self.spca is not None else theta_phys
+            theta_mp = (
+                self.spca(theta_phys, theta_sat=theta_sat)
+                if isinstance(self.spca, SensorPhysicsAdapter)
+                else theta_phys
+            )
             return theta_phys, theta_mp
         return theta_phys
 

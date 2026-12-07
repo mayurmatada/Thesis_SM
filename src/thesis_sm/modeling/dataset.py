@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import queue
@@ -24,6 +25,11 @@ from thesis_sm.modeling.pixel_climatology import (
     load_pixel_climatology,
 )
 from thesis_sm.modeling.pixelz_lgbm import FORCING_CHANNELS, FORCING_LOG1P_SET
+from thesis_sm.modeling.sensor_groups import (
+    build_profile_table,
+    encode_obs_profiles,
+    normalize_spca_mode,
+)
 
 
 def find_active_station_days(
@@ -792,6 +798,7 @@ class PixelZTemporalDataset:
         slab_days: int = 96,
         seed: int = 42,
         year_stratified: bool = True,
+        spca_mode: str = "binary",
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -806,6 +813,7 @@ class PixelZTemporalDataset:
         self.slab_days = max(self.seq_len, int(slab_days))
         self.seed = int(seed)
         self.year_stratified = bool(year_stratified)
+        self.spca_mode = normalize_spca_mode(spca_mode)
 
         with (self.compiled_dir / "metadata.json").open("r", encoding="utf-8") as f:
             self.base_meta = json.load(f)
@@ -962,8 +970,25 @@ class PixelZTemporalDataset:
         self.day_obs_all: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self.day_obs_diel: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self.day_obs_mat: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self.day_obs_slots: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        _, default_w = build_profile_table(self.spca_mode)
+        self.profile_weights: np.ndarray = default_w
+        self.group_names: tuple[str, ...] = build_profile_table("network")[0] if self.spca_mode == "network" else (
+            ("dielectric", "matric") if self.spca_mode == "binary" else ("hydraprobe", "mesonet_csi229l", "arm_smp1", "arm_c229", "soilscape_ec5")
+        )
+        self.num_profiles: int = int(self.profile_weights.shape[0])
+        self.seen_group_mask: np.ndarray = np.zeros(self.profile_weights.shape[1], dtype=bool)
+        self.max_slots: int = 2
         if not df_sub.empty:
             df_sub["is_matric"] = is_matric_sensor(df_sub["sensor"])
+            nets_col = df_sub["network"] if "network" in df_sub.columns else [""] * len(df_sub)
+            prof_ids, w_mat, grp_names = encode_obs_profiles(nets_col, df_sub["sensor"], self.spca_mode)
+            self.profile_weights = w_mat
+            self.group_names = grp_names
+            self.num_profiles = int(w_mat.shape[0])
+            self.seen_group_mask = np.any(w_mat[prof_ids] > 0.0, axis=0)
+            df_sub["profile_id"] = prof_ids
+
             # Cell-average per (time_idx, row, col) across all stations
             g_all = df_sub.groupby(["time_idx", "row", "col"], as_index=False, sort=False)["obs"].mean()
             for t_val, grp in g_all.groupby("time_idx", sort=False):
@@ -987,6 +1012,25 @@ class PixelZTemporalDataset:
                     grp["row"].to_numpy(dtype=np.int64),
                     grp["col"].to_numpy(dtype=np.int64),
                     grp["obs"].to_numpy(dtype=np.float32),
+                )
+
+            # Multi-group per-(time_idx, row, col, profile_id) slots so co-located profiles never overwrite
+            g_prof = (
+                df_sub.groupby(["time_idx", "row", "col", "profile_id"], as_index=False, sort=False)["obs"]
+                .mean()
+                .sort_values(["time_idx", "row", "col", "profile_id"])
+                .reset_index(drop=True)
+            )
+            g_prof["slot_idx"] = g_prof.groupby(["time_idx", "row", "col"], sort=False).cumcount()
+            if not g_prof.empty:
+                self.max_slots = max(2, int(g_prof["slot_idx"].max()) + 1)
+            for t_val, grp in g_prof.groupby("time_idx", sort=False):
+                self.day_obs_slots[int(t_val)] = (
+                    grp["slot_idx"].to_numpy(dtype=np.int64),
+                    grp["row"].to_numpy(dtype=np.int64),
+                    grp["col"].to_numpy(dtype=np.int64),
+                    grp["obs"].to_numpy(dtype=np.float32),
+                    grp["profile_id"].to_numpy(dtype=np.uint8),
                 )
 
         self.active_days = np.asarray(sorted(self.day_obs_all.keys()), dtype=np.int32)
@@ -1091,6 +1135,36 @@ class PixelZTemporalDataset:
         _fill(self.day_obs_diel, y_diel, m_diel)
         _fill(self.day_obs_mat, y_mat, m_mat)
         return y_all, m_all, y_diel, m_diel, y_mat, m_mat
+
+    def _build_day_slot_targets(
+        self,
+        t: int,
+        r0: int = 0,
+        c0: int = 0,
+        ph: int | None = None,
+        pw: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        h, w = self.grid_shape
+        hh = h if ph is None else int(ph)
+        ww = w if pw is None else int(pw)
+        r1, c1 = r0 + hh, c0 + ww
+
+        y_slots = np.zeros((self.max_slots, hh, ww), dtype=np.float32)
+        m_slots = np.zeros((self.max_slots, hh, ww), dtype=bool)
+        p_slots = np.zeros((self.max_slots, hh, ww), dtype=np.uint8)
+
+        item = self.day_obs_slots.get(int(t))
+        if item is not None:
+            sl_idx, rr, cc, vals, pids = item
+            in_box = (rr >= r0) & (rr < r1) & (cc >= c0) & (cc < c1)
+            if np.any(in_box):
+                sl_b = sl_idx[in_box]
+                rl = rr[in_box] - r0
+                cl = cc[in_box] - c0
+                y_slots[sl_b, rl, cl] = vals[in_box]
+                m_slots[sl_b, rl, cl] = True
+                p_slots[sl_b, rl, cl] = pids[in_box]
+        return y_slots, m_slots, p_slots
 
     def iter_train_patch_batches(
         self,
@@ -1202,6 +1276,9 @@ class PixelZTemporalDataset:
                         m_d_b = np.empty((cur_b, 1, p, p), dtype=bool)
                         y_m_b = np.empty((cur_b, 1, p, p), dtype=np.float32)
                         m_m_b = np.empty((cur_b, 1, p, p), dtype=bool)
+                        y_sl_b = np.empty((cur_b, self.max_slots, p, p), dtype=np.float32)
+                        m_sl_b = np.empty((cur_b, self.max_slots, p, p), dtype=bool)
+                        p_sl_b = np.empty((cur_b, self.max_slots, p, p), dtype=np.uint8)
                         r0_arr = np.empty(cur_b, dtype=np.int64)
                         c0_arr = np.empty(cur_b, dtype=np.int64)
                         t_arr = np.empty(cur_b, dtype=np.int64)
@@ -1221,6 +1298,10 @@ class PixelZTemporalDataset:
                             m_d_b[i] = md
                             y_m_b[i] = ym
                             m_m_b[i] = mm
+                            ysl, msl, psl = self._build_day_slot_targets(t, r0=r0, c0=c0, ph=p, pw=p)
+                            y_sl_b[i] = ysl
+                            m_sl_b[i] = msl
+                            p_sl_b[i] = psl
                             r0_arr[i] = r0
                             c0_arr[i] = c0
                             t_arr[i] = t
@@ -1236,6 +1317,9 @@ class PixelZTemporalDataset:
                             "mask_diel": torch.from_numpy(m_d_b),
                             "y_mat": torch.from_numpy(y_m_b),
                             "mask_mat": torch.from_numpy(m_m_b),
+                            "y_slots": torch.from_numpy(y_sl_b),
+                            "mask_slots": torch.from_numpy(m_sl_b),
+                            "prof_slots": torch.from_numpy(p_sl_b),
                         }
                     del raw_slab
                     if nxt_plan is not None:
@@ -1381,7 +1465,7 @@ class PixelZTemporalDataset:
         margin: int = 2,
         drop_last: bool = True,
         pin_memory: bool = False,
-        max_ram_gb: float = 1.05,
+        max_ram_gb: float = 0.50,
     ) -> Iterator[tuple[int, Iterator[dict[str, torch.Tensor]]]]:
         """Yield `(epoch, batch_iterator)` buffering multiple epochs per sequential disk sweep under `max_ram_gb`."""
         ep_list = [int(ep) for ep in epochs]
@@ -1408,6 +1492,9 @@ class PixelZTemporalDataset:
             md_t = torch.empty((bs, 1, p, p), dtype=torch.bool, pin_memory=use_pin)
             ym_t = torch.empty((bs, 1, p, p), dtype=torch.float32, pin_memory=use_pin)
             mm_t = torch.empty((bs, 1, p, p), dtype=torch.bool, pin_memory=use_pin)
+            ysl_t = torch.empty((bs, self.max_slots, p, p), dtype=torch.float32, pin_memory=use_pin)
+            msl_t = torch.empty((bs, self.max_slots, p, p), dtype=torch.bool, pin_memory=use_pin)
+            psl_t = torch.empty((bs, self.max_slots, p, p), dtype=torch.uint8, pin_memory=use_pin)
             r0_t = torch.empty((bs,), dtype=torch.int64, pin_memory=use_pin)
             c0_t = torch.empty((bs,), dtype=torch.int64, pin_memory=use_pin)
             day_t = torch.empty((bs,), dtype=torch.int64, pin_memory=use_pin)
@@ -1427,6 +1514,12 @@ class PixelZTemporalDataset:
                     "y_mat_np": ym_t.numpy(),
                     "mask_mat": mm_t,
                     "mask_mat_np": mm_t.numpy(),
+                    "y_slots": ysl_t,
+                    "y_slots_np": ysl_t.numpy(),
+                    "mask_slots": msl_t,
+                    "mask_slots_np": msl_t.numpy(),
+                    "prof_slots": psl_t,
+                    "prof_slots_np": psl_t.numpy(),
                     "r0": r0_t,
                     "r0_np": r0_t.numpy(),
                     "c0": c0_t,
@@ -1440,7 +1533,8 @@ class PixelZTemporalDataset:
         for b_start in range(0, len(ep_list), k_block):
             sub_epochs = ep_list[b_start : b_start + k_block]
             buffered = self.prefetch_patch_epochs(sub_epochs, max_days=max_days, margin=margin)
-            for ep_idx, patches, t_arr, r0_arr, c0_arr in buffered:
+            while buffered:
+                ep_idx, patches, t_arr, r0_arr, c0_arr = buffered.pop(0)
                 def _ep_iter(
                     _patches: np.ndarray = patches,
                     _t_arr: np.ndarray = t_arr,
@@ -1475,6 +1569,16 @@ class PixelZTemporalDataset:
                             sl["mask_diel_np"][i] = md
                             sl["y_mat_np"][i] = ym
                             sl["mask_mat_np"][i] = mm
+                            ysl, msl, psl = self._build_day_slot_targets(
+                                int(_t_arr[b0 + i]),
+                                r0=int(_r0_arr[b0 + i]),
+                                c0=int(_c0_arr[b0 + i]),
+                                ph=p,
+                                pw=p,
+                            )
+                            sl["y_slots_np"][i] = ysl
+                            sl["mask_slots_np"][i] = msl
+                            sl["prof_slots_np"][i] = psl
                         try:
                             yield {
                                 "day_idx": sl["day_idx"][:cur_b],
@@ -1487,13 +1591,18 @@ class PixelZTemporalDataset:
                                 "mask_diel": sl["mask_diel"][:cur_b],
                                 "y_mat": sl["y_mat"][:cur_b],
                                 "mask_mat": sl["mask_mat"][:cur_b],
+                                "y_slots": sl["y_slots"][:cur_b],
+                                "mask_slots": sl["mask_slots"][:cur_b],
+                                "prof_slots": sl["prof_slots"][:cur_b],
                             }
                         finally:
                             if sl["event"] is not None:
                                 sl["event"].record()
 
                 yield ep_idx, _ep_iter()
+                del patches, t_arr, r0_arr, c0_arr
             del buffered
+            gc.collect()
 
     def iter_full_grid_batches(
         self,
@@ -1509,6 +1618,20 @@ class PixelZTemporalDataset:
         use_pin = bool(pin_memory and torch.cuda.is_available())
 
         if self.seq_len == 1:
+            h, w = self.grid_shape
+            raw_dtype = torch.float16 if self.use_fp16_cache else torch.float32
+            n_slots = 2
+            grid_slots: list[dict[str, Any]] = []
+            for _ in range(n_slots):
+                raw_buf = torch.empty((bs, 1, self.n_raw, h, w), dtype=raw_dtype, pin_memory=use_pin)
+                grid_slots.append(
+                    {
+                        "raw": raw_buf,
+                        "raw_np": raw_buf.numpy(),
+                        "event": torch.cuda.Event() if use_pin else None,
+                    }
+                )
+            slot_i = 0
             chunks = [sorted_days[i : i + bs] for i in range(0, len(sorted_days), bs)]
             with ThreadPoolExecutor(max_workers=2) as pool:
                 it = iter(chunks)
@@ -1525,13 +1648,21 @@ class PixelZTemporalDataset:
                         nxt = next(it, None)
                         if nxt is not None:
                             q.append((nxt, pool.submit(self._read_selected_days, nxt)))
-                        raw_t = torch.from_numpy(raw_arr[:, None, :, :, :])
-                        if use_pin:
-                            raw_t = raw_t.pin_memory()
-                        yield {
-                            "day_idx": torch.as_tensor(ch, dtype=torch.int64),
-                            "raw_seq": raw_t,
-                        }
+                        cur_b = len(ch)
+                        sl = grid_slots[slot_i]
+                        slot_i = (slot_i + 1) % n_slots
+                        if sl["event"] is not None:
+                            sl["event"].synchronize()
+                        sl["raw_np"][:cur_b, 0] = raw_arr
+                        del raw_arr
+                        try:
+                            yield {
+                                "day_idx": torch.as_tensor(ch, dtype=torch.int64),
+                                "raw_seq": sl["raw"][:cur_b],
+                            }
+                        finally:
+                            if sl["event"] is not None:
+                                sl["event"].record()
                 finally:
                     while q:
                         try:
@@ -1641,6 +1772,7 @@ class PixelZGPUInputPreprocessor:
             self.doy_inv_std = None
 
         self.smap_raw_pos = int(ds.smap_raw_pos)
+        self.profile_weights = torch.from_numpy(ds.profile_weights.copy()).to(self.device)
         self._ar_p = torch.arange(self.patch_size, dtype=torch.int64, device=self.device)
 
     def _compute_doy_norm(
@@ -1727,11 +1859,19 @@ class PixelZGPUInputPreprocessor:
         m_diel = batch["mask_diel"].to(self.device, non_blocking=nb)
         y_mat = batch["y_mat"].to(self.device, non_blocking=nb)
         m_mat = batch["mask_mat"].to(self.device, non_blocking=nb)
+        has_slots = ("y_slots" in batch) and ("mask_slots" in batch) and ("prof_slots" in batch)
+        y_slots = batch["y_slots"].to(self.device, non_blocking=nb) if has_slots else None
+        m_slots = batch["mask_slots"].to(self.device, non_blocking=nb) if has_slots else None
+        prof_slots = batch["prof_slots"].to(self.device, non_blocking=nb) if has_slots else None
 
         rb_p: torch.Tensor | None = None
         if running_bias is not None:
-            rb_2d = running_bias.to(self.device, non_blocking=nb)
-            rb_p = rb_2d[rr, cc].unsqueeze(1)
+            rb_dev = running_bias.to(self.device, non_blocking=nb)
+            if rb_dev.ndim == 3:
+                assert prof_slots is not None
+                rb_p = rb_dev[prof_slots.long(), rr[:, None, :, :], cc[:, None, :, :]]
+            else:
+                rb_p = rb_dev[rr, cc].unsqueeze(1)
 
         if spatial_augment:
             is_sq = p_h == p_w
@@ -1769,6 +1909,10 @@ class PixelZGPUInputPreprocessor:
             m_diel = _aug4(m_diel)
             y_mat = _aug4(y_mat)
             m_mat = _aug4(m_mat)
+            if y_slots is not None and m_slots is not None and prof_slots is not None:
+                y_slots = _aug4(y_slots)
+                m_slots = _aug4(m_slots)
+                prof_slots = _aug4(prof_slots)
             if rb_p is not None:
                 rb_p = _aug4(rb_p)
 
@@ -1781,6 +1925,9 @@ class PixelZGPUInputPreprocessor:
             m_diel = torch.where((m_diel_drop | m_mat).any(), m_diel_drop, m_diel)
             m_mat_drop = m_mat & keep
             m_mat = torch.where((m_diel | m_mat_drop).any(), m_mat_drop, m_mat)
+            if m_slots is not None:
+                m_slots_drop = m_slots & keep
+                m_slots = torch.where(m_slots_drop.any(), m_slots_drop, m_slots)
 
         if self.channels_last and l_len == 1:
             x_out = x_seq[:, :, 0, :, :].contiguous(memory_format=torch.channels_last)
@@ -1803,6 +1950,10 @@ class PixelZGPUInputPreprocessor:
             "y_mat": y_mat,
             "mask_mat": m_mat,
         }
+        if y_slots is not None and m_slots is not None and prof_slots is not None:
+            out_dict["y_slots"] = y_slots
+            out_dict["mask_slots"] = m_slots
+            out_dict["prof_slots"] = prof_slots
         if rb_p is not None:
             out_dict["running_bias"] = rb_p
         return out_dict

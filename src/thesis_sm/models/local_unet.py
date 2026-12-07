@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from thesis_sm.modeling.sensor_groups import get_group_names, normalize_spca_mode
 from thesis_sm.modeling.spatial_ops import reflection_pad, unpad_tensor
 from thesis_sm.models.registry import register_model
 from thesis_sm.models.unet import UpBlock, _resolve_norm_groups
@@ -168,6 +170,108 @@ class SensorPhysicsAdapter(nn.Module):
         return theta_mp.clamp(min=1e-4, max=0.999)
 
 
+class MultiGroupSensorAdapter(nn.Module):
+    """Multi-group post-physics affine sensor/network adapter with anchor + unseen-group freeze."""
+
+    def __init__(
+        self,
+        group_names: Sequence[str],
+        anchor_idx: int = 0,
+        min_scale: float = 0.35,
+        max_scale: float = 2.0,
+        min_shift: float = -0.20,
+        max_shift: float = 0.25,
+        spca_mode: str = "sensor_family",
+    ) -> None:
+        super().__init__()
+        names = tuple(str(g) for g in group_names)
+        if not names:
+            raise ValueError("group_names must be non-empty")
+        a_idx = int(anchor_idx)
+        if not (0 <= a_idx < len(names)):
+            raise ValueError(f"anchor_idx={a_idx} out of range for {len(names)} groups")
+        self.group_names = names
+        self.anchor_idx = a_idx
+        self.min_scale = float(min_scale)
+        self.max_scale = float(max_scale)
+        self.min_shift = float(min_shift)
+        self.max_shift = float(max_shift)
+        self.spca_mode = str(spca_mode)
+
+        g = len(self.group_names)
+        self.log_scales = nn.Parameter(torch.zeros(g, dtype=torch.float32))
+        self.shifts = nn.Parameter(torch.zeros(g, dtype=torch.float32))
+        mask = torch.ones(g, dtype=torch.bool)
+        mask[self.anchor_idx] = False
+        self.register_buffer("learnable_mask", mask)
+
+    @torch.no_grad()
+    def set_active_groups(self, seen_mask: Sequence[bool] | torch.Tensor) -> None:
+        """Freeze unseen groups (and the anchor group) to identity `(scale=1.0, shift=0.0)`."""
+        m = torch.as_tensor(seen_mask, dtype=torch.bool, device=self.learnable_mask.device)
+        if m.shape != self.learnable_mask.shape:
+            raise ValueError(f"Expected seen_mask shape {tuple(self.learnable_mask.shape)}, got {tuple(m.shape)}")
+        m = m.clone()
+        m[self.anchor_idx] = False
+        self.learnable_mask.copy_(m)
+
+    def get_group_params(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return bounded `(scales, shifts)` `(G,)` with anchor and unseen groups pinned to identity."""
+        raw_scales = torch.exp(self.log_scales.float()).clamp(min=self.min_scale, max=self.max_scale)
+        raw_shifts = self.shifts.float().clamp(min=self.min_shift, max=self.max_shift)
+        scales = torch.where(self.learnable_mask, raw_scales, torch.ones_like(raw_scales))
+        shifts = torch.where(self.learnable_mask, raw_shifts, torch.zeros_like(raw_shifts))
+        return scales, shifts
+
+    def apply_profiles(
+        self,
+        theta_phys: torch.Tensor,
+        w_profiles: torch.Tensor,
+        prof_slots: torch.Tensor,
+        theta_sat: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Calibrate `theta_phys` `(B, 1, H, W)` into `(B, S, H, W)` per observation slot profile."""
+        scales, shifts = self.get_group_params()
+        w_mat = w_profiles.to(device=scales.device, dtype=torch.float32)
+        prof_scales = w_mat @ scales
+        prof_shifts = w_mat @ shifts
+        idx = prof_slots.to(device=scales.device, dtype=torch.long)
+        eff_scale = prof_scales[idx]
+        eff_shift = prof_shifts[idx]
+        pred_cal = theta_phys.float() * eff_scale + eff_shift
+        if theta_sat is not None:
+            sat = theta_sat.float().clamp(min=2e-4)
+            return (
+                torch.clamp(pred_cal, min=1e-4, max=1.0)
+                if sat.ndim == 0
+                else torch.minimum(
+                    torch.maximum(pred_cal, torch.full_like(pred_cal, 1e-4)),
+                    sat - 1e-4,
+                )
+            )
+        return pred_cal.clamp(min=1e-4, max=0.999)
+
+    def export_params_dict(self) -> dict[str, Any]:
+        """Serialize current group parameters and active/anchor metadata for summaries."""
+        scales, shifts = self.get_group_params()
+        sc_list = scales.detach().cpu().tolist()
+        sh_list = shifts.detach().cpu().tolist()
+        act_list = self.learnable_mask.detach().cpu().tolist()
+        groups_out: dict[str, dict[str, Any]] = {}
+        for i, name in enumerate(self.group_names):
+            groups_out[name] = {
+                "scale": float(sc_list[i]),
+                "shift": float(sh_list[i]),
+                "is_anchor": bool(i == self.anchor_idx),
+                "active": bool(act_list[i]),
+            }
+        return {
+            "spca_mode": self.spca_mode,
+            "anchor_group": self.group_names[self.anchor_idx],
+            "groups": groups_out,
+        }
+
+
 @register_model("local_res_attn_unet")
 class LocalResAttnUNet(nn.Module):
     """Compact 2/3-level Residual Attention U-Net with bounded spatial receptive field and porosity head."""
@@ -183,6 +287,7 @@ class LocalResAttnUNet(nn.Module):
         static_channels: int = 8,
         use_static_film: bool = False,
         use_spca: bool = False,
+        spca_mode: str = "binary",
         static_noise_std: float = 0.15,
         static_dropout: float = 0.30,
     ) -> None:
@@ -199,6 +304,7 @@ class LocalResAttnUNet(nn.Module):
         self.static_channels = int(static_channels)
         self.use_static_film = bool(use_static_film)
         self.use_spca = bool(use_spca)
+        self.spca_mode = normalize_spca_mode(spca_mode)
 
         self.in_proj = nn.Conv2d(self.in_channels, ch[0], kernel_size=1)
         enc_in = [ch[0]] + list(ch[:-1])
@@ -236,7 +342,16 @@ class LocalResAttnUNet(nn.Module):
         nn.init.zeros_(self.head_conv.bias)
         nn.init.normal_(self.head_conv.weight, mean=0.0, std=1e-2)
 
-        self.spca = SensorPhysicsAdapter() if self.use_spca else None
+        if not self.use_spca:
+            self.spca: SensorPhysicsAdapter | MultiGroupSensorAdapter | None = None
+        elif self.spca_mode == "binary":
+            self.spca = SensorPhysicsAdapter()
+        else:
+            self.spca = MultiGroupSensorAdapter(
+                group_names=get_group_names(self.spca_mode),
+                anchor_idx=0,
+                spca_mode=self.spca_mode,
+            )
 
     def _forward_features(self, x_padded: torch.Tensor) -> torch.Tensor:
         skips: list[torch.Tensor] = []
@@ -282,7 +397,7 @@ class LocalResAttnUNet(nn.Module):
             theta_phys = prob
 
         if return_phys_and_mp:
-            if self.spca is not None:
+            if isinstance(self.spca, SensorPhysicsAdapter):
                 theta_mp = self.spca(theta_phys, theta_sat=theta_sat)
             else:
                 theta_mp = theta_phys
