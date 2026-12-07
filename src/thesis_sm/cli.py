@@ -242,6 +242,37 @@ def _cmd_train_v2(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_build_phase5_report(args: argparse.Namespace) -> None:
+    from thesis_sm.eval.diagnostics import build_v2_comparison_report, export_v2_diagnostic_maps
+    from thesis_sm.modeling.config import load_experiment_config
+
+    exp_cfg = load_experiment_config(args.config)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report = build_v2_comparison_report(
+        v2_run_dir=args.run_dir,
+        out_json=out_dir / "exp00_v2_5fold_comparison.json",
+        out_md=out_dir / "exp00_v2_5fold_comparison.md",
+        compiled_dir=exp_cfg.data.compiled_dir,
+        downscale_dir=exp_cfg.data.downscale_dir,
+    )
+    print(
+        f"Phase 5 comparison report saved -> {(out_dir / 'exp00_v2_5fold_comparison.json').as_posix()} "
+        f"(models={len(report.get('models', {}))}, gate_b_passed={report.get('gate_b_signoff', {}).get('gate_b_passed')})"
+    )
+    if not args.skip_maps:
+        map_meta = export_v2_diagnostic_maps(
+            exp_cfg=exp_cfg,
+            checkpoints_dir=exp_cfg.data.checkpoints_dir,
+            out_npz=out_dir / "diagnostic_maps_4regimes.npz",
+            tag=args.tag,
+        )
+        print(
+            f"Phase 5 4-regime maps saved -> {map_meta['npz_path']} "
+            f"(folds={map_meta['n_folds_loaded']}, por_viol={map_meta['porosity_violations_mean_map'].get('frac_total_violation', float('nan')):.6f})"
+        )
+
+
 def _cmd_run_local(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     ow = args.overwrite
@@ -454,6 +485,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_v2.add_argument("--no-mlflow-ui", action="store_true")
     p_v2.add_argument("--mlflow-port", type=int, default=5000)
     p_v2.set_defaults(func=_cmd_train_v2)
+
+    p_p5 = sub.add_parser(
+        "build-phase5-report",
+        help="Build full Phase 5 Gate B comparison JSON/Markdown and 4-regime diagnostic maps",
+    )
+    add_cfg(p_p5)
+    p_p5.add_argument("--run-dir", type=Path, required=True, help="v2 cv5 run directory (with preds_fold_*.parquet)")
+    p_p5.add_argument("--out-dir", type=Path, default=Path("Outputs/Step4B/exp00_v2"), help="Output directory for Phase 5 bundle")
+    p_p5.add_argument("--tag", type=str, default="_film_spca", help="Checkpoint suffix tag (default: _film_spca)")
+    p_p5.add_argument("--skip-maps", action="store_true", help="Skip exporting 4-regime 1 km diagnostic maps")
+    p_p5.set_defaults(func=_cmd_build_phase5_report)
 
     return parser
 
