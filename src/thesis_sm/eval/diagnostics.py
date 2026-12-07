@@ -78,11 +78,11 @@ def tag_clay_bins(
 
 def _aggregate_fold_stats(by_fold: dict[str, dict[str, Any]], fold_ids: Sequence[int]) -> dict[str, dict[str, float]]:
     stats: dict[str, dict[str, float]] = {}
-    for metric in ("ubrmse", "rmse", "bias", "r", "mae"):
+    for metric in ("ubrmse", "rmse", "bias", "r", "r_sq", "r2", "mae"):
         vals = [
             float(by_fold[f"fold_{k}"][metric])
             for k in fold_ids
-            if f"fold_{k}" in by_fold and np.isfinite(by_fold[f"fold_{k}"][metric])
+            if f"fold_{k}" in by_fold and metric in by_fold[f"fold_{k}"] and np.isfinite(by_fold[f"fold_{k}"][metric])
         ]
         if vals:
             arr = np.asarray(vals, dtype=np.float64)
@@ -90,6 +90,21 @@ def _aggregate_fold_stats(by_fold: dict[str, dict[str, Any]], fold_ids: Sequence
         else:
             stats[metric] = {"mean": float("nan"), "std": float("nan"), "n_folds": 0}
     return stats
+
+
+def _summarize_station_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    if not rows:
+        return {"n_stations": 0}
+    out: dict[str, Any] = {"n_stations": len(rows)}
+    for metric in ("ubrmse", "rmse", "bias", "r", "r_sq", "r2_anom"):
+        vals = np.array([float(row[metric]) for row in rows if metric in row and np.isfinite(row[metric])], dtype=np.float64)
+        if vals.size > 0:
+            out[f"mean_{metric}"] = float(np.mean(vals))
+            out[f"median_{metric}"] = float(np.median(vals))
+        else:
+            out[f"mean_{metric}"] = float("nan")
+            out[f"median_{metric}"] = float("nan")
+    return out
 
 
 def evaluate_predictions_table(
@@ -130,15 +145,40 @@ def evaluate_predictions_table(
         by_station: list[dict[str, Any]] = []
         grp_cols = ["network", "station_id"] if "network" in pdf.columns else ["station_id"]
         for key, grp in pdf.groupby(grp_cols, sort=True):
+            p_st = grp[pred_col].to_numpy(dtype=np.float64)
+            y_st = grp[obs_col].to_numpy(dtype=np.float64)
+            ok_st = np.isfinite(p_st) & np.isfinite(y_st)
+            st_core = compute_core_metrics(p_st, y_st)
+            if int(ok_st.sum()) >= 2:
+                pa = p_st[ok_st] - np.mean(p_st[ok_st])
+                ya = y_st[ok_st] - np.mean(y_st[ok_st])
+                sst_a = float(np.sum(ya * ya))
+                sse_a = float(np.sum((pa - ya) * (pa - ya)))
+                r2_anom = float(1.0 - sse_a / sst_a) if sst_a > 1e-12 else (1.0 if sse_a <= 1e-12 else float("nan"))
+            else:
+                r2_anom = float("nan")
             entry: dict[str, Any] = {
                 "station_id": str(key[1] if isinstance(key, tuple) else key),
                 "fold": int(grp["fold"].iloc[0]) if "fold" in grp.columns else -1,
-                **compute_core_metrics(grp[pred_col].to_numpy(), grp[obs_col].to_numpy()),
+                **st_core,
+                "r2_anom": r2_anom,
             }
             if isinstance(key, tuple):
                 entry["network"] = str(key[0])
             by_station.append(entry)
         report["by_station"] = by_station
+
+        eligible_st = [row for row in by_station if int(row.get("n", 0)) >= 20]
+        non_soilscape = [row for row in eligible_st if row.get("network") != "SOILSCAPE"]
+        st_by_net: dict[str, Any] = {}
+        if "network" in pdf.columns:
+            for net_name in sorted({str(r.get("network")) for r in eligible_st if r.get("network") is not None}):
+                st_by_net[net_name] = _summarize_station_rows([r for r in eligible_st if r.get("network") == net_name])
+        report["station_summary"] = {
+            "overall": _summarize_station_rows(eligible_st),
+            "non_soilscape": _summarize_station_rows(non_soilscape),
+            "by_network": st_by_net,
+        }
 
     report["psd1"] = compute_psd1(pdf, pred_col=pred_col, obs_col=obs_col, coarse_col=coarse_col)
     report["psd2"] = compute_psd2(pdf, pred_col=pred_col, obs_col=obs_col, coarse_col=coarse_col)
@@ -383,11 +423,20 @@ def run_eval_4b(
     out_path = Path(output_json) if output_json is not None else (rdir / "eval_report.json")
     _atomic_write_json(out_path, report)
     ov = report.get("overall", {})
+    st_ov = report.get("station_summary", {}).get("non_soilscape", {}) or report.get("station_summary", {}).get("overall", {})
+    st_str = (
+        f" | StMed_r={st_ov.get('median_r', float('nan')):.4f}"
+        f" (StMed_r2={st_ov.get('median_r_sq', float('nan')):.4f})"
+        if st_ov
+        else ""
+    )
     print(
         f"Evaluated {rdir} -> n={ov.get('n', 0):,} | "
         f"ubRMSE={ov.get('ubrmse', float('nan')):.4f} | "
         f"RMSE={ov.get('rmse', float('nan')):.4f} | "
         f"Bias={ov.get('bias', float('nan')):+.4f} | "
-        f"R={ov.get('r', float('nan')):.4f}"
+        f"R={ov.get('r', float('nan')):.4f} | "
+        f"R2={ov.get('r2', float('nan')):+.4f}"
+        f"{st_str}"
     )
     return report

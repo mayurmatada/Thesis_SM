@@ -22,6 +22,12 @@ def bootstrap_environment() -> None:
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
     os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+    home_dir = Path.home()
+    triton_home = home_dir / ".triton"
+    triton_writable = os.access(triton_home, os.W_OK) if triton_home.exists() else os.access(home_dir, os.W_OK)
+    if not triton_writable:
+        os.environ.setdefault("TRITON_CACHE_DIR", "/tmp/thesis_sm_triton_cache")
+        os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/tmp/thesis_sm_inductor_cache")
 
 
 bootstrap_environment()
@@ -75,6 +81,29 @@ def unwrap_model(model: nn.Module) -> nn.Module:
     while hasattr(model, "_orig_mod"):
         model = model._orig_mod  # type: ignore[assignment]
     return model
+
+
+@torch.no_grad()
+def sync_state_dict_inplace(src_state: dict[str, torch.Tensor], dst_model: nn.Module) -> None:
+    """Copy `src_state` tensors into `dst_model` in-place, preserving tensor storage and layout."""
+    dst_sd = unwrap_model(dst_model).state_dict()
+    dst_fast: list[torch.Tensor] = []
+    src_fast: list[torch.Tensor] = []
+    for k, dst_t in dst_sd.items():
+        if k not in src_state:
+            continue
+        src_t = src_state[k].detach()
+        if (
+            dst_t.device == src_t.device
+            and dst_t.dtype == src_t.dtype
+            and dst_t.is_floating_point()
+        ):
+            dst_fast.append(dst_t)
+            src_fast.append(src_t)
+        else:
+            dst_t.copy_(src_t.to(device=dst_t.device, dtype=dst_t.dtype))
+    if dst_fast:
+        torch._foreach_copy_(dst_fast, src_fast)
 
 
 def maybe_compile_model(

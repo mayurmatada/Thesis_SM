@@ -203,23 +203,44 @@ class Exp00ResAttnUNet(nn.Module):
         encoder_deep_lr: float = 1e-6,
         decoder_lr: float = 1e-5,
         weight_decay: float = 1e-4,
+        freeze_bottleneck: bool = False,
+        freeze_decoder_levels: Sequence[int] = (),
+        decoder_dropout_override: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Freeze shallow encoder levels and return separate LR parameter groups for Stage 2 fine-tuning."""
-        freeze_set = set(int(i) for i in freeze_encoder_levels)
+        """Freeze selected encoder/bottleneck/decoder levels and return Stage 2 LR parameter groups."""
+        freeze_enc_set = set(int(i) for i in freeze_encoder_levels)
+        freeze_dec_set = set(int(i) for i in freeze_decoder_levels)
+
+        if decoder_dropout_override is not None:
+            drop_p = float(decoder_dropout_override)
+            for dec_blk in self.dec_blocks:
+                for mod in dec_blk.modules():
+                    if isinstance(mod, nn.Dropout2d):
+                        mod.p = drop_p
+
         deep_params: list[nn.Parameter] = []
         for idx, enc in enumerate(self.enc_blocks):
-            is_frozen = idx in freeze_set
+            is_frozen = idx in freeze_enc_set
             for p in enc.parameters():
                 p.requires_grad = not is_frozen
                 if not is_frozen:
                     deep_params.append(p)
 
         for p in self.bottleneck.parameters():
-            p.requires_grad = True
-            deep_params.append(p)
+            p.requires_grad = not bool(freeze_bottleneck)
+            if not freeze_bottleneck:
+                deep_params.append(p)
 
         dec_params: list[nn.Parameter] = []
-        for mod in (self.up_blocks, self.attn_gates, self.dec_blocks, self.head_norm, self.head_conv):
+        for idx, (up, gate, dec) in enumerate(zip(self.up_blocks, self.attn_gates, self.dec_blocks)):
+            is_frozen = idx in freeze_dec_set
+            for mod in (up, gate, dec):
+                for p in mod.parameters():
+                    p.requires_grad = not is_frozen
+                    if not is_frozen:
+                        dec_params.append(p)
+
+        for mod in (self.head_norm, self.head_conv):
             for p in mod.parameters():
                 p.requires_grad = True
                 dec_params.append(p)

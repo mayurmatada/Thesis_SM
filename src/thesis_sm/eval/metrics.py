@@ -25,6 +25,8 @@ def compute_core_metrics(pred: np.ndarray, obs: np.ndarray) -> dict[str, float |
             "rmse": float("nan"),
             "bias": float("nan"),
             "r": float("nan"),
+            "r_sq": float("nan"),
+            "r2": float("nan"),
             "mae": float("nan"),
         }
 
@@ -34,13 +36,23 @@ def compute_core_metrics(pred: np.ndarray, obs: np.ndarray) -> dict[str, float |
     ubrmse = float(np.std(err, ddof=0))
     mae = float(np.mean(np.abs(err)))
 
+    yc = y - np.mean(y)
+    sst = float(np.sum(yc * yc))
+    sse = float(np.sum(err * err))
+    if sst > 1e-12:
+        r2 = float(1.0 - sse / sst)
+    elif sse <= 1e-12:
+        r2 = 1.0
+    else:
+        r2 = float("nan")
+
     if n >= 2:
         pc = p - np.mean(p)
-        yc = y - np.mean(y)
-        den = float(np.sqrt(np.sum(pc * pc) * np.sum(yc * yc)))
+        den = float(np.sqrt(np.sum(pc * pc) * sst))
         r = float(np.sum(pc * yc) / den) if den > 1e-12 else float("nan")
     else:
         r = float("nan")
+    r_sq = float(r * r) if np.isfinite(r) else float("nan")
 
     return {
         "n": n,
@@ -48,6 +60,8 @@ def compute_core_metrics(pred: np.ndarray, obs: np.ndarray) -> dict[str, float |
         "rmse": rmse,
         "bias": bias,
         "r": r,
+        "r_sq": r_sq,
+        "r2": r2,
         "mae": mae,
     }
 

@@ -17,6 +17,10 @@ from thesis_sm.eval.diagnostics import (
     tag_season,
     tag_smap_outage,
 )
+from thesis_sm.eval.gpu_accumulators import (
+    GPU9kmAccumulator,
+    GPUPorosityAccumulator,
+)
 from thesis_sm.eval.metrics import (
     compute_9km_consistency,
     compute_core_metrics,
@@ -26,6 +30,8 @@ from thesis_sm.eval.metrics import (
 )
 
 __all__ = [
+    "GPU9kmAccumulator",
+    "GPUPorosityAccumulator",
     "SMAP_OUTAGE_WINDOWS",
     "Streaming9kmAccumulator",
     "StreamingPorosityAccumulator",

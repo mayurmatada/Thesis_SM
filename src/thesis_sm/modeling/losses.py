@@ -181,8 +181,6 @@ class StationRunningBiasTracker(nn.Module):
         err = torch.where(m_bool, pred_3d - y_3d, torch.zeros_like(pred_3d))
         cnt = m_bool.to(dtype=torch.float32).sum(dim=0)
         has_obs = cnt > 0.0
-        if not bool(has_obs.any()):
-            return
         batch_mean = err.sum(dim=0) / cnt.clamp(min=1.0)
         init_update = has_obs & self.initialized
         first_update = has_obs & (~self.initialized)
@@ -204,7 +202,7 @@ class StationRunningBiasTracker(nn.Module):
 
 
 class Stage2CompositeLoss(nn.Module):
-    """4-component Stage 2 loss: station Huber + 9 km mass conservation + anomaly ubRMSE + porosity bounds."""
+    """Stage 2 composite loss: station Huber + 9 km mass + anomaly ubRMSE + porosity bounds + TV/L2."""
 
     def __init__(
         self,
@@ -214,6 +212,9 @@ class Stage2CompositeLoss(nn.Module):
         lambda_bnd: float = 1.0,
         block_size: int = 9,
         min_valid_frac_9km: float = 0.5,
+        lambda_station: float = 1.0,
+        lambda_tv: float = 0.0,
+        lambda_delta: float = 0.0,
     ) -> None:
         super().__init__()
         self.huber_delta = float(huber_delta)
@@ -222,6 +223,9 @@ class Stage2CompositeLoss(nn.Module):
         self.lambda_bnd = float(lambda_bnd)
         self.block_size = int(block_size)
         self.min_valid_frac_9km = float(min_valid_frac_9km)
+        self.lambda_station = float(lambda_station)
+        self.lambda_tv = float(lambda_tv)
+        self.lambda_delta = float(lambda_delta)
 
     def forward(
         self,
@@ -301,11 +305,36 @@ class Stage2CompositeLoss(nn.Module):
             else:
                 loss_bnd = torch.zeros((), device=pred.device, dtype=torch.float32)
 
+            # 5. Spatial smoothness (anisotropic L1 TV) & residual L2 magnitude penalties on delta_theta
+            if self.lambda_tv > 0.0 or self.lambda_delta > 0.0:
+                delta = pred - smap
+            else:
+                delta = None
+
+            if self.lambda_tv > 0.0 and delta is not None:
+                dy_mask = land_bool[..., 1:, :] & land_bool[..., :-1, :]
+                dx_mask = land_bool[..., :, 1:] & land_bool[..., :, :-1]
+                dy_diff = torch.where(dy_mask, (delta[..., 1:, :] - delta[..., :-1, :]).abs(), torch.zeros_like(delta[..., 1:, :]))
+                dx_diff = torch.where(dx_mask, (delta[..., :, 1:] - delta[..., :, :-1]).abs(), torch.zeros_like(delta[..., :, 1:]))
+                loss_tv_y = dy_diff.sum() / dy_mask.to(dtype=torch.float32).sum().clamp(min=1.0)
+                loss_tv_x = dx_diff.sum() / dx_mask.to(dtype=torch.float32).sum().clamp(min=1.0)
+                loss_tv = 0.5 * (loss_tv_y + loss_tv_x)
+            else:
+                loss_tv = torch.zeros((), device=pred.device, dtype=torch.float32)
+
+            if self.lambda_delta > 0.0 and delta is not None:
+                delta_land = torch.where(land_bool, delta, torch.zeros_like(delta))
+                loss_delta = (delta_land.pow(2) * land_f).sum() / land_denom
+            else:
+                loss_delta = torch.zeros((), device=pred.device, dtype=torch.float32)
+
             total = (
-                loss_station
+                self.lambda_station * loss_station
                 + self.lambda_mass * loss_mass
                 + self.lambda_anom * loss_anom
                 + self.lambda_bnd * loss_bnd
+                + self.lambda_tv * loss_tv
+                + self.lambda_delta * loss_delta
             )
             return total, {
                 "loss_total": total.detach(),
@@ -313,4 +342,207 @@ class Stage2CompositeLoss(nn.Module):
                 "loss_mass": loss_mass.detach(),
                 "loss_anom": loss_anom.detach(),
                 "loss_bnd": loss_bnd.detach(),
+                "loss_tv": loss_tv.detach(),
+                "loss_delta": loss_delta.detach(),
+            }
+
+
+class EndToEndDownscaleLoss(nn.Module):
+    """End-to-end loss for Pixel-Z models: station fit + ubRMSE anomaly + 9 km anomaly-corr + TV + optional raw mass."""
+
+    def __init__(
+        self,
+        huber_delta: float = 0.04,
+        mse_weight: float = 0.5,
+        lambda_station: float = 1.0,
+        lambda_anom: float = 1.0,
+        lambda_9km_corr: float = 0.15,
+        lambda_mass_raw: float = 0.0,
+        lambda_tv: float = 0.002,
+        block_size: int = 9,
+        min_valid_frac_9km: float = 0.5,
+    ) -> None:
+        super().__init__()
+        self.huber_delta = float(huber_delta)
+        self.mse_weight = float(mse_weight)
+        self.lambda_station = float(lambda_station)
+        self.lambda_anom = float(lambda_anom)
+        self.lambda_9km_corr = float(lambda_9km_corr)
+        self.lambda_mass_raw = float(lambda_mass_raw)
+        self.lambda_tv = float(lambda_tv)
+        self.block_size = int(block_size)
+        self.min_valid_frac_9km = float(min_valid_frac_9km)
+
+    def _blend_err_loss(self, err: torch.Tensor, mask_f: torch.Tensor, denom: torch.Tensor) -> torch.Tensor:
+        hub = F.huber_loss(err, torch.zeros_like(err), reduction="none", delta=self.huber_delta)
+        if self.mse_weight > 0.0:
+            elem = hub + self.mse_weight * (err * err)
+        else:
+            elem = hub
+        return (elem * mask_f).sum() / denom
+
+    def forward(
+        self,
+        theta_phys: torch.Tensor,
+        theta_mp: torch.Tensor,
+        y_all: torch.Tensor,
+        mask_all: torch.Tensor,
+        y_diel: torch.Tensor,
+        mask_diel: torch.Tensor,
+        y_mat: torch.Tensor,
+        mask_mat: torch.Tensor,
+        sm_surface: torch.Tensor,
+        sm_surface_z: torch.Tensor,
+        land_mask: torch.Tensor,
+        use_spca: bool = False,
+        running_bias: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        with torch.amp.autocast(device_type=theta_phys.device.type, enabled=False):
+            p_phys = theta_phys.float()
+            p_mp = theta_mp.float()
+            smap = sm_surface.float()
+            smap_z = sm_surface_z.float()
+            land_bool = _align_mask(land_mask, p_phys)
+
+            if use_spca:
+                md = _align_mask(mask_diel, p_phys)
+                mm = _align_mask(mask_mat, p_phys)
+                yd = y_diel.float()
+                ym = y_mat.float()
+                err_d = torch.where(md, p_phys - yd, torch.zeros_like(p_phys))
+                err_m = torch.where(mm, p_mp - ym, torch.zeros_like(p_phys))
+                n_d = md.to(dtype=torch.float32).sum()
+                n_m = mm.to(dtype=torch.float32).sum()
+                tot_n = (n_d + n_m).clamp(min=1.0)
+                hub_d = F.huber_loss(err_d, torch.zeros_like(err_d), reduction="none", delta=self.huber_delta)
+                hub_m = F.huber_loss(err_m, torch.zeros_like(err_m), reduction="none", delta=self.huber_delta)
+                if self.mse_weight > 0.0:
+                    hub_d = hub_d + self.mse_weight * (err_d * err_d)
+                    hub_m = hub_m + self.mse_weight * (err_m * err_m)
+                loss_station = (
+                    (hub_d * md.to(dtype=torch.float32)).sum()
+                    + (hub_m * mm.to(dtype=torch.float32)).sum()
+                ) / tot_n
+
+                if self.lambda_anom > 0.0:
+                    if running_bias is not None:
+                        eb = running_bias.detach().to(device=p_phys.device, dtype=torch.float32)
+                        if eb.ndim == 2:
+                            eb = eb.unsqueeze(0).unsqueeze(0)
+                        elif eb.ndim == 3:
+                            eb = eb.unsqueeze(1)
+                        anom_d = torch.where(md, err_d - eb, torch.zeros_like(err_d))
+                        anom_m = torch.where(mm, err_m - eb, torch.zeros_like(err_m))
+                    else:
+                        anom_d, anom_m = err_d, err_m
+                    ad_l = F.huber_loss(anom_d, torch.zeros_like(anom_d), reduction="none", delta=self.huber_delta)
+                    am_l = F.huber_loss(anom_m, torch.zeros_like(anom_m), reduction="none", delta=self.huber_delta)
+                    if self.mse_weight > 0.0:
+                        ad_l = ad_l + self.mse_weight * (anom_d * anom_d)
+                        am_l = am_l + self.mse_weight * (anom_m * anom_m)
+                    loss_anom = (
+                        (ad_l * md.to(dtype=torch.float32)).sum()
+                        + (am_l * mm.to(dtype=torch.float32)).sum()
+                    ) / tot_n
+                else:
+                    loss_anom = torch.zeros((), device=p_phys.device, dtype=torch.float32)
+            else:
+                st_bool = _align_mask(mask_all, p_phys)
+                st_f = st_bool.to(dtype=torch.float32)
+                st_denom = st_f.sum().clamp(min=1.0)
+                err_st = torch.where(st_bool, p_phys - y_all.float(), torch.zeros_like(p_phys))
+                loss_station = self._blend_err_loss(err_st, st_f, st_denom)
+                if self.lambda_anom > 0.0:
+                    if running_bias is not None:
+                        eb = running_bias.detach().to(device=p_phys.device, dtype=torch.float32)
+                        if eb.ndim == 2:
+                            eb = eb.unsqueeze(0).unsqueeze(0)
+                        elif eb.ndim == 3:
+                            eb = eb.unsqueeze(1)
+                        anom_err = torch.where(st_bool, err_st - eb, torch.zeros_like(err_st))
+                    else:
+                        anom_err = err_st
+                    loss_anom = self._blend_err_loss(anom_err, st_f, st_denom)
+                else:
+                    loss_anom = torch.zeros((), device=p_phys.device, dtype=torch.float32)
+
+            # 9 km block aggregations (computed once when either 9 km term is active)
+            if self.lambda_9km_corr > 0.0 or self.lambda_mass_raw > 0.0:
+                pred_9km, blk_valid = aggregate_9km_torch(
+                    p_phys,
+                    land_bool,
+                    block_size=self.block_size,
+                    min_valid_frac=self.min_valid_frac_9km,
+                )
+                smap_9km, _ = aggregate_9km_torch(
+                    smap,
+                    land_bool,
+                    block_size=self.block_size,
+                    min_valid_frac=self.min_valid_frac_9km,
+                )
+                blk_bool = _align_mask(blk_valid, pred_9km)
+            else:
+                pred_9km = None
+                smap_9km = None
+                blk_bool = None
+
+            if self.lambda_9km_corr > 0.0 and pred_9km is not None and smap_9km is not None and blk_bool is not None:
+                pv = pred_9km[blk_bool]
+                sv = smap_9km[blk_bool]
+                if pv.numel() >= 4:
+                    p_std = pv.std(unbiased=False)
+                    s_std = sv.std(unbiased=False)
+                    ok_std = (s_std > 1e-4) & (p_std > 1e-6)
+                    p_z = (pv - pv.mean()) / (p_std + 1e-5)
+                    s_z = (sv - sv.mean()) / (s_std + 1e-5)
+                    cos_sim = (p_z * s_z).mean().clamp(min=-1.0, max=1.0)
+                    corr_val = (1.0 - cos_sim) + 0.25 * F.huber_loss(p_z, s_z, reduction="mean", delta=0.5)
+                    loss_9km_corr = torch.where(ok_std, corr_val, torch.zeros((), device=p_phys.device, dtype=torch.float32))
+                else:
+                    loss_9km_corr = torch.zeros((), device=p_phys.device, dtype=torch.float32)
+            else:
+                loss_9km_corr = torch.zeros((), device=p_phys.device, dtype=torch.float32)
+
+            if self.lambda_mass_raw > 0.0 and pred_9km is not None and smap_9km is not None and blk_bool is not None:
+                blk_f = blk_bool.to(dtype=torch.float32)
+                loss_mass_raw = (
+                    F.huber_loss(pred_9km, smap_9km, reduction="none", delta=0.02) * blk_f
+                ).sum() / blk_f.sum().clamp(min=1.0)
+            else:
+                loss_mass_raw = torch.zeros((), device=p_phys.device, dtype=torch.float32)
+
+            if self.lambda_tv > 0.0:
+                dy_mask = land_bool[..., 1:, :] & land_bool[..., :-1, :]
+                dx_mask = land_bool[..., :, 1:] & land_bool[..., :, :-1]
+                dy_diff = torch.where(
+                    dy_mask,
+                    (p_phys[..., 1:, :] - p_phys[..., :-1, :]).abs(),
+                    torch.zeros_like(p_phys[..., 1:, :]),
+                )
+                dx_diff = torch.where(
+                    dx_mask,
+                    (p_phys[..., :, 1:] - p_phys[..., :, :-1]).abs(),
+                    torch.zeros_like(p_phys[..., :, 1:]),
+                )
+                loss_tv = 0.5 * (
+                    dy_diff.sum() / dy_mask.to(dtype=torch.float32).sum().clamp(min=1.0)
+                    + dx_diff.sum() / dx_mask.to(dtype=torch.float32).sum().clamp(min=1.0)
+                )
+            else:
+                loss_tv = torch.zeros((), device=p_phys.device, dtype=torch.float32)
+
+            total = (
+                self.lambda_station * loss_station
+                + self.lambda_anom * loss_anom
+                + self.lambda_9km_corr * loss_9km_corr
+                + self.lambda_mass_raw * loss_mass_raw
+                + self.lambda_tv * loss_tv
+            )
+            return total, {
+                "loss_total": total.detach(),
+                "loss_station": loss_station.detach(),
+                "loss_anom": loss_anom.detach(),
+                "loss_9km_corr": loss_9km_corr.detach(),
+                "loss_mass_raw": loss_mass_raw.detach(),
+                "loss_tv": loss_tv.detach(),
             }
