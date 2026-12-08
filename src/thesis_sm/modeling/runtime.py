@@ -76,6 +76,20 @@ def peak_vram_gb(device: torch.device | None = None) -> float:
     return float(torch.cuda.max_memory_allocated(device) / 1e9)
 
 
+def get_available_ram_gb(default_gb: float = 4.0) -> float:
+    """Return currently available host RAM in GiB from `/proc/meminfo` (or `default_gb` fallback)."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return float(parts[1]) / (1024.0 * 1024.0)
+    except OSError:
+        pass
+    return float(default_gb)
+
+
 def unwrap_model(model: nn.Module) -> nn.Module:
     """Return the underlying nn.Module if wrapped by torch.compile (_orig_mod)."""
     while hasattr(model, "_orig_mod"):
@@ -118,6 +132,9 @@ def maybe_compile_model(
     try:
         if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
             torch._dynamo.config.suppress_errors = True
+        if hasattr(torch, "_inductor") and hasattr(torch._inductor, "config"):
+            # Cap Inductor compile workers so low-RAM / WSL2 hosts don't OOM during first-batch warmup
+            torch._inductor.config.compile_threads = min(4, max(1, os.cpu_count() or 2))
         return torch.compile(model, mode=mode)
     except Exception:
         return model
@@ -155,17 +172,55 @@ class EMA:
         self.shadow: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in raw_sd.items()}
         self.float_keys: list[str] = [k for k, v in self.shadow.items() if v.dtype.is_floating_point]
         self.other_keys: list[str] = [k for k in self.shadow if k not in set(self.float_keys)]
+        self._shadow_floats: list[torch.Tensor] = [self.shadow[k] for k in self.float_keys]
+        self._cached_model_id: int | None = None
+        self._cached_src_floats: list[torch.Tensor] = []
+        self._cached_src_others: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self._bind_model(model)
+
+    def _bind_model(self, model: nn.Module) -> None:
+        raw_mod = unwrap_model(model)
+        mid = id(raw_mod)
+        if self._cached_model_id == mid:
+            return
+        named_all: dict[str, torch.Tensor] = {}
+        for k, p in raw_mod.named_parameters():
+            named_all[k] = p
+        for k, b in raw_mod.named_buffers():
+            named_all[k] = b
+        if all(
+            k in named_all
+            and named_all[k].device == self.shadow[k].device
+            and named_all[k].dtype == self.shadow[k].dtype
+            for k in self.float_keys
+        ) and all(k in named_all for k in self.other_keys):
+            self._cached_src_floats = [named_all[k].detach() for k in self.float_keys]
+            self._cached_src_others = [(self.shadow[k], named_all[k].detach()) for k in self.other_keys]
+            self._cached_model_id = mid
+        else:
+            self._cached_model_id = None
+            self._cached_src_floats = []
+            self._cached_src_others = []
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         self.num_updates += 1
         d = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
-        sd = unwrap_model(model).state_dict()
+        raw_mod = unwrap_model(model)
+        if self._cached_model_id != id(raw_mod):
+            self._bind_model(model)
+        if self._cached_model_id == id(raw_mod):
+            if self._shadow_floats:
+                torch._foreach_mul_(self._shadow_floats, d)
+                torch._foreach_add_(self._shadow_floats, self._cached_src_floats, alpha=1.0 - d)
+            for dst_t, src_t in self._cached_src_others:
+                dst_t.copy_(src_t.to(device=dst_t.device))
+            return
+        sd = raw_mod.state_dict()
         if self.float_keys:
-            shadow_floats = [self.shadow[k] for k in self.float_keys]
             src_floats = [sd[k].detach().to(device=self.shadow[k].device, dtype=self.shadow[k].dtype) for k in self.float_keys]
-            torch._foreach_mul_(shadow_floats, d)
-            torch._foreach_add_(shadow_floats, src_floats, alpha=1.0 - d)
+            torch._foreach_mul_(self._shadow_floats, d)
+            torch._foreach_add_(self._shadow_floats, src_floats, alpha=1.0 - d)
         for k in self.other_keys:
             self.shadow[k].copy_(sd[k].detach().to(device=self.shadow[k].device))
 

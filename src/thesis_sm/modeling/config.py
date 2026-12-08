@@ -341,6 +341,8 @@ class RuntimeConfig:
     use_amp: bool = True
     use_channels_last: bool = True
     use_compile: bool = True
+    patch_buffer_ram_gb: float = 1.6
+    full_grid_cache_ram_gb: float = 2.0
     mlflow_experiment: str = "Thesis_SM_Step4B"
     progress_log_path: Path = Path("/tmp/thesis_sm_progress.log")
 
@@ -348,12 +350,18 @@ class RuntimeConfig:
         self.progress_log_path = Path(self.progress_log_path)
         self.micro_batch_size = int(self.micro_batch_size)
         self.grad_accum_steps = int(self.grad_accum_steps)
+        self.patch_buffer_ram_gb = float(self.patch_buffer_ram_gb)
+        self.full_grid_cache_ram_gb = float(self.full_grid_cache_ram_gb)
         if self.micro_batch_size < 1:
             raise ValueError(f"micro_batch_size must be >= 1, got {self.micro_batch_size}")
         if self.grad_accum_steps < 1:
             raise ValueError(f"grad_accum_steps must be >= 1, got {self.grad_accum_steps}")
         if self.loader_threads < 1 or self.loader_prefetch < 1:
             raise ValueError("loader_threads and loader_prefetch must be >= 1")
+        if self.patch_buffer_ram_gb <= 0.0:
+            raise ValueError(f"patch_buffer_ram_gb must be > 0, got {self.patch_buffer_ram_gb}")
+        if self.full_grid_cache_ram_gb < 0.0:
+            raise ValueError(f"full_grid_cache_ram_gb must be >= 0, got {self.full_grid_cache_ram_gb}")
 
     @property
     def effective_batch_size(self) -> int:
