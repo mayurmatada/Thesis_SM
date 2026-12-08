@@ -209,7 +209,13 @@ def _cmd_train_pixelz_lgbm(args: argparse.Namespace) -> None:
     from thesis_sm.modeling.pixelz_lgbm import run_pixelz_lgbm_baseline
 
     exp_cfg = load_experiment_config(args.config)
-    run_pixelz_lgbm_baseline(exp_cfg, overwrite=args.overwrite, n_jobs=args.n_jobs)
+    extra_ch = tuple(args.extra_channels) if args.extra_channels else ()
+    run_pixelz_lgbm_baseline(
+        exp_cfg,
+        overwrite=args.overwrite,
+        n_jobs=args.n_jobs,
+        extra_feature_channels=extra_ch,
+    )
 
 
 def _cmd_train_v2(args: argparse.Namespace) -> None:
@@ -234,6 +240,11 @@ def _cmd_train_v2(args: argparse.Namespace) -> None:
         exp_cfg.v2.min_r2_9km = float(args.min_r2_9km)
     if args.epochs is not None:
         exp_cfg.v2.epochs = int(args.epochs)
+    if args.extra_channels is not None:
+        exp_cfg.v2.extra_feature_channels = tuple(str(c) for c in args.extra_channels)
+        if exp_cfg.v2.extra_feature_channels and exp_cfg.v2.extra_feature_dir is None:
+            exp_cfg.v2.extra_feature_dir = exp_cfg.data.downscale_dir / "extra_features" / "mrms_precip"
+        exp_cfg.v2.in_channels = 25 + len(exp_cfg.v2.extra_feature_channels)
 
     run_v2_experiment(
         exp_cfg,
@@ -288,6 +299,49 @@ def _cmd_run_local(args: argparse.Namespace) -> None:
     compile_total_ground(cfg, overwrite=ow)
     compile_all(cfg, overwrite=ow)
     verify_compiled_dataset(cfg, check_4b=False)
+
+
+def _cmd_ingest_mrms(args: argparse.Namespace) -> None:
+    from thesis_sm.config import load_config
+    from thesis_sm.data.mrms_precip import ingest_mrms_qpe
+
+    cfg = load_config(args.config)
+    res = ingest_mrms_qpe(
+        cfg,
+        start_year=args.start_year,
+        end_year=args.end_year,
+        workers=args.workers,
+        source_dir=args.source_dir,
+        overwrite=args.overwrite,
+    )
+    print(f"MRMS ingest complete -> {res['out_dir']}", flush=True)
+
+
+def _cmd_build_mrms_features(args: argparse.Namespace) -> None:
+    from thesis_sm.config import load_config
+    from thesis_sm.data.mrms_precip import build_mrms_feature_cache
+
+    cfg = load_config(args.config)
+    build_mrms_feature_cache(cfg, overwrite=args.overwrite)
+
+
+def _cmd_verify_mrms_features(args: argparse.Namespace) -> None:
+    from thesis_sm.config import load_config
+    from thesis_sm.data.mrms_precip import verify_mrms_feature_cache
+
+    cfg = load_config(args.config)
+    verify_mrms_feature_cache(cfg)
+
+
+def _cmd_build_exp01_report(args: argparse.Namespace) -> None:
+    from thesis_sm.eval.diagnostics import build_exp01_ablation_report
+
+    rep = build_exp01_ablation_report(
+        ref_dir=args.ref_dir,
+        exp01_dir=args.exp01_dir,
+        out_dir=args.out_dir,
+    )
+    print(f"EXP-01 report complete ({len(rep['variants'])} variants) -> {args.out_dir or args.exp01_dir}", flush=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -470,6 +524,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_cfg(p_pz_lgbm)
     p_pz_lgbm.add_argument("--overwrite", action="store_true")
     p_pz_lgbm.add_argument("--n-jobs", type=int, default=4)
+    p_pz_lgbm.add_argument("--extra-channels", nargs="+", default=None, help="Optional sidecar channels")
     p_pz_lgbm.set_defaults(func=_cmd_train_pixelz_lgbm)
 
     p_v2 = sub.add_parser(
@@ -489,6 +544,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_v2.add_argument("--lambda-mass-raw", type=float, default=None)
     p_v2.add_argument("--min-r2-9km", type=float, default=None)
     p_v2.add_argument("--tag", type=str, default="", help="Optional suffix for checkpoint/output/MLflow names")
+    p_v2.add_argument("--extra-channels", nargs="+", default=None, help="Override extra sidecar channels")
     p_v2.add_argument("--no-progress", action="store_true")
     p_v2.add_argument("--no-mlflow-ui", action="store_true")
     p_v2.add_argument("--mlflow-port", type=int, default=5000)
@@ -504,6 +560,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_p5.add_argument("--tag", type=str, default="_film_spca", help="Checkpoint suffix tag (default: _film_spca)")
     p_p5.add_argument("--skip-maps", action="store_true", help="Skip exporting 4-regime 1 km diagnostic maps")
     p_p5.set_defaults(func=_cmd_build_phase5_report)
+
+    p_mrms_in = sub.add_parser(
+        "ingest-mrms",
+        help="Ingest NOAA MRMS 1 km QPE (06H, 24H, 72H at 13:00 UTC) into yearly NetCDFs",
+    )
+    add_cfg(p_mrms_in)
+    p_mrms_in.add_argument("--start-year", type=int, default=None)
+    p_mrms_in.add_argument("--end-year", type=int, default=None)
+    p_mrms_in.add_argument("--workers", type=int, default=4)
+    p_mrms_in.add_argument("--source-dir", type=Path, default=None)
+    p_mrms_in.add_argument("--overwrite", action="store_true")
+    p_mrms_in.set_defaults(func=_cmd_ingest_mrms)
+
+    p_mrms_b = sub.add_parser(
+        "build-mrms-features",
+        help="Build zero-overwrite MRMS 1 km fp16 sidecar cache and fold-strict scalers",
+    )
+    add_cfg(p_mrms_b)
+    p_mrms_b.add_argument("--overwrite", action="store_true")
+    p_mrms_b.set_defaults(func=_cmd_build_mrms_features)
+
+    p_mrms_v = sub.add_parser(
+        "verify-mrms-features",
+        help="Verify MRMS 1 km sidecar cache, fold-strict scalers, and Daymet correlation",
+    )
+    add_cfg(p_mrms_v)
+    p_mrms_v.set_defaults(func=_cmd_verify_mrms_features)
+
+    p_e01 = sub.add_parser(
+        "build-exp01-report",
+        help="Compare EXP-01 variants against EXP-00 v2 cv5_film_spca_sfam reference",
+    )
+    add_cfg(p_e01)
+    p_e01.add_argument(
+        "--ref-dir",
+        type=Path,
+        default=Path("Outputs/Step4B/exp00_v2/local_unet/cv5_film_spca_sfam"),
+    )
+    p_e01.add_argument("--exp01-dir", type=Path, default=Path("Outputs/Step4B/exp01"))
+    p_e01.add_argument("--out-dir", type=Path, default=None)
+    p_e01.set_defaults(func=_cmd_build_exp01_report)
 
     return parser
 

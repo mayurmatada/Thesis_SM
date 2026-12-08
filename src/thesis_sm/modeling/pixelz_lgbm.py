@@ -60,6 +60,8 @@ def _extract_station_pixel_series(
     df_obs: pd.DataFrame,
     clim: dict[str, Any],
     log_path: Path,
+    extra_feature_dir: Path | None = None,
+    extra_feature_channels: tuple[str, ...] = (),
 ) -> tuple[np.ndarray, np.ndarray, list[str], list[str], pd.DataFrame]:
     """Extract 1-day (25f) and 14-day causal (50f) zero-fingerprint feature matrices at station pixels."""
     with (compiled_dir / "metadata.json").open("r", encoding="utf-8") as f:
@@ -137,6 +139,36 @@ def _extract_station_pixel_series(
             val = raw
         feats_1d.append(val[t_arr, p_arr].astype(np.float32))
         names_1d.append(cname)
+
+    if extra_feature_channels:
+        if extra_feature_dir is None:
+            raise ValueError("extra_feature_dir must be set when extra_feature_channels is non-empty")
+        meta_cand = extra_feature_dir / "mrms_meta.json"
+        if not meta_cand.exists():
+            meta_cand = extra_feature_dir / "meta.json"
+        with meta_cand.open("r", encoding="utf-8") as f:
+            extra_meta = json.load(f)
+        extra_all = list(extra_meta["channel_names"])
+        extra_log1p = set(extra_meta.get("log1p_channels", []))
+        dat_name = str(extra_meta.get("dat_file", "mrms_precip_1km.dat"))
+        extra_mm = np.memmap(
+            extra_feature_dir / dat_name,
+            dtype=np.float16,
+            mode="r",
+            shape=(n_days, len(extra_all), h, w),
+        )
+        try:
+            for cname in extra_feature_channels:
+                e_idx = extra_all.index(cname)
+                raw_st = np.asarray(extra_mm[t_arr, e_idx, rr[p_arr], cc[p_arr]], dtype=np.float32)
+                if cname in extra_log1p:
+                    raw_st = np.where(np.isfinite(raw_st), np.log1p(np.clip(raw_st, 0.0, None)), 0.0)
+                else:
+                    raw_st = np.nan_to_num(raw_st, nan=0.0)
+                feats_1d.append(raw_st.astype(np.float32))
+                names_1d.append(cname)
+        finally:
+            del extra_mm
 
     # Causal 14-day features
     feats_14d: list[np.ndarray] = list(feats_1d)
@@ -218,9 +250,13 @@ def run_pixelz_lgbm_baseline(
     exp_cfg: ExperimentConfig,
     overwrite: bool = False,
     n_jobs: int = 4,
+    extra_feature_dir: str | Path | None = None,
+    extra_feature_channels: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Train and evaluate 1-day and 14-day causal Pixel-Z LightGBM baselines across 5-fold spatial CV."""
-    bdir = exp_cfg.data.baselines_dir
+    eff_extra_dir = Path(extra_feature_dir) if extra_feature_dir is not None else exp_cfg.v2.extra_feature_dir
+    eff_extra_ch = tuple(extra_feature_channels) if extra_feature_channels else exp_cfg.v2.extra_feature_channels
+    bdir = exp_cfg.data.outputs_dir / "pixelz_lgbm" if eff_extra_ch else exp_cfg.data.baselines_dir
     bdir.mkdir(parents=True, exist_ok=True)
     m1_path = bdir / "pixelz_lgbm_1d_5fold_metrics.json"
     p1_path = bdir / "pixelz_lgbm_1d_station_preds.parquet"
@@ -247,6 +283,8 @@ def run_pixelz_lgbm_baseline(
         df_obs,
         clim,
         log_path=exp_cfg.runtime.progress_log_path,
+        extra_feature_dir=eff_extra_dir,
+        extra_feature_channels=eff_extra_ch,
     )
 
     results: dict[str, Any] = {}
