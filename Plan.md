@@ -6,7 +6,10 @@ This document defines the Step 4B downscaling design contract and candidate expe
 * **Gate A (`downscale` v2 data contract) is COMPLETE and verified:** `3,929` daily frames (`2015-03-31`–`2025-12-31`), `167 × 278` `EPSG:32614` grid, verified SMAP `13:30 UTC` (`[12:00, 15:00]` UTC `window_mean`) alignment, `135,771` clean station-days (`126,623` pixel-days) excluding dead `ARM:Tyro`, dead `SOILSCAPE` nodes, `PBO_H2O`, and `COSMOS`, plus unsupervised per-pixel climatology (`pixel_clim_stats.npz`).
 * **Legacy `EXP-00 v1` (two-stage Stage 1 LGBM proxy + 30-band full-grid U-Net) is AUDITED & SUPERSEDED:** Stage 1 `delta_lgbm` learned static POLARIS county-border seam noise (`0.0929 -> 0.0946` 5-fold `ubRMSE`) and all Stage 2 variants stalled on Fold 1 (`ubRMSE = 0.0813–0.0876`, `R = 0.61–0.64`) due to static fingerprinting, global `sm_surface` soil-bias confounding, and strict `r2_9km >= 0.95` enforcement. Legacy v1 artifacts remain untouched under `Outputs/Step4B/exp00/` and `Checkpoints/Step4B/exp00/`.
 * **`EXP-00 v2` (End-to-End `Pixel-Z` Downscaling) is IMPLEMENTED, VERIFIED (`113/113` tests), and LOCKED as Champion (`cv5_film_spca_sfam`):** 5-fold pooled `ubRMSE = 0.0683`, `RMSE = 0.0685`, `Bias = +0.0052`, `R = 0.7690`, `R² = +0.5839`, `StMed R² = 0.7121` (`~349.3s` / `5.8 min` per fold on RTX 3050 A).
+* **`EXP-01` (NOAA MRMS 1 km QPE `06H`/`24H`/`72H`) is IMPLEMENTED and FAILED Promotion Gate:** `mrms_all/cv5` achieved 5-fold `ubRMSE = 0.0679` (`ΔubRMSE = +0.0005` vs `EXP-00 v2`, `R² = +0.5889`, improved `3/5` folds, below the `0.0015` / `4/5` gate).
 * **`EXP-02` (`local_res_attn_unet_tcn`, 14-day `hydro_core` dual-fusion causal TCN) is IMPLEMENTED (`133/133` tests) and TERMINATED EARLY after Fold 0:** Fold 0 (`n = 18,206`) yielded `cal_ubRMSE = 0.0761` vs. `0.0762` for `cv5_film_spca_sfam` (`ΔubRMSE = +0.0001`, far below the `0.0015` promotion gate) at **`4.32×` the runtime** (`1,510.5s` / `25.2 min` vs. `349.3s`). `EXP-00 v2` (`cv5_film_spca_sfam`) remains the locked champion.
+* **`EXP-03` (Spatial Transformer at the U-Net Bottleneck) is ABANDONED:** Post-`EXP-02` error anatomy diagnostics ([`09_error_anatomy_and_bottlenecks.ipynb`](./notebooks/visualization/09_error_anatomy_and_bottlenecks.ipynb)) proved that `85.7%` of temporal residual variance is strictly local (`1 km`), with pairwise residual correlation dropping to `r = 0.10–0.15` at `30–120 km`.
+* **Revised Plan of Action (`EXP-04`–`EXP-09`) is DOCUMENTED (Section 8):** Targets the true `EXP-00 v2` bottlenecks (`41.1%` between-station static bias, `StaticFiLM -> head_norm` neutralization, extreme tail compression, and the 30-band information ceiling) under a **strictly satellite/weather-only inference contract (zero ground soil moisture stations as model inputs)** and strict NLCD urban masking for any spatial expansion.
 
 The objective, domain, ground-truth rules, and validation constraints below serve as the shared experimental contract. All architecture comparisons must use identical target definitions, dates, masks, folds, and metrics unless an experiment explicitly tests an input change.
 
@@ -225,19 +228,64 @@ Implement one reference training/evaluation path and make architecture variants 
 
 *Takeaway:* The existing day-`t` engineered lag/API/VPD/LST + `Pixel-Z` features already capture virtually all multi-day surface soil-moisture memory on this dataset; adding a 14-day 3D-TCN sequence branch does not justify >4× training cost.
 
-### EXP-03 — Spatial Transformer at the U-Net Bottleneck (builds on locked `EXP-00 v2` champion)
+### EXP-03 — Spatial Transformer at the U-Net Bottleneck (ABANDONED)
 
-**Question:** Does adding compact 2D spatial self-attention at the `LocalResAttnUNet` bottleneck capture broader mesoscale/watershed spatial context beyond the purely local convolutional bottleneck without sacrificing the fast `L=1` training speed?
-
-**Architecture:** Build directly on the locked winning model **`EXP-00 v2` (`cv5_film_spca_sfam`)** — exact same `L=1` 25-band `Pixel-Z`/forcing inputs, `LocalResAttnUNet` (`[32, 64]`), `Static-FiLM`, `SPCA(sensor_family)`, porosity-bounded head, loss, folds, and fast in-RAM patch buffer (`~5.8 min/fold`). Tokenize only the downsampled bottleneck feature map (`H/4 × W/4`) and add 1–2 compact pre-normalized Transformer encoder blocks (e.g., 4 attention heads) with 2D positional encoding and a zero-initialized residual projection before decoding. Do not tokenize all `167 × 278` input pixels for global attention.
-
-**Comparison rule:** Compare directly against the locked **`EXP-00 v2` (`cv5_film_spca_sfam`)** champion (and optionally a parameter-matched convolutional bottleneck control) on the exact same folds and locked promotion gate (`ΔubRMSE >= 0.0015` on `>= 4/5` folds, no `|Bias|`, `R²_9km`, or per-network regression, and bounded runtime/VRAM on the 4 GB RTX 3050 A).
+**Status: ABANDONED** (never implemented). Post-`EXP-02` error anatomy diagnostics ([`09_error_anatomy_and_bottlenecks.ipynb`](./notebooks/visualization/09_error_anatomy_and_bottlenecks.ipynb)) showed that **85.7% of within-station temporal residual variance is strictly local (`1 km`)**: pairwise station temporal residual correlation drops to `r = 0.15` at `30–50 km` and `r = 0.10` at `80–120 km`, and explicit 5-fold residual kriging across training stations only moved `ubRMSE` from `0.0683` to `0.0674` (`-0.0009`). Adding global/mesoscale spatial self-attention on the same 25-band input stack would therefore yield another `< 0.001` dead end.
 
 ### EXP-03T — Bottleneck Temporal Transformer (deferred / optional)
 
 **Status:** **Deferred** because `EXP-02` showed 14-day daily sequences added `4.32×` runtime for `ΔubRMSE = +0.0001` over `EXP-00 v2`. If revisited later, it must build directly on **`EXP-00 v2` (`cv5_film_spca_sfam`)** using bottleneck-only (`H/4 × W/4`) sequence pooling to avoid 1 km 3D-tensor overhead, and be benchmarked directly against `EXP-00 v2`.
 
-
-
-
 ---
+
+## 8. Post-`EXP-02` Error Anatomy Diagnosis & Revised Plan of Action (`EXP-04` – `EXP-09`)
+
+Full diagnostic figures and tables are saved in [`notebooks/visualization/09_error_anatomy_and_bottlenecks.ipynb`](./notebooks/visualization/09_error_anatomy_and_bottlenecks.ipynb).
+
+### 8.1 Root-Cause Error Audit Summary
+
+1. **Exact MSE Variance Decomposition (`EXP-00 v2`, `cv5_film_spca_sfam`, $n = 135{,}771$, `ubRMSE = 0.0683`, `R² = +0.5839`):**
+   $$\text{MSE}\;(0.0685^2) = \underbrace{0.0052^2\;(0.6\%)}_{\text{Global Bias}} + \underbrace{0.0439^2\;(\mathbf{41.1\%})}_{\text{Between-Station Static Bias}} + \underbrace{0.0200^2\;(\mathbf{8.6\%})}_{\text{Amplitude Mismatch}} + \underbrace{0.0483^2\;(\mathbf{49.7\%})}_{\text{Within-Station Temporal Pattern}}$$
+   * **Oracle ceilings:** Solving between-station static bias alone yields `ubRMSE = 0.0523` (`R² = 0.7572`); solving both static bias and amplitude mismatch yields `ubRMSE = 0.0483` (`R² = 0.7928`).
+   * **Concentrated station error:** The worst 15 stations account for **52.3% of total squared error**, driven primarily by static mean offsets even where temporal correlation is already strong ($R = 0.82\text{–}0.89$, e.g., `Mesonet:CHER` `bias = +0.111, R = 0.819`; `ARM:Ringwood` `mean_obs = 0.086, bias = +0.107, R = 0.815`; `ARM:Tryon` `bias = -0.089, R = 0.884`; `Mesonet:PAWN` `bias = -0.083, R = 0.861`; `ARM:Byron` `bias = -0.079`).
+   * **`SOILSCAPE` single-pixel spread:** All 16 `SOILSCAPE` nodes fall inside a single 1 km cell (`row=149, col=16`), yet their `mean_obs` spans `0.101` to `0.346` (`BetweenBias_std = 0.0779`, 100% in Fold 0). Cell-averaging alone shifts `EXP-00 v2` `ubRMSE` from `0.0683` to `0.0667` (`R² = 0.6050`), though the primary benchmark remains locked to `n = 135,771` for parity.
+2. **Temporal Residual Persistence & Spatial Locality (Why `EXP-01`, `EXP-02`, and `EXP-03` Stall):**
+   * Within-station temporal residuals $e'_{i,t}$ exhibit multi-week persistence: **`r(1d) = +0.844`**, `r(3d) = +0.669`, **`r(7d) = +0.475`**, **`r(14d) = +0.328`**, **`r(30d) = +0.205`**. Daily precipitation timing (`EXP-01`) and 14-day local convolutions (`EXP-02`) do not fix multi-week water-balance drift.
+   * **`85.7%` of temporal residual variance is strictly local (`1 km`)**: pairwise residual correlation drops to `r = 0.15` at `30–50 km` and `r = 0.10` at `80–120 km`.
+   * **Seasonal winter-wheat phenology spike:** April is the worst month (`ubRMSE = 0.0767`, `R = 0.673`), followed by March (`0.0718`) and May (`0.0700`), compared to October (`0.0635`, `R = 0.819`), with a summer dry-down wet bias in July (`+0.0164`).
+3. **Verified Code, Loss & Normalization Bottlenecks in `EXP-00 v2`:**
+   * **`StaticFiLM` neutralization bug:** In [`src/thesis_sm/models/local_unet.py#L389-L393`](./src/thesis_sm/models/local_unet.py#L389-L393), `self.static_film(feat, x_static)` (already bounded to `±15%` with `0.15` noise and `0.30` dropout) is immediately passed into `self.head_norm(feat)` (`PixelGroupNorm`), which normalizes away channel-group shifts and scaling before `head_conv`.
+   * **Extreme tail compression:** Sigmoid saturation + `Huber(delta=0.04)` compresses dynamic range (`mean std_pred / std_obs = 0.933` vs. `0.988` for LGBM), causing `+0.067` bias on dry extremes (`obs <= 0.12`, `+0.035` within-station) and `-0.079` bias on wet extremes (`obs > 0.42`, `-0.040` within-station).
+   * **`Pixel-Z` regional dryness erasure & U-Net/LGBM complementarity:** `Pixel-Z` removes `cm_sm_surface` (e.g., `CHER` has `cm_sm_surface = 0.13`, yet `Pixel-Z` + POLARIS predicts `0.28`). Meanwhile, `Pixel-Z LGBM 14d` beats `EXP-00 v2` on Folds 0, 2, and 4 and wins temporal `ubRMSE` at `41/62` stations (`WithinTemp = 0.0518` vs `0.0523`); a simple 50/50 blend of `EXP-00 v2` + `Pixel-Z LGBM 14d` immediately lowers 5-fold `ubRMSE` from `0.0683` to `0.0656` (`R²: 0.5839 -> 0.6175`, or `0.0653` / `R² = 0.6217` with `3d..90d` EWM features).
+4. **Hard Information & Spatial Sample Ceilings:**
+   * With ~36 independent training station pixels per fold and zero 1 km microwave/SWIR moisture observations, zero root-zone/ET fluxes, zero crop/land-cover maps, and zero subsurface soil hydraulics / `HAND`, existing 30-band features hit a hard information ceiling.
+   * **Locked User Constraints:** (a) **No ground soil moisture stations as model inputs at inference time** (remote-sensing and gridded weather/reanalysis inputs only); (b) new GEE data sources are approved; (c) any geographic training expansion must **strictly mask urban/impervious areas** (e.g., via NLCD).
+
+### 8.2 Revised Experiment Roadmap (Priority-Ordered, Design Only)
+
+#### Tier 1 — Immediate Wins on Existing 30-Band Data (Target: `ubRMSE ~0.061–0.064`, `R² ~0.63–0.66`)
+
+* **`EXP-04` — `PostNorm-DualFiLM` + Extreme-Preserving KGE/Tail Loss + Low-Rank Climate/Soil Prior:**
+  * Move `StaticFiLM` **after** `head_norm` and split it into explicit **mean-offset** and **amplitude-scale** modulation heads.
+  * Add a heavily regularized, low-rank (4–5 parameter) linear/pedotransfer prior on `[cm_sm_surface, cm_API_30d, sand_0_5, clay_0_5, twi_1km]` so regional aridity (`CHER`) is preserved without station fingerprinting.
+  * Replace `Huber(0.04)` + saturating `sigmoid` with a **Kling-Gupta Efficiency (KGE) / variance-preserving MSE** + tail-weighted loss (`obs < 0.15` and `obs > 0.38`) and temperature-scaled/linear-clamped porosity head.
+* **`EXP-05` — Hybrid GBDT + Local U-Net Residual Stacker with `3d..90d` Multi-Scale Memory (`SPCA-v2`):**
+  * Exploit the proven `0.0683 -> 0.0653` (`+0.038 R²`) complementarity between tree models (`WithinTemp`, sharp regime splits, un-compressed tails) and `LocalResAttnUNet` (`Between`, 9 km consistency, spatial smoothness) by training the U-Net to predict the spatially regularized residual on top of a leak-free fold-OOF GBDT baseline enriched with `3d..90d` EWM memory and `SPCA-v2`.
+
+#### Tier 2 — Breaking the 30-Band Information Ceiling via New GEE Data (Target: `ubRMSE ~0.052–0.058`, `R² ~0.68–0.74`)
+
+* **`EXP-06` — Physics-Complete Water-Balance + MODIS SWIR/OPTRAM + Hydraulics/`HAND`/Crop Stack:**
+  * **MODIS `MCD43A4` SWIR Bands 6 & 7 (500 m → 1 km daily):** Derive **OPTRAM STR** (`(1 − R_swir)² / (2 R_swir)`) and **NDMI/NMDI** for direct daily 1 km optical water absorption.
+  * **SMAP L4 & ERA5-Land Water-Balance Fluxes (~10 km):** Add `SMAP L4` `sm_rootzone`, `sm_profile`, `land_evapotranspiration_flux`, `soil_temp_layer1`, latent/sensible heat fluxes, and `LAI`, plus `ERA5-Land` `swvl1/swvl2`, `wind_10m`, and `total_evaporation` to directly target 7–30 day drift (`r_lag14 = 0.33`).
+  * **One-Time 30 m → 1 km Static Hydraulics, `HAND` & Land Cover:** Add `POLARIS` `om_mean`, `theta_s`, `theta_r`, `alpha`, `n`, and subsurface `clay_5_15`/`clay_15_30`; `MERIT Hydro HAND` (Height Above Nearest Drainage) to separate upland sand (`Ringwood`) from alluvial bottomland (`Byron`); and `USDA CDL` / `NLCD` crop/land-cover fractions (winter wheat, row crops, pasture, forest, plus urban/impervious mask) to target the March–May phenology error spike (`April ubRMSE = 0.0767`).
+* **`EXP-07` — Sentinel-1 C-Band SAR Fusion (`COPERNICUS/S1_GRD`) with Irregular-Time Kalman-Gated U-Net:**
+  * Ingest `Sentinel-1` `VV`, `VH`, `VH/VV` Radar Vegetation Index, and orbit-normalized backscatter anomalies / Soil Moisture Index (`10 m → 1 km`) to provide all-weather, cloud-penetrating 0–5 cm dielectric observations (critical because ~50% of days have cloud-imputed MODIS LST).
+  * Fuse irregular 6–12 day SAR revisits using a **Continuous-Time Assimilation / Kalman-Gated U-Net** conditioned on `(latest S1_VV_anom, S1_VH_VV, days_since_S1)`.
+
+#### Tier 3 — Differentiable Physics & Spatial Generalization
+
+* **`EXP-08` — Differentiable 2-Layer Hydrological Water-Balance Layer (`δHydro-SM`):**
+  * Embed a differentiable 2-layer water-balance model (5 cm surface + 100 cm rootzone driven by Daymet/MRMS `P`, VPD/srad/wind/NDVI `ET`, van Genuchten drainage, and a learnable Kalman update nudging toward SMAP L4 + Sentinel-1), with a compact neural pedotransfer net predicting bounded hydraulic parameters from POLARIS/`HAND`/CDL.
+* **`EXP-09` — Self-Supervised Multi-Sensor Pretraining & Optional Rural-Only Multi-Region Expansion:**
+  * Pretrain the 1 km backbone across all `46,426` unlabeled Northern Oklahoma pixels × `3,929` days via cross-modal masked reconstruction (`Sentinel-1` backscatter + `OPTRAM` SWIR + 9 km SMAP mass balance), then fine-tune only a low-capacity physical head + `SPCA`.
+  * Optionally expand training data to rural stations across the rest of the Oklahoma Mesonet (~120 stations) / neighboring USCRN/SCAN sites while **strictly masking urban/impervious pixels via NLCD** and keeping the Northern Oklahoma 5-fold CV as the locked evaluation benchmark.
