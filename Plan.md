@@ -5,7 +5,8 @@
 This document defines the Step 4B downscaling design contract and candidate experiment roadmap. **Current status:**
 * **Gate A (`downscale` v2 data contract) is COMPLETE and verified:** `3,929` daily frames (`2015-03-31`–`2025-12-31`), `167 × 278` `EPSG:32614` grid, verified SMAP `13:30 UTC` (`[12:00, 15:00]` UTC `window_mean`) alignment, `135,771` clean station-days (`126,623` pixel-days) excluding dead `ARM:Tyro`, dead `SOILSCAPE` nodes, `PBO_H2O`, and `COSMOS`, plus unsupervised per-pixel climatology (`pixel_clim_stats.npz`).
 * **Legacy `EXP-00 v1` (two-stage Stage 1 LGBM proxy + 30-band full-grid U-Net) is AUDITED & SUPERSEDED:** Stage 1 `delta_lgbm` learned static POLARIS county-border seam noise (`0.0929 -> 0.0946` 5-fold `ubRMSE`) and all Stage 2 variants stalled on Fold 1 (`ubRMSE = 0.0813–0.0876`, `R = 0.61–0.64`) due to static fingerprinting, global `sm_surface` soil-bias confounding, and strict `r2_9km >= 0.95` enforcement. Legacy v1 artifacts remain untouched under `Outputs/Step4B/exp00/` and `Checkpoints/Step4B/exp00/`.
-* **`EXP-00 v2` (End-to-End `Pixel-Z` Downscaling) is IMPLEMENTED, VERIFIED (`113/113` tests), and SCREENED on Fold 0 (`inner_val` Fold 1):** `S1` (`local_res_attn_unet`), `S2` (`hydro_st_net`, 14-day causal TCN), `S3` (`+SPCA` reaching `cal_ubRMSE = 0.0600`, `cal_R = 0.8192`, `cal_StMed R² = 0.7183`), `S4` (`+Static-FiLM` reaching `ubRMSE = 0.0658`, `R = 0.7777`, `StMed R² = 0.7112`), and `S5` (strict 9 km Pareto) all beat raw SMAP (`0.0833`) and `Pixel-Z` LightGBM (`0.0720–0.0732`) with zero porosity violations and zero bullseyes/seams. **Immediate next step:** run combined `Static-FiLM + SPCA` (`S6` on Fold 0, then 5-fold `--mode cv5`).
+* **`EXP-00 v2` (End-to-End `Pixel-Z` Downscaling) is IMPLEMENTED, VERIFIED (`113/113` tests), and LOCKED as Champion (`cv5_film_spca_sfam`):** 5-fold pooled `ubRMSE = 0.0683`, `RMSE = 0.0685`, `Bias = +0.0052`, `R = 0.7690`, `R² = +0.5839`, `StMed R² = 0.7121` (`~349.3s` / `5.8 min` per fold on RTX 3050 A).
+* **`EXP-02` (`local_res_attn_unet_tcn`, 14-day `hydro_core` dual-fusion causal TCN) is IMPLEMENTED (`133/133` tests) and TERMINATED EARLY after Fold 0:** Fold 0 (`n = 18,206`) yielded `cal_ubRMSE = 0.0761` vs. `0.0762` for `cv5_film_spca_sfam` (`ΔubRMSE = +0.0001`, far below the `0.0015` promotion gate) at **`4.32×` the runtime** (`1,510.5s` / `25.2 min` vs. `349.3s`). `EXP-00 v2` (`cv5_film_spca_sfam`) remains the locked champion.
 
 The objective, domain, ground-truth rules, and validation constraints below serve as the shared experimental contract. All architecture comparisons must use identical target definitions, dates, masks, folds, and metrics unless an experiment explicitly tests an input change.
 
@@ -215,17 +216,26 @@ Implement one reference training/evaluation path and make architecture variants 
 
 **Ablations:** (a) existing engineered features only (EXP-00); (b) preceding SMAP sequence only; (c) daily weather/LST sequence only; (d) both sequences; (e) add EXP-01 rainfall windows. Do not start with the full combination if the single-source tests show no benefit.
 
-### EXP-03 — Temporal Transformer Branch (medium priority)
+**Outcome (Terminated Early after Fold 0):** Implemented `LocalResAttnUNetTCN` (`local_res_attn_unet_tcn`, `309,646` params) using 14-day daily `hydro_core` sequences (`v2_raw_fp16.dat`, `dual` zero-initialized fusion) on top of the locked `cv5_film_spca_sfam` champion, and evaluated Outer Fold 0 (`n = 18,206`). Training was terminated after Fold 0 because the 14-day TCN branch delivered virtually no accuracy gain over the `L=1` champion while increasing wall-clock runtime by **`4.32×`** on the RTX 3050 A ([`exp02_ablation_report.md`](./Outputs/Step4B/exp02/exp02_ablation_report.md)):
 
-**Question:** Does temporal attention capture useful long/short lag interactions beyond the smaller convolutional branch?
+| Variant (Outer Fold 0, `n=18,206`) | `cal_ubRMSE` | `RMSE` | `Bias` | `R` | `R²` | `StMed R²` | `R²_9km` | Wall Time |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `EXP-00 v2` (`cv5_film_spca_sfam`, `L=1`) | `0.0762` | `0.0762` | `-0.0003` | `0.7347` | `+0.5266` | `0.7454` | `+0.7710` | `349.3s` (`5.8 min`) |
+| `EXP-02` (`tcn_14d_hydro_core`, `L=14`) | `0.0761` | `0.0762` | `-0.0022` | `0.7337` | `+0.5269` | `0.7453` | `+0.7777` | `1,510.5s` (`25.2 min`) |
 
-**Architecture:** Reuse EXP-02's exact input tensors, cutoff rules, missingness masks, spatial U-Net, loss, folds, and output head. Replace only the temporal convolution with a compact pre-normalized Transformer encoder operating over time at each U-Net bottleneck location. Start with a small configuration (for example 2 encoder blocks and 4 attention heads); use learned/encoded relative time offsets and a causal attention mask. Avoid global attention over all `167 × 278` pixels. Cache or recompute sequence features with a bounded spatial tile/batch size.
+*Takeaway:* The existing day-`t` engineered lag/API/VPD/LST + `Pixel-Z` features already capture virtually all multi-day surface soil-moisture memory on this dataset; adding a 14-day 3D-TCN sequence branch does not justify >4× training cost.
 
-**Comparison rule:** First compare to EXP-02 with matched data and similar parameter count. Only test larger width/depth if the compact version consistently beats EXP-00 and EXP-02 on held-out stations. Report parameter count, memory, runtime, and fold variance; a lower training loss alone is not evidence for the transformer.
+### EXP-03 — Spatial Transformer at the U-Net Bottleneck (builds on locked `EXP-00 v2` champion)
 
-### EXP-03S — Spatial Transformer at the U-Net Bottleneck (optional)
+**Question:** Does adding compact 2D spatial self-attention at the `LocalResAttnUNet` bottleneck capture broader mesoscale/watershed spatial context beyond the purely local convolutional bottleneck without sacrificing the fast `L=1` training speed?
 
-This isolates spatial self-attention from temporal sequence learning. Keep the 30-band inputs and U-Net encoder/decoder; tokenize only the downsampled bottleneck feature map and add one or two compact Transformer blocks with 2D positional information before decoding. Do not tokenize all `167 × 278` input pixels for global attention. Compare against EXP-00 with a parameter-matched convolutional bottleneck block, identical loss and folds. Promote this variant only if it improves held-out spatial-block results without erasing fine-scale texture or worsening runtime substantially.
+**Architecture:** Build directly on the locked winning model **`EXP-00 v2` (`cv5_film_spca_sfam`)** — exact same `L=1` 25-band `Pixel-Z`/forcing inputs, `LocalResAttnUNet` (`[32, 64]`), `Static-FiLM`, `SPCA(sensor_family)`, porosity-bounded head, loss, folds, and fast in-RAM patch buffer (`~5.8 min/fold`). Tokenize only the downsampled bottleneck feature map (`H/4 × W/4`) and add 1–2 compact pre-normalized Transformer encoder blocks (e.g., 4 attention heads) with 2D positional encoding and a zero-initialized residual projection before decoding. Do not tokenize all `167 × 278` input pixels for global attention.
+
+**Comparison rule:** Compare directly against the locked **`EXP-00 v2` (`cv5_film_spca_sfam`)** champion (and optionally a parameter-matched convolutional bottleneck control) on the exact same folds and locked promotion gate (`ΔubRMSE >= 0.0015` on `>= 4/5` folds, no `|Bias|`, `R²_9km`, or per-network regression, and bounded runtime/VRAM on the 4 GB RTX 3050 A).
+
+### EXP-03T — Bottleneck Temporal Transformer (deferred / optional)
+
+**Status:** **Deferred** because `EXP-02` showed 14-day daily sequences added `4.32×` runtime for `ΔubRMSE = +0.0001` over `EXP-00 v2`. If revisited later, it must build directly on **`EXP-00 v2` (`cv5_film_spca_sfam`)** using bottleneck-only (`H/4 × W/4`) sequence pooling to avoid 1 km 3D-tensor overhead, and be benchmarked directly against `EXP-00 v2`.
 
 
 

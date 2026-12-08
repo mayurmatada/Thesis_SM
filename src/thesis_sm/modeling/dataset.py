@@ -1355,6 +1355,7 @@ class PixelZTemporalDataset:
         max_days: int | None = None,
         margin: int = 2,
         drop_last: bool = True,
+        pin_memory: bool = False,
     ) -> Iterator[dict[str, torch.Tensor]]:
         """Yield raw `(B, L, C_raw, P, P)` training patches buffered from sequential temporal slabs."""
         if len(self.active_days) == 0:
@@ -1434,84 +1435,128 @@ class PixelZTemporalDataset:
         if not slab_plans:
             return
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            plan_iter = iter(slab_plans)
-            first_plan = next(plan_iter)
-            next_fut = pool.submit(_load_slab, first_plan)
+        raw_dtype = np.float16 if self.use_fp16_cache else np.float32
+        out_q: queue.Queue[dict[str, torch.Tensor] | BaseException | None] = queue.Queue(maxsize=4)
+        stop_ev = threading.Event()
+
+        def _put_item(item: dict[str, torch.Tensor] | BaseException | None) -> bool:
+            while not stop_ev.is_set():
+                try:
+                    out_q.put(item, timeout=0.05)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def _producer() -> None:
             try:
-                cur_plan = first_plan
-                while next_fut is not None:
-                    raw_slab = next_fut.result()
-                    nxt_plan = next(plan_iter, None)
-                    next_fut = pool.submit(_load_slab, nxt_plan) if nxt_plan is not None else None
-                    read_start, _, _, _, day_map, items = cur_plan
-
-                    for b0 in range(0, len(items), bs):
-                        chunk = items[b0 : b0 + bs]
-                        if drop_last and len(chunk) < bs:
-                            continue
-                        cur_b = len(chunk)
-                        raw_b = np.empty((cur_b, self.seq_len, self.n_raw, p, p), dtype=np.float32)
-                        y_all_b = np.empty((cur_b, 1, p, p), dtype=np.float32)
-                        m_all_b = np.empty((cur_b, 1, p, p), dtype=bool)
-                        y_d_b = np.empty((cur_b, 1, p, p), dtype=np.float32)
-                        m_d_b = np.empty((cur_b, 1, p, p), dtype=bool)
-                        y_m_b = np.empty((cur_b, 1, p, p), dtype=np.float32)
-                        m_m_b = np.empty((cur_b, 1, p, p), dtype=bool)
-                        y_sl_b = np.empty((cur_b, self.max_slots, p, p), dtype=np.float32)
-                        m_sl_b = np.empty((cur_b, self.max_slots, p, p), dtype=bool)
-                        p_sl_b = np.empty((cur_b, self.max_slots, p, p), dtype=np.uint8)
-                        r0_arr = np.empty(cur_b, dtype=np.int64)
-                        c0_arr = np.empty(cur_b, dtype=np.int64)
-                        t_arr = np.empty(cur_b, dtype=np.int64)
-
-                        for i, (t, r0, c0) in enumerate(chunk):
-                            if day_map is not None:
-                                t_start = day_map[t]
-                                t_end = t_start + 1
-                            else:
-                                t_end = t - read_start + 1
-                                t_start = t_end - self.seq_len
-                            raw_b[i] = raw_slab[t_start:t_end, :, r0 : r0 + p, c0 : c0 + p]
-                            ya, ma, yd, md, ym, mm = self._build_day_targets(t, r0=r0, c0=c0, ph=p, pw=p)
-                            y_all_b[i] = ya
-                            m_all_b[i] = ma
-                            y_d_b[i] = yd
-                            m_d_b[i] = md
-                            y_m_b[i] = ym
-                            m_m_b[i] = mm
-                            ysl, msl, psl = self._build_day_slot_targets(t, r0=r0, c0=c0, ph=p, pw=p)
-                            y_sl_b[i] = ysl
-                            m_sl_b[i] = msl
-                            p_sl_b[i] = psl
-                            r0_arr[i] = r0
-                            c0_arr[i] = c0
-                            t_arr[i] = t
-
-                        yield {
-                            "day_idx": torch.from_numpy(t_arr),
-                            "r0": torch.from_numpy(r0_arr),
-                            "c0": torch.from_numpy(c0_arr),
-                            "raw_seq": torch.from_numpy(raw_b),
-                            "y_all": torch.from_numpy(y_all_b),
-                            "mask_all": torch.from_numpy(m_all_b),
-                            "y_diel": torch.from_numpy(y_d_b),
-                            "mask_diel": torch.from_numpy(m_d_b),
-                            "y_mat": torch.from_numpy(y_m_b),
-                            "mask_mat": torch.from_numpy(m_m_b),
-                            "y_slots": torch.from_numpy(y_sl_b),
-                            "mask_slots": torch.from_numpy(m_sl_b),
-                            "prof_slots": torch.from_numpy(p_sl_b),
-                        }
-                    del raw_slab
-                    if nxt_plan is not None:
-                        cur_plan = nxt_plan
-            finally:
-                if next_fut is not None:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    plan_iter = iter(slab_plans)
+                    first_plan = next(plan_iter)
+                    next_fut = pool.submit(_load_slab, first_plan)
                     try:
-                        next_fut.result()
-                    except Exception:
-                        pass
+                        cur_plan = first_plan
+                        while next_fut is not None and not stop_ev.is_set():
+                            raw_slab = next_fut.result()
+                            nxt_plan = next(plan_iter, None)
+                            next_fut = pool.submit(_load_slab, nxt_plan) if (nxt_plan is not None and not stop_ev.is_set()) else None
+                            read_start, _, _, _, day_map, items = cur_plan
+
+                            for b0 in range(0, len(items), bs):
+                                if stop_ev.is_set():
+                                    break
+                                chunk = items[b0 : b0 + bs]
+                                if drop_last and len(chunk) < bs:
+                                    continue
+                                cur_b = len(chunk)
+                                raw_b = np.empty((cur_b, self.seq_len, self.n_raw, p, p), dtype=raw_dtype)
+                                y_all_b = np.empty((cur_b, 1, p, p), dtype=np.float32)
+                                m_all_b = np.empty((cur_b, 1, p, p), dtype=bool)
+                                y_d_b = np.empty((cur_b, 1, p, p), dtype=np.float32)
+                                m_d_b = np.empty((cur_b, 1, p, p), dtype=bool)
+                                y_m_b = np.empty((cur_b, 1, p, p), dtype=np.float32)
+                                m_m_b = np.empty((cur_b, 1, p, p), dtype=bool)
+                                y_sl_b = np.empty((cur_b, self.max_slots, p, p), dtype=np.float32)
+                                m_sl_b = np.empty((cur_b, self.max_slots, p, p), dtype=bool)
+                                p_sl_b = np.empty((cur_b, self.max_slots, p, p), dtype=np.uint8)
+                                r0_arr = np.empty(cur_b, dtype=np.int64)
+                                c0_arr = np.empty(cur_b, dtype=np.int64)
+                                t_arr = np.empty(cur_b, dtype=np.int64)
+
+                                for i, (t, r0, c0) in enumerate(chunk):
+                                    if day_map is not None:
+                                        t_start = day_map[t]
+                                        t_end = t_start + 1
+                                    else:
+                                        t_end = t - read_start + 1
+                                        t_start = t_end - self.seq_len
+                                    raw_b[i] = raw_slab[t_start:t_end, :, r0 : r0 + p, c0 : c0 + p]
+                                    ya, ma, yd, md, ym, mm = self._build_day_targets(t, r0=r0, c0=c0, ph=p, pw=p)
+                                    y_all_b[i] = ya
+                                    m_all_b[i] = ma
+                                    y_d_b[i] = yd
+                                    m_d_b[i] = md
+                                    y_m_b[i] = ym
+                                    m_m_b[i] = mm
+                                    ysl, msl, psl = self._build_day_slot_targets(t, r0=r0, c0=c0, ph=p, pw=p)
+                                    y_sl_b[i] = ysl
+                                    m_sl_b[i] = msl
+                                    p_sl_b[i] = psl
+                                    r0_arr[i] = r0
+                                    c0_arr[i] = c0
+                                    t_arr[i] = t
+
+                                raw_t = torch.from_numpy(raw_b)
+                                if pin_memory:
+                                    raw_t = raw_t.pin_memory()
+                                batch_out = {
+                                    "day_idx": torch.from_numpy(t_arr),
+                                    "r0": torch.from_numpy(r0_arr),
+                                    "c0": torch.from_numpy(c0_arr),
+                                    "raw_seq": raw_t,
+                                    "y_all": torch.from_numpy(y_all_b),
+                                    "mask_all": torch.from_numpy(m_all_b),
+                                    "y_diel": torch.from_numpy(y_d_b),
+                                    "mask_diel": torch.from_numpy(m_d_b),
+                                    "y_mat": torch.from_numpy(y_m_b),
+                                    "mask_mat": torch.from_numpy(m_m_b),
+                                    "y_slots": torch.from_numpy(y_sl_b),
+                                    "mask_slots": torch.from_numpy(m_sl_b),
+                                    "prof_slots": torch.from_numpy(p_sl_b),
+                                }
+                                if not _put_item(batch_out):
+                                    break
+                            del raw_slab
+                            if nxt_plan is not None:
+                                cur_plan = nxt_plan
+                    finally:
+                        if next_fut is not None:
+                            try:
+                                next_fut.result()
+                            except Exception:
+                                pass
+                _put_item(None)
+            except BaseException as exc:
+                _put_item(exc)
+
+        prod = threading.Thread(target=_producer, daemon=True, name="patch-prefetch")
+        prod.start()
+        try:
+            while True:
+                item = out_q.get()
+                if item is None:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            stop_ev.set()
+            while not out_q.empty():
+                try:
+                    out_q.get_nowait()
+                except queue.Empty:
+                    break
+            prod.join(timeout=2.0)
 
     def _sample_epoch_patch_items(
         self,
@@ -2007,12 +2052,14 @@ class PixelZGPUInputPreprocessor:
         ds: PixelZTemporalDataset,
         device: torch.device | str,
         channels_last: bool = False,
+        use_amp: bool = False,
     ) -> None:
         self.device = torch.device(device)
         self.ds = ds
         h, w = ds.grid_shape
         self.patch_size = ds.patch_size
         self.channels_last = bool(channels_last and self.device.type == "cuda")
+        self.use_amp = bool(use_amp and self.device.type == "cuda")
 
         self._zero = torch.zeros((), dtype=torch.float32, device=self.device)
         self.valid_land_mask = torch.from_numpy(ds.valid_land_mask.copy()).view(1, 1, h, w).to(self.device)
@@ -2285,32 +2332,48 @@ class PixelZGPUInputPreprocessor:
         z_raw = raw_cl.index_select(1, self.z_src_idx)
         z_fin = torch.isfinite(z_raw)
         z_pos = torch.where(self.z_log1p_mask, torch.log1p(torch.clamp(z_raw, min=0.0)), z_raw)
+        del z_raw
         z_norm = (z_pos - self.clim_mean.unsqueeze(2)) * self.clim_inv_std.unsqueeze(2)
+        del z_pos
         z_norm = torch.where(land_5d & z_fin & torch.isfinite(z_norm), z_norm, self._zero)
+        del z_fin
 
         f_raw = raw_cl.index_select(1, self.frc_src_idx)
         f_fin = torch.isfinite(f_raw)
         f_pos = torch.where(self.frc_log1p_mask, torch.log1p(torch.clamp(f_raw, min=0.0)), f_raw)
+        del f_raw
         f_norm_sp = (f_pos - self.frc_mean) * self.frc_inv_std
+        del f_pos
         f_norm_sp = torch.where(land_5d & f_fin & torch.isfinite(f_norm_sp), f_norm_sp, self._zero)
+        del f_fin
         if self.doy_table is not None:
             doy_norm = self._compute_doy_norm(day_idx, b_sz, l_len, hh, ww, land_5d, nb)
             f_norm = torch.cat([f_norm_sp[:, :12], doy_norm, f_norm_sp[:, 12:]], dim=1)
+            del doy_norm
         else:
             f_norm = f_norm_sp
+        del f_norm_sp
 
         e_norm = self._normalize_extra(raw_cl, land_5d)
-        x_seq = torch.cat([z_norm, f_norm, e_norm], dim=1) if e_norm is not None else torch.cat([z_norm, f_norm], dim=1)
         sm_raw_t = raw_cl[:, self.smap_raw_pos : self.smap_raw_pos + 1, -1, :, :]
+        del raw_cl
         sm_surface = torch.where(self.valid_land_mask & torch.isfinite(sm_raw_t), sm_raw_t, self._zero)
-        sm_surface_z = z_norm[:, 0:1, -1, :, :]
+        del sm_raw_t
+
+        x_seq = torch.cat([z_norm, f_norm, e_norm], dim=1) if e_norm is not None else torch.cat([z_norm, f_norm], dim=1)
+        sm_surface_z = z_norm[:, 0:1, -1, :, :].clone()
+        del z_norm, f_norm, e_norm
 
         if self.channels_last and l_len == 1:
             x_out = x_seq[:, :, 0, :, :].contiguous(memory_format=torch.channels_last)
             stat_out = self.static_norm_cl.expand(b_sz, -1, -1, -1)
+        elif self.use_amp and l_len > 1:
+            x_out = x_seq.to(dtype=torch.float16)
+            stat_out = self.static_norm.expand(b_sz, -1, -1, -1)
         else:
             x_out = x_seq
             stat_out = self.static_norm.expand(b_sz, -1, -1, -1)
+        del x_seq
 
         return {
             "x_seq": x_out,

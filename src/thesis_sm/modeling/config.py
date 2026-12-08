@@ -264,7 +264,10 @@ class V2TrainConfig:
     slab_days: int = 96
     hidden_channels: int = 64
     unet_channels: tuple[int, ...] = (32, 64)
+    temporal_channels: int = 32
     temporal_dilations: tuple[int, ...] = (1, 2, 4)
+    temporal_fusion: str = "dual"
+    temporal_channel_set: str = "hydro_core"
     norm_groups: int = 8
     pad_multiple: int = 8
     temporal_dropout: float = 0.15
@@ -307,10 +310,33 @@ class V2TrainConfig:
     save_every_steps: int = 200
     extra_feature_dir: Path | None = None
     extra_feature_channels: tuple[str, ...] = ()
+    eval_every_epochs: int | None = None
+    inner_eval_stride: int | None = None
 
     def __post_init__(self) -> None:
         self.unet_channels = tuple(int(c) for c in self.unet_channels)
+        self.temporal_channels = int(self.temporal_channels)
         self.temporal_dilations = tuple(int(d) for d in self.temporal_dilations)
+        self.temporal_fusion = str(self.temporal_fusion).strip().lower()
+        self.temporal_channel_set = str(self.temporal_channel_set).strip().lower()
+        if self.temporal_channels < 4:
+            raise ValueError(f"temporal_channels must be >= 4, got {self.temporal_channels}")
+        if self.temporal_fusion not in ("dual", "bottleneck", "fullres"):
+            raise ValueError(
+                f"temporal_fusion must be 'dual', 'bottleneck', or 'fullres', got {self.temporal_fusion!r}"
+            )
+        if self.temporal_channel_set not in ("hydro_core", "smap_only", "weather_lst", "all"):
+            raise ValueError(
+                f"temporal_channel_set must be 'hydro_core', 'smap_only', 'weather_lst', or 'all', got {self.temporal_channel_set!r}"
+            )
+        if self.eval_every_epochs is not None:
+            self.eval_every_epochs = int(self.eval_every_epochs)
+            if self.eval_every_epochs < 1:
+                raise ValueError(f"eval_every_epochs must be >= 1, got {self.eval_every_epochs}")
+        if self.inner_eval_stride is not None:
+            self.inner_eval_stride = int(self.inner_eval_stride)
+            if self.inner_eval_stride < 1:
+                raise ValueError(f"inner_eval_stride must be >= 1, got {self.inner_eval_stride}")
         self.extra_feature_dir = Path(self.extra_feature_dir) if self.extra_feature_dir is not None else None
         self.extra_feature_channels = tuple(str(c) for c in self.extra_feature_channels)
         if self.extra_feature_channels and self.extra_feature_dir is None:
