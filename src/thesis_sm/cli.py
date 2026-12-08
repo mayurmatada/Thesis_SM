@@ -240,6 +240,14 @@ def _cmd_train_v2(args: argparse.Namespace) -> None:
         exp_cfg.v2.min_r2_9km = float(args.min_r2_9km)
     if args.epochs is not None:
         exp_cfg.v2.epochs = int(args.epochs)
+    if args.seq_len is not None:
+        exp_cfg.v2.seq_len = int(args.seq_len)
+    if args.temporal_fusion is not None:
+        exp_cfg.v2.temporal_fusion = str(args.temporal_fusion).strip().lower()
+    if args.temporal_channel_set is not None:
+        exp_cfg.v2.temporal_channel_set = str(args.temporal_channel_set).strip().lower()
+    if args.temporal_channels is not None:
+        exp_cfg.v2.temporal_channels = int(args.temporal_channels)
     if args.extra_channels is not None:
         exp_cfg.v2.extra_feature_channels = tuple(str(c) for c in args.extra_channels)
         if exp_cfg.v2.extra_feature_channels and exp_cfg.v2.extra_feature_dir is None:
@@ -342,6 +350,17 @@ def _cmd_build_exp01_report(args: argparse.Namespace) -> None:
         out_dir=args.out_dir,
     )
     print(f"EXP-01 report complete ({len(rep['variants'])} variants) -> {args.out_dir or args.exp01_dir}", flush=True)
+
+
+def _cmd_build_exp02_report(args: argparse.Namespace) -> None:
+    from thesis_sm.eval.diagnostics import build_exp02_ablation_report
+
+    rep = build_exp02_ablation_report(
+        ref_dir=args.ref_dir,
+        exp02_dir=args.exp02_dir,
+        out_dir=args.out_dir,
+    )
+    print(f"EXP-02 report complete ({len(rep['variants'])} variants) -> {args.out_dir or args.exp02_dir}", flush=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -544,6 +563,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_v2.add_argument("--lambda-mass-raw", type=float, default=None)
     p_v2.add_argument("--min-r2-9km", type=float, default=None)
     p_v2.add_argument("--tag", type=str, default="", help="Optional suffix for checkpoint/output/MLflow names")
+    p_v2.add_argument("--seq-len", type=int, default=None, help="Override temporal sequence length L")
+    p_v2.add_argument(
+        "--temporal-fusion",
+        choices=["dual", "bottleneck", "fullres"],
+        default=None,
+        help="Override temporal fusion mode for local_res_attn_unet_tcn",
+    )
+    p_v2.add_argument(
+        "--temporal-channel-set",
+        choices=["hydro_core", "smap_only", "weather_lst", "all"],
+        default=None,
+        help="Override temporal channel subset for local_res_attn_unet_tcn",
+    )
+    p_v2.add_argument("--temporal-channels", type=int, default=None, help="Override TCN hidden channels")
     p_v2.add_argument("--extra-channels", nargs="+", default=None, help="Override extra sidecar channels")
     p_v2.add_argument("--no-progress", action="store_true")
     p_v2.add_argument("--no-mlflow-ui", action="store_true")
@@ -601,6 +634,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_e01.add_argument("--exp01-dir", type=Path, default=Path("Outputs/Step4B/exp01"))
     p_e01.add_argument("--out-dir", type=Path, default=None)
     p_e01.set_defaults(func=_cmd_build_exp01_report)
+
+    p_e02 = sub.add_parser(
+        "build-exp02-report",
+        help="Compare EXP-02 temporal-TCN variants against EXP-00 v2 cv5_film_spca_sfam reference",
+    )
+    add_cfg(p_e02)
+    p_e02.add_argument(
+        "--ref-dir",
+        type=Path,
+        default=Path("Outputs/Step4B/exp00_v2/local_unet/cv5_film_spca_sfam"),
+    )
+    p_e02.add_argument("--exp02-dir", type=Path, default=Path("Outputs/Step4B/exp02"))
+    p_e02.add_argument("--out-dir", type=Path, default=None)
+    p_e02.set_defaults(func=_cmd_build_exp02_report)
 
     return parser
 

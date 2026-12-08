@@ -1535,3 +1535,153 @@ def build_exp01_ablation_report(
     md_tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
     os.replace(md_tmp, out_p / "exp01_ablation_report.md")
     return report
+
+
+def _collect_fold_wall_times(run_dir: Path, folds: list[str]) -> dict[str, float]:
+    """Read `wall_time_s` from `summary_cv5_fold_*.json` in `run_dir` for the given fold keys."""
+    times: dict[str, float] = {}
+    for fk in folds:
+        idx = fk.split("_")[-1]
+        matches = sorted(run_dir.glob(f"summary_cv5_fold_{idx}*.json"))
+        if not matches:
+            continue
+        try:
+            data = json.loads(matches[0].read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        wt = data.get("wall_time_s")
+        if isinstance(wt, (int, float)):
+            times[fk] = float(wt)
+    return times
+
+
+def build_exp02_ablation_report(
+    ref_dir: str | Path,
+    exp02_dir: str | Path,
+    out_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Compare EXP-02 temporal-TCN variants (complete or early-terminated) against locked `cv5_film_spca_sfam`."""
+    ref_p = Path(ref_dir)
+    e02_p = Path(exp02_dir)
+    out_p = Path(out_dir) if out_dir is not None else e02_p
+    out_p.mkdir(parents=True, exist_ok=True)
+
+    ref_rep = _load_eval_report_from_run_dir(ref_p)
+    if ref_rep is None:
+        raise FileNotFoundError(f"Reference eval_report.json or preds_fold_*.parquet not found in {ref_p}")
+
+    cand_dirs: list[tuple[str, Path]] = []
+    if e02_p.exists():
+        for sub in sorted(e02_p.iterdir()):
+            if not sub.is_dir() or sub.name.startswith("_"):
+                continue
+            if (sub / "eval_report.json").exists() or list(sub.glob("preds_fold_*.parquet")):
+                cand_dirs.append((sub.name, sub))
+            else:
+                for nested in sorted(sub.iterdir()):
+                    if nested.is_dir() and not nested.name.startswith("_") and (
+                        (nested / "eval_report.json").exists() or list(nested.glob("preds_fold_*.parquet"))
+                    ):
+                        cand_dirs.append((f"{sub.name}/{nested.name}", nested))
+
+    ref_folds = ref_rep.get("by_fold", {})
+    variants: dict[str, Any] = {}
+    for label, cdir in cand_dirs:
+        cand_rep = _load_eval_report_from_run_dir(cdir)
+        if cand_rep is None:
+            continue
+        gate = check_promotion_gate(cand_rep, ref_rep)
+        ov = cand_rep.get("overall", {})
+        st_ns = cand_rep.get("station_summary", {}).get("non_soilscape", {})
+        completed_folds = sorted(cand_rep.get("by_fold", {}).keys())
+        n_done = len(completed_folds)
+
+        cand_times = _collect_fold_wall_times(cdir, completed_folds)
+        ref_times = _collect_fold_wall_times(ref_p, completed_folds)
+        wall_total = sum(cand_times.values()) if cand_times else None
+        ref_wall_matched = sum(ref_times.values()) if ref_times else None
+
+        if n_done < 5:
+            status = f"TERMINATED_EARLY ({n_done}/5 folds)"
+            matched_ref_folds = [ref_folds[f] for f in completed_folds if f in ref_folds]
+            if len(matched_ref_folds) == 1:
+                matched_ref_ov = dict(matched_ref_folds[0])
+            elif matched_ref_folds:
+                matched_ref_ov = {
+                    k: float(np.mean([float(m[k]) for m in matched_ref_folds if k in m]))
+                    for k in ("ubrmse", "rmse", "bias", "r", "r2")
+                }
+            else:
+                matched_ref_ov = dict(ref_rep.get("overall", {}))
+            matched_gain = (
+                float(matched_ref_ov["ubrmse"]) - float(ov["ubrmse"])
+                if ("ubrmse" in matched_ref_ov and "ubrmse" in ov)
+                else float("nan")
+            )
+            gate = dict(gate)
+            gate["passed"] = False
+            gate["terminated_early"] = True
+        else:
+            status = "COMPLETE (5/5 folds)"
+            matched_ref_ov = dict(ref_rep.get("overall", {}))
+            matched_gain = float(gate.get("abs_ubrmse_gain", float("nan")))
+
+        variants[label] = {
+            "run_dir": str(cdir),
+            "status": status,
+            "completed_folds": completed_folds,
+            "n_folds_completed": n_done,
+            "wall_time_s_total": wall_total,
+            "ref_wall_time_s_matched": ref_wall_matched,
+            "matched_ref_overall": matched_ref_ov,
+            "matched_abs_ubrmse_gain": matched_gain,
+            "overall": ov,
+            "station_non_soilscape": st_ns,
+            "by_rain_regime": cand_rep.get("by_rain_regime", {}),
+            "by_heavy_rain": cand_rep.get("by_heavy_rain", {}),
+            "promotion_gate": gate,
+        }
+
+    ref_ov = ref_rep.get("overall", {})
+    ref_st = ref_rep.get("station_summary", {}).get("non_soilscape", {})
+    report = {
+        "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "reference_dir": str(ref_p),
+        "reference_overall": ref_ov,
+        "reference_station_non_soilscape": ref_st,
+        "variants": variants,
+    }
+    _atomic_write_json(out_p / "exp02_ablation_report.json", report)
+
+    lines = [
+        "# EXP-02 Ablation & Promotion Gate Report",
+        "",
+        f"- **Reference (`cv5_film_spca_sfam`, 5-fold):** ubRMSE={ref_ov.get('ubrmse', float('nan')):.4f}, "
+        f"RMSE={ref_ov.get('rmse', float('nan')):.4f}, Bias={ref_ov.get('bias', float('nan')):+.4f}, "
+        f"R={ref_ov.get('r', float('nan')):.4f}, R²={ref_ov.get('r2', float('nan')):+.4f}, "
+        f"StMed R²={ref_st.get('median_r_sq', float('nan')):.4f}",
+        "",
+        "| Variant | Folds | ubRMSE | ΔubRMSE (matched) | RMSE | Bias | R | R² | StMed R² | Wall (s) | Status / Gate |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for label, v in variants.items():
+        ov = v["overall"]
+        st = v["station_non_soilscape"]
+        g = v["promotion_gate"]
+        wt = v.get("wall_time_s_total")
+        wt_str = f"{wt:.1f}s" if isinstance(wt, (int, float)) else "—"
+        gate_str = f"{v['status']} (FAIL)" if v["n_folds_completed"] < 5 else ("PASS" if g.get("passed") else "FAIL")
+        lines.append(
+            f"| {label} | {v['n_folds_completed']}/5 | {ov.get('ubrmse', float('nan')):.4f} | "
+            f"{v.get('matched_abs_ubrmse_gain', float('nan')):+.4f} | "
+            f"{ov.get('rmse', float('nan')):.4f} | "
+            f"{ov.get('bias', float('nan')):+.4f} | "
+            f"{ov.get('r', float('nan')):.4f} | "
+            f"{ov.get('r2', float('nan')):+.4f} | "
+            f"{st.get('median_r_sq', float('nan')):.4f} | "
+            f"{wt_str} | {gate_str} |"
+        )
+    md_tmp = out_p / "exp02_ablation_report.md.tmp"
+    md_tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(md_tmp, out_p / "exp02_ablation_report.md")
+    return report
