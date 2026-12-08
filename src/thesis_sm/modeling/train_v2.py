@@ -39,6 +39,7 @@ from thesis_sm.modeling.runtime import (
     amp_autocast,
     bootstrap_environment,
     build_adamw,
+    get_available_ram_gb,
     get_device,
     load_checkpoint,
     maybe_compile_model,
@@ -774,8 +775,38 @@ def train_v2_fold(
         torch.cuda.reset_peak_memory_stats(dev)
 
     if use_compile:
-        print("[torch.compile] Compiling v2 model (one-time warmup on first train/eval batch)...", flush=True)
+        print("[torch.compile] Compiling v2 model (pre-warming train & eval shapes before cache alloc)...", flush=True)
         model = maybe_compile_model(model, enabled=True, smoke_test=smoke_test, mode="default")
+        if effective_seq_len == 1:
+            # Warm up compiled kernels while full host RAM is free (before allocating fg_cache / patch_buf)
+            h_g, w_g = train_ds.grid_shape
+            p_w = min(v2.patch_size, h_g, w_g)
+            c_in = int(train_ds.n_channels)
+            x_tr = torch.zeros((v2.batch_size, c_in, p_w, p_w), dtype=torch.float32, device=dev)
+            sat_tr = torch.full((v2.batch_size, 1, p_w, p_w), 0.45, dtype=torch.float32, device=dev)
+            st_tr = torch.zeros((v2.batch_size, 8, p_w, p_w), dtype=torch.float32, device=dev)
+            if use_cl:
+                x_tr = x_tr.contiguous(memory_format=torch.channels_last)
+                st_tr = st_tr.contiguous(memory_format=torch.channels_last)
+            model.train()
+            with amp_autocast(dev, enabled=use_amp):
+                p1, p2 = _model_forward_pair(model, x_tr, sat_tr, st_tr, v2.use_static_film)
+                (p1.mean() + 0.0 * p2.mean()).backward()
+            model.zero_grad(set_to_none=True)
+            del x_tr, sat_tr, st_tr, p1, p2
+
+            x_ev = torch.zeros((v2.eval_batch_size, c_in, h_g, w_g), dtype=torch.float32, device=dev)
+            sat_ev = torch.full((v2.eval_batch_size, 1, h_g, w_g), 0.45, dtype=torch.float32, device=dev)
+            st_ev = torch.zeros((v2.eval_batch_size, 8, h_g, w_g), dtype=torch.float32, device=dev)
+            if use_cl:
+                x_ev = x_ev.contiguous(memory_format=torch.channels_last)
+                st_ev = st_ev.contiguous(memory_format=torch.channels_last)
+            model.eval()
+            with torch.inference_mode(), amp_autocast(dev, enabled=use_amp):
+                _model_forward_pair(model, x_ev, sat_ev, st_ev, v2.use_static_film)
+            del x_ev, sat_ev, st_ev
+            torch.cuda.synchronize(dev)
+            torch.cuda.reset_peak_memory_stats(dev)
 
     bias_maps = (
         (
@@ -866,13 +897,88 @@ def train_v2_fold(
             _save_last(cur_epoch, ep_done=False, comp=False)
 
         use_bar = bool(show_progress and sys.stderr.isatty())
+
+        # Pre-compute fast eval/bias day subsets and optional shared in-RAM full-grid cache (L=1 non-smoke)
+        eval_days_fast_cached: np.ndarray | None = None
+        eval_df_fast_cached: pd.DataFrame | None = None
+        bias_days_pool_cached: np.ndarray | None = None
+        fg_cache_map: dict[int, int] | None = None
+        fg_cache_buf: np.ndarray | None = None
+
         if effective_seq_len == 1 and (not smoke_test) and start_epoch < epochs:
+            if mode == "inner_val":
+                eval_days_fast_cached = eval_days[::4]
+                eval_df_fast_cached = eval_df[
+                    eval_df["time_idx"].isin(set(eval_days_fast_cached.tolist()))
+                ].reset_index(drop=True)
+            if v2.lambda_anom > 0.0:
+                tr_pool = train_ds.active_days[:max_train_days] if max_train_days else train_ds.active_days
+                max_bias_d = 600
+                if eval_days_fast_cached is not None:
+                    shared_d = np.intersect1d(eval_days_fast_cached, tr_pool)
+                    if len(shared_d) >= min(200, len(tr_pool)):
+                        tr_pool = shared_d
+                if len(tr_pool) > max_bias_d:
+                    idx_sub = np.linspace(0, len(tr_pool) - 1, max_bias_d, dtype=int)
+                    bias_days_pool_cached = tr_pool[idx_sub]
+                else:
+                    bias_days_pool_cached = tr_pool
+
+            # Size shared full-grid cache and multi-epoch patch buffer dynamically against available host RAM
+            avail_ram_gb = get_available_ram_gb()
+            fg_target_days: np.ndarray | None = None
+            if eval_days_fast_cached is not None and bias_days_pool_cached is not None:
+                fg_target_days = np.union1d(eval_days_fast_cached, bias_days_pool_cached)
+            elif eval_days_fast_cached is not None:
+                fg_target_days = eval_days_fast_cached
+            elif bias_days_pool_cached is not None:
+                fg_target_days = bias_days_pool_cached
+
+            fg_used_gb = 0.0
+            # Keep comfortable OS/allocator headroom (compile kernels are already pre-warmed above)
+            headroom_gb = 1.4
+            total_cache_budget_gb = max(0.50, avail_ram_gb - headroom_gb)
+            fg_budget_gb = min(float(rt.full_grid_cache_ram_gb), max(0.0, total_cache_budget_gb - 0.85))
+            if fg_target_days is not None and len(fg_target_days) > 0 and fg_budget_gb > 0.0:
+                h_g, w_g = train_ds.grid_shape
+                fg_dtype = np.float16 if train_ds.use_fp16_cache else np.float32
+                fg_need_gb = (
+                    len(fg_target_days) * train_ds.n_raw * h_g * w_g * np.dtype(fg_dtype).itemsize
+                ) / (1024.0**3)
+                if fg_need_gb <= fg_budget_gb:
+                    fg_cache_buf = np.empty(
+                        (len(fg_target_days), train_ds.n_raw, h_g, w_g), dtype=fg_dtype
+                    )
+                    fg_cache_map = {int(d): i for i, d in enumerate(fg_target_days.tolist())}
+                    train_ds.attach_full_grid_cache(fg_cache_map, fg_cache_buf)
+                    eval_ds.attach_full_grid_cache(fg_cache_map, fg_cache_buf)
+                    fg_used_gb = fg_need_gb
+
+            # Account for ~1.5x peak RAM during background double-buffering of the next epoch block
+            patch_budget_gb = min(
+                float(rt.patch_buffer_ram_gb),
+                max(0.50, (total_cache_budget_gb - fg_used_gb) / 1.5),
+            )
+            p_sz = min(train_ds.patch_size, train_ds.grid_shape[0], train_ds.grid_shape[1])
+            elem_b = 2 if train_ds.use_fp16_cache else 4
+            ep_bytes = max(1, n_train_days * train_ds.n_raw * p_sz * p_sz * elem_b)
+            k_blk_est = max(1, min(epochs - start_epoch, int((patch_budget_gb * (1024**3)) // ep_bytes)))
+            print(
+                f"RAM Cache : avail={avail_ram_gb:.2f}G | "
+                f"fg_cache={len(fg_cache_map) if fg_cache_map else 0}d ({fg_used_gb:.2f}G) | "
+                f"patch_buf={patch_budget_gb:.2f}G (k={k_blk_est} ep/sweep)",
+                flush=True,
+            )
+
             epoch_stream = train_ds.iter_buffered_train_patch_batches(
                 epochs=range(start_epoch, epochs),
                 batch_size=v2.batch_size,
                 max_days=max_train_days,
                 drop_last=True,
                 pin_memory=(dev.type == "cuda"),
+                max_ram_gb=patch_budget_gb,
+                capture_days_map=fg_cache_map,
+                capture_buf=fg_cache_buf,
             )
         else:
             epoch_stream = (
@@ -896,10 +1002,13 @@ def train_v2_fold(
                 bias_every = 5 if effective_seq_len > 1 else 2
                 max_bias_days = 100 if effective_seq_len > 1 else 600
                 if v2.lambda_anom > 0.0 and (epoch == start_epoch or epoch % bias_every == 0):
-                    bias_days_pool = train_ds.active_days[:max_train_days] if max_train_days else train_ds.active_days
-                    if (not smoke_test) and len(bias_days_pool) > max_bias_days:
-                        idx_sub = np.linspace(0, len(bias_days_pool) - 1, max_bias_days, dtype=int)
-                        bias_days_pool = bias_days_pool[idx_sub]
+                    if bias_days_pool_cached is not None:
+                        bias_days_pool = bias_days_pool_cached
+                    else:
+                        bias_days_pool = train_ds.active_days[:max_train_days] if max_train_days else train_ds.active_days
+                        if (not smoke_test) and len(bias_days_pool) > max_bias_days:
+                            idx_sub = np.linspace(0, len(bias_days_pool) - 1, max_bias_days, dtype=int)
+                            bias_days_pool = bias_days_pool[idx_sub]
                     sum_e, cnt_e = compute_exact_v2_bias(
                         model=model,
                         ds=train_ds,
@@ -937,6 +1046,7 @@ def train_v2_fold(
                 xform_gen = torch.Generator(device=dev)
                 xform_gen.manual_seed(fold_seed + 40009 * epoch + 17)
                 grad_accum = max(1, int(v2.grad_accum_steps))
+                rb_map = bias_tracker.get_bias_map(dev) if v2.lambda_anom > 0.0 else None
 
                 with tqdm(
                     total=est_mbs,
@@ -947,7 +1057,6 @@ def train_v2_fold(
                     disable=not use_bar,
                 ) as pbar:
                     for mb_idx, raw_batch in enumerate(patch_iter):
-                        rb_map = bias_tracker.get_bias_map(dev) if v2.lambda_anom > 0.0 else None
                         gb = preproc_tr.transform_train_patch_batch(
                             raw_batch,
                             running_bias=rb_map,
@@ -1009,13 +1118,10 @@ def train_v2_fold(
                             gn_fin = torch.isfinite(gn_t)
                             gn_sum += torch.where(gn_fin, gn_t.to(torch.float64), zero_f64)
                             gn_cnt += torch.where(gn_fin, one_i64, zero_i64)
-                            prev_scale = float(scaler.get_scale()) if use_amp else 1.0
                             scaler.step(optimizer)
                             scaler.update()
                             optimizer.zero_grad(set_to_none=True)
-                            new_scale = float(scaler.get_scale()) if use_amp else 1.0
-                            if (not use_amp) or (new_scale >= prev_scale):
-                                ema.update(model)
+                            ema.update(model)
 
                             global_step += 1
                             if (global_step % 25 == 0) and (not bool(finite_ok.item())):
@@ -1026,7 +1132,7 @@ def train_v2_fold(
                             for pg in optimizer.param_groups:
                                 pg["lr"] = lr_now * float(pg.get("lr_scale", 1.0))
 
-                            if use_bar and (global_step % 10 == 0):
+                            if use_bar and (global_step % 50 == 0):
                                 pbar.set_postfix(
                                     loss=f"{float(tr_tot.item()) / max(1, mb_cnt):.4f}",
                                     c9=f"{float(parts['loss_9km_corr'].item()):.3f}",
@@ -1078,7 +1184,10 @@ def train_v2_fold(
                 tag = ""
 
                 if run_eval_now:
-                    if (not smoke_test) and mode == "inner_val":
+                    if eval_days_fast_cached is not None and eval_df_fast_cached is not None:
+                        eval_days_fast = eval_days_fast_cached
+                        eval_df_fast = eval_df_fast_cached
+                    elif (not smoke_test) and mode == "inner_val":
                         eval_stride = 12 if effective_seq_len > 1 else 4
                         eval_days_fast = eval_days[::eval_stride]
                         eval_df_fast = eval_df[eval_df["time_idx"].isin(set(eval_days_fast.tolist()))].reset_index(drop=True)
@@ -1218,6 +1327,12 @@ def train_v2_fold(
                 if early_stop:
                     print(f"[Fold {fold}] Early stopping at epoch {epoch + 1} (best_ep={best_feasible_epoch + 1})", flush=True)
                     break
+
+        # Release shared full-grid RAM cache before final full-dataset evaluation
+        train_ds.clear_full_grid_cache()
+        eval_ds.clear_full_grid_cache()
+        fg_cache_map = None
+        fg_cache_buf = None
 
         # Finalize: if no feasible checkpoint was saved in this run (e.g. cv5 or infeasible), save current EMA
         if best_feasible_epoch < 0 or not best_ckpt_path.exists():

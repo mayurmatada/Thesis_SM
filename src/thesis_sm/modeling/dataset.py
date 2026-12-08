@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
+import mmap
 import os
 import queue
 import threading
@@ -30,6 +31,26 @@ from thesis_sm.modeling.sensor_groups import (
     encode_obs_profiles,
     normalize_spca_mode,
 )
+
+
+def _madvise_memmap_range(mm: np.memmap | None, d0: int, d1: int, advice: int) -> None:
+    """Advise the OS kernel on a `[d0, d1)` day slice of a read-only memmap (best-effort no-op elsewhere)."""
+    if mm is None or d1 <= d0 or not hasattr(mmap, "MADV_DONTNEED"):
+        return
+    raw_mmap = getattr(mm, "_mmap", None)
+    if raw_mmap is None or not hasattr(raw_mmap, "madvise"):
+        return
+    try:
+        page_sz = int(os.sysconf("SC_PAGE_SIZE"))
+        row_bytes = int(mm.strides[0])
+        byte_start = int(d0) * row_bytes
+        byte_end = int(d1) * row_bytes
+        aligned_start = (byte_start // page_sz) * page_sz
+        aligned_len = byte_end - aligned_start
+        if aligned_len > 0:
+            raw_mmap.madvise(advice, aligned_start, aligned_len)
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 def find_active_station_days(
@@ -964,11 +985,14 @@ class PixelZTemporalDataset:
         self.extra_feature_channels = tuple(str(c) for c in extra_feature_channels)
         self.extra_mm: np.memmap | None = None
         self.extra_sel_idx: list[int] = []
+        self._extra_slice: slice | None = None
         self.extra_src_idx: list[int] = []
         self.extra_log1p_flags: list[bool] = []
         self.extra_means: list[float] = []
         self.extra_inv_stds: list[float] = []
         self.extra_meta: dict[str, Any] | None = None
+        self._fg_cache_map: dict[int, int] | None = None
+        self._fg_cache_buf: np.ndarray | None = None
 
         if self.extra_feature_channels:
             if self.extra_feature_dir is None:
@@ -998,6 +1022,10 @@ class PixelZTemporalDataset:
             dat_name = str(extra_meta.get("dat_file", "mrms_precip_1km.dat"))
             self.extra_meta = extra_meta
             self.extra_sel_idx = [extra_all_names.index(c) for c in self.extra_feature_channels]
+            if self.extra_sel_idx and self.extra_sel_idx == list(
+                range(self.extra_sel_idx[0], self.extra_sel_idx[0] + len(self.extra_sel_idx))
+            ):
+                self._extra_slice = slice(self.extra_sel_idx[0], self.extra_sel_idx[0] + len(self.extra_sel_idx))
             self.extra_mm = np.memmap(
                 self.extra_feature_dir / dat_name,
                 dtype=np.float16,
@@ -1097,6 +1125,16 @@ class PixelZTemporalDataset:
 
         self.active_days = np.asarray(sorted(self.day_obs_all.keys()), dtype=np.int32)
 
+    def attach_full_grid_cache(self, day_to_slot: dict[int, int], grid_buf: np.ndarray) -> None:
+        """Attach a shared in-RAM `(N_cached, n_raw, H, W)` full-grid buffer for zero-disk eval/bias passes."""
+        self._fg_cache_map = day_to_slot
+        self._fg_cache_buf = grid_buf
+
+    def clear_full_grid_cache(self) -> None:
+        """Detach any shared in-RAM full-grid buffer."""
+        self._fg_cache_map = None
+        self._fg_cache_buf = None
+
     def _read_raw_days(self, start_day: int, end_day: int) -> np.ndarray:
         """Read consecutive days `[start_day, end_day)` (clamping `< 0` to day `0`) into `(T, n_raw, H, W)`."""
         h, w = self.grid_shape
@@ -1109,12 +1147,18 @@ class PixelZTemporalDataset:
             if start_day >= 0 and end_day <= self.n_days:
                 out_fp16[:, :n_base] = self.raw_mm[start_day:end_day]
                 if self.extra_mm is not None:
-                    out_fp16[:, n_base:] = self.extra_mm[start_day:end_day][:, self.extra_sel_idx]
+                    if self._extra_slice is not None:
+                        out_fp16[:, n_base:] = self.extra_mm[start_day:end_day, self._extra_slice]
+                    else:
+                        out_fp16[:, n_base:] = self.extra_mm[start_day:end_day][:, self.extra_sel_idx]
             else:
                 for i, t in enumerate(t_indices):
                     out_fp16[i, :n_base] = self.raw_mm[t]
                     if self.extra_mm is not None:
-                        out_fp16[i, n_base:] = self.extra_mm[t, self.extra_sel_idx]
+                        if self._extra_slice is not None:
+                            out_fp16[i, n_base:] = self.extra_mm[t, self._extra_slice]
+                        else:
+                            out_fp16[i, n_base:] = self.extra_mm[t, self.extra_sel_idx]
             return out_fp16
 
         assert self.dyn_mm is not None and self.lst_mm is not None
@@ -1157,7 +1201,10 @@ class PixelZTemporalDataset:
             clamped = np.clip(idx_arr, 0, self.n_days - 1)
             out_fp16[:, :n_base] = self.raw_mm[clamped]
             if self.extra_mm is not None:
-                out_fp16[:, n_base:] = self.extra_mm[clamped][:, self.extra_sel_idx]
+                if self._extra_slice is not None:
+                    out_fp16[:, n_base:] = self.extra_mm[clamped, self._extra_slice]
+                else:
+                    out_fp16[:, n_base:] = self.extra_mm[clamped][:, self.extra_sel_idx]
             return out_fp16
 
         assert self.dyn_mm is not None and self.lst_mm is not None
@@ -1244,6 +1291,62 @@ class PixelZTemporalDataset:
                 m_slots[sl_b, rl, cl] = True
                 p_slots[sl_b, rl, cl] = pids[in_box]
         return y_slots, m_slots, p_slots
+
+    def _fill_day_targets_inplace(
+        self,
+        t: int,
+        r0: int,
+        c0: int,
+        ph: int,
+        pw: int,
+        y_all: np.ndarray,
+        m_all: np.ndarray,
+        y_diel: np.ndarray,
+        m_diel: np.ndarray,
+        y_mat: np.ndarray,
+        m_mat: np.ndarray,
+    ) -> None:
+        r1, c1 = r0 + ph, c0 + pw
+        for lookup, y_buf, m_buf in (
+            (self.day_obs_all, y_all, m_all),
+            (self.day_obs_diel, y_diel, m_diel),
+            (self.day_obs_mat, y_mat, m_mat),
+        ):
+            item = lookup.get(int(t))
+            if item is None:
+                continue
+            rr, cc, vals = item
+            in_box = (rr >= r0) & (rr < r1) & (cc >= c0) & (cc < c1)
+            if np.any(in_box):
+                rl = rr[in_box] - r0
+                cl = cc[in_box] - c0
+                y_buf[0, rl, cl] = vals[in_box]
+                m_buf[0, rl, cl] = True
+
+    def _fill_day_slot_targets_inplace(
+        self,
+        t: int,
+        r0: int,
+        c0: int,
+        ph: int,
+        pw: int,
+        y_slots: np.ndarray,
+        m_slots: np.ndarray,
+        p_slots: np.ndarray,
+    ) -> None:
+        item = self.day_obs_slots.get(int(t))
+        if item is None:
+            return
+        r1, c1 = r0 + ph, c0 + pw
+        sl_idx, rr, cc, vals, pids = item
+        in_box = (rr >= r0) & (rr < r1) & (cc >= c0) & (cc < c1)
+        if np.any(in_box):
+            sl_b = sl_idx[in_box]
+            rl = rr[in_box] - r0
+            cl = cc[in_box] - c0
+            y_slots[sl_b, rl, cl] = vals[in_box]
+            m_slots[sl_b, rl, cl] = True
+            p_slots[sl_b, rl, cl] = pids[in_box]
 
     def iter_train_patch_batches(
         self,
@@ -1481,6 +1584,8 @@ class PixelZTemporalDataset:
         max_days: int | None = None,
         margin: int = 2,
         chunk_days: int = 96,
+        capture_days_map: dict[int, int] | None = None,
+        capture_buf: np.ndarray | None = None,
     ) -> list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
         """Slice `K` independent `seq_len=1` training epochs of `(N, n_raw, P, P)` patches in one sequential sweep."""
         if self.seq_len != 1:
@@ -1492,6 +1597,7 @@ class PixelZTemporalDataset:
         h, w = self.grid_shape
         p = min(self.patch_size, h, w)
         patch_dtype = np.float16 if self.use_fp16_cache else np.float32
+        do_capture = bool(capture_days_map and capture_buf is not None)
 
         per_ep_items: list[list[tuple[int, int, int]]] = []
         per_ep_patches: list[np.ndarray] = []
@@ -1504,15 +1610,21 @@ class PixelZTemporalDataset:
             for item_idx, (t, r0, c0) in enumerate(items):
                 day_to_targets.setdefault(t, []).append((ep_local, item_idx, r0, c0))
 
-        if day_to_targets:
-            all_needed_days = sorted(day_to_targets.keys())
+        needed_day_set = set(day_to_targets.keys())
+        if do_capture and capture_days_map is not None:
+            needed_day_set.update(capture_days_map.keys())
+
+        if needed_day_set:
+            all_needed_days = sorted(needed_day_set)
             min_d, max_d = all_needed_days[0], all_needed_days[-1]
             c_len = max(1, int(chunk_days))
             n_base = self.n_base_raw
+            extra_sl = self._extra_slice
+            sel_idx = self.extra_sel_idx
             for d0 in range(min_d, max_d + 1, c_len):
                 d1 = min(max_d + 1, d0 + c_len)
                 # Skip empty chunks
-                chunk_days_present = [t for t in range(d0, d1) if t in day_to_targets]
+                chunk_days_present = [t for t in range(d0, d1) if t in needed_day_set]
                 if not chunk_days_present:
                     continue
                 if self.use_fp16_cache and self.raw_mm is not None and len(chunk_days_present) >= int(0.6 * (d1 - d0)):
@@ -1520,23 +1632,43 @@ class PixelZTemporalDataset:
                     base_slab = np.asarray(self.raw_mm[d0:d1], dtype=np.float16)
                     for t in chunk_days_present:
                         day_grid = base_slab[t - d0]
-                        for ep_local, item_idx, r0, c0 in day_to_targets[t]:
-                            per_ep_patches[ep_local][item_idx, :n_base] = day_grid[:, r0 : r0 + p, c0 : c0 + p]
+                        targets = day_to_targets.get(t)
+                        if targets is not None:
+                            for ep_local, item_idx, r0, c0 in targets:
+                                per_ep_patches[ep_local][item_idx, :n_base] = day_grid[:, r0 : r0 + p, c0 : c0 + p]
+                        if do_capture and capture_days_map is not None and capture_buf is not None:
+                            cap_slot = capture_days_map.get(t)
+                            if cap_slot is not None:
+                                capture_buf[cap_slot, :n_base] = day_grid
                     del base_slab
+                    _madvise_memmap_range(self.raw_mm, d0, d1, getattr(mmap, "MADV_DONTNEED", 4))
                     if self.extra_mm is not None:
                         extra_slab = np.asarray(self.extra_mm[d0:d1], dtype=np.float16)
-                        sel_idx = self.extra_sel_idx
                         for t in chunk_days_present:
                             e_grid = extra_slab[t - d0]
-                            for ep_local, item_idx, r0, c0 in day_to_targets[t]:
-                                per_ep_patches[ep_local][item_idx, n_base:] = e_grid[sel_idx, r0 : r0 + p, c0 : c0 + p]
+                            e_sel = e_grid[extra_sl] if extra_sl is not None else e_grid[sel_idx]
+                            targets = day_to_targets.get(t)
+                            if targets is not None:
+                                for ep_local, item_idx, r0, c0 in targets:
+                                    per_ep_patches[ep_local][item_idx, n_base:] = e_sel[:, r0 : r0 + p, c0 : c0 + p]
+                            if do_capture and capture_days_map is not None and capture_buf is not None:
+                                cap_slot = capture_days_map.get(t)
+                                if cap_slot is not None:
+                                    capture_buf[cap_slot, n_base:] = e_sel
                         del extra_slab
+                        _madvise_memmap_range(self.extra_mm, d0, d1, getattr(mmap, "MADV_DONTNEED", 4))
                 else:
                     slab = self._read_selected_days(chunk_days_present)
                     for idx_d, t in enumerate(chunk_days_present):
                         day_grid = slab[idx_d]
-                        for ep_local, item_idx, r0, c0 in day_to_targets[t]:
-                            per_ep_patches[ep_local][item_idx] = day_grid[:, r0 : r0 + p, c0 : c0 + p]
+                        targets = day_to_targets.get(t)
+                        if targets is not None:
+                            for ep_local, item_idx, r0, c0 in targets:
+                                per_ep_patches[ep_local][item_idx] = day_grid[:, r0 : r0 + p, c0 : c0 + p]
+                        if do_capture and capture_days_map is not None and capture_buf is not None:
+                            cap_slot = capture_days_map.get(t)
+                            if cap_slot is not None:
+                                capture_buf[cap_slot] = day_grid
                     del slab
 
         results: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
@@ -1555,7 +1687,9 @@ class PixelZTemporalDataset:
         margin: int = 2,
         drop_last: bool = True,
         pin_memory: bool = False,
-        max_ram_gb: float = 0.50,
+        max_ram_gb: float = 1.6,
+        capture_days_map: dict[int, int] | None = None,
+        capture_buf: np.ndarray | None = None,
     ) -> Iterator[tuple[int, Iterator[dict[str, torch.Tensor]]]]:
         """Yield `(epoch, batch_iterator)` buffering multiple epochs per sequential disk sweep under `max_ram_gb`."""
         ep_list = [int(ep) for ep in epochs]
@@ -1569,6 +1703,7 @@ class PixelZTemporalDataset:
         elem_bytes = 2 if self.use_fp16_cache else 4
         bytes_per_epoch = max(1, n_est * self.n_raw * p * p * elem_bytes)
         k_block = max(1, min(len(ep_list), int((float(max_ram_gb) * (1024**3)) // bytes_per_epoch)))
+        prefetch_trigger_rem = max(1, k_block // 2)
 
         use_pin = bool(pin_memory and torch.cuda.is_available())
         raw_dtype = torch.float16 if self.use_fp16_cache else torch.float32
@@ -1624,88 +1759,115 @@ class PixelZTemporalDataset:
         bg_exec = ThreadPoolExecutor(max_workers=1)
         buffered: list[Any] = []
         try:
-            next_fut = bg_exec.submit(self.prefetch_patch_epochs, blocks[0], max_days=max_days, margin=margin)
+            next_fut = bg_exec.submit(
+                self.prefetch_patch_epochs,
+                blocks[0],
+                max_days=max_days,
+                margin=margin,
+                capture_days_map=capture_days_map,
+                capture_buf=capture_buf,
+            )
             for b_i in range(len(blocks)):
                 buffered = next_fut.result()
                 next_fut = None
                 has_next = (b_i + 1) < len(blocks)
                 while buffered:
                     ep_idx, patches, t_arr, r0_arr, c0_arr = buffered.pop(0)
-                    # Overlap disk I/O of the next epoch block with GPU compute of this block
-                    # once at least one epoch has been popped to keep peak RAM swap-free.
-                    if has_next and next_fut is None:
+                    # Trigger background prefetch of the next block once <= half of the current block remains
+                    # so disk I/O overlaps GPU compute without doubling peak RAM usage.
+                    if has_next and next_fut is None and len(buffered) <= prefetch_trigger_rem:
                         next_fut = bg_exec.submit(
                             self.prefetch_patch_epochs,
                             blocks[b_i + 1],
                             max_days=max_days,
                             margin=margin,
                         )
+                    holder = [patches]
+                    del patches
+
                     def _ep_iter(
-                        _patches: np.ndarray = patches,
+                        _holder: list[np.ndarray] = holder,
                         _t_arr: np.ndarray = t_arr,
                         _r0_arr: np.ndarray = r0_arr,
                         _c0_arr: np.ndarray = c0_arr,
                     ) -> Iterator[dict[str, torch.Tensor]]:
+                        _patches = _holder[0]
                         n_total = len(_t_arr)
                         slot_i = 0
-                        for b0 in range(0, n_total, bs):
-                            cur_b = min(bs, n_total - b0)
-                            if drop_last and cur_b < bs:
-                                continue
-                            sl = slots[slot_i]
-                            slot_i = (slot_i + 1) % n_slots
-                            if sl["event"] is not None:
-                                sl["event"].synchronize()
-                            sl["raw_np"][:cur_b, 0] = _patches[b0 : b0 + cur_b]
-                            sl["day_idx_np"][:cur_b] = _t_arr[b0 : b0 + cur_b]
-                            sl["r0_np"][:cur_b] = _r0_arr[b0 : b0 + cur_b]
-                            sl["c0_np"][:cur_b] = _c0_arr[b0 : b0 + cur_b]
-                            for i in range(cur_b):
-                                ya, ma, yd, md, ym, mm = self._build_day_targets(
-                                    int(_t_arr[b0 + i]),
-                                    r0=int(_r0_arr[b0 + i]),
-                                    c0=int(_c0_arr[b0 + i]),
-                                    ph=p,
-                                    pw=p,
-                                )
-                                sl["y_all_np"][i] = ya
-                                sl["mask_all_np"][i] = ma
-                                sl["y_diel_np"][i] = yd
-                                sl["mask_diel_np"][i] = md
-                                sl["y_mat_np"][i] = ym
-                                sl["mask_mat_np"][i] = mm
-                                ysl, msl, psl = self._build_day_slot_targets(
-                                    int(_t_arr[b0 + i]),
-                                    r0=int(_r0_arr[b0 + i]),
-                                    c0=int(_c0_arr[b0 + i]),
-                                    ph=p,
-                                    pw=p,
-                                )
-                                sl["y_slots_np"][i] = ysl
-                                sl["mask_slots_np"][i] = msl
-                                sl["prof_slots_np"][i] = psl
-                            try:
-                                yield {
-                                    "day_idx": sl["day_idx"][:cur_b],
-                                    "r0": sl["r0"][:cur_b],
-                                    "c0": sl["c0"][:cur_b],
-                                    "raw_seq": sl["raw"][:cur_b],
-                                    "y_all": sl["y_all"][:cur_b],
-                                    "mask_all": sl["mask_all"][:cur_b],
-                                    "y_diel": sl["y_diel"][:cur_b],
-                                    "mask_diel": sl["mask_diel"][:cur_b],
-                                    "y_mat": sl["y_mat"][:cur_b],
-                                    "mask_mat": sl["mask_mat"][:cur_b],
-                                    "y_slots": sl["y_slots"][:cur_b],
-                                    "mask_slots": sl["mask_slots"][:cur_b],
-                                    "prof_slots": sl["prof_slots"][:cur_b],
-                                }
-                            finally:
+                        try:
+                            for b0 in range(0, n_total, bs):
+                                cur_b = min(bs, n_total - b0)
+                                if drop_last and cur_b < bs:
+                                    continue
+                                sl = slots[slot_i]
+                                slot_i = (slot_i + 1) % n_slots
                                 if sl["event"] is not None:
-                                    sl["event"].record()
+                                    sl["event"].synchronize()
+                                sl["raw_np"][:cur_b, 0] = _patches[b0 : b0 + cur_b]
+                                sl["day_idx_np"][:cur_b] = _t_arr[b0 : b0 + cur_b]
+                                sl["r0_np"][:cur_b] = _r0_arr[b0 : b0 + cur_b]
+                                sl["c0_np"][:cur_b] = _c0_arr[b0 : b0 + cur_b]
+                                sl["y_all_np"][:cur_b].fill(0.0)
+                                sl["mask_all_np"][:cur_b].fill(False)
+                                sl["y_diel_np"][:cur_b].fill(0.0)
+                                sl["mask_diel_np"][:cur_b].fill(False)
+                                sl["y_mat_np"][:cur_b].fill(0.0)
+                                sl["mask_mat_np"][:cur_b].fill(False)
+                                sl["y_slots_np"][:cur_b].fill(0.0)
+                                sl["mask_slots_np"][:cur_b].fill(False)
+                                sl["prof_slots_np"][:cur_b].fill(0)
+                                for i in range(cur_b):
+                                    ti = int(_t_arr[b0 + i])
+                                    r0i = int(_r0_arr[b0 + i])
+                                    c0i = int(_c0_arr[b0 + i])
+                                    self._fill_day_targets_inplace(
+                                        ti,
+                                        r0i,
+                                        c0i,
+                                        p,
+                                        p,
+                                        sl["y_all_np"][i],
+                                        sl["mask_all_np"][i],
+                                        sl["y_diel_np"][i],
+                                        sl["mask_diel_np"][i],
+                                        sl["y_mat_np"][i],
+                                        sl["mask_mat_np"][i],
+                                    )
+                                    self._fill_day_slot_targets_inplace(
+                                        ti,
+                                        r0i,
+                                        c0i,
+                                        p,
+                                        p,
+                                        sl["y_slots_np"][i],
+                                        sl["mask_slots_np"][i],
+                                        sl["prof_slots_np"][i],
+                                    )
+                                try:
+                                    yield {
+                                        "day_idx": sl["day_idx"][:cur_b],
+                                        "r0": sl["r0"][:cur_b],
+                                        "c0": sl["c0"][:cur_b],
+                                        "raw_seq": sl["raw"][:cur_b],
+                                        "y_all": sl["y_all"][:cur_b],
+                                        "mask_all": sl["mask_all"][:cur_b],
+                                        "y_diel": sl["y_diel"][:cur_b],
+                                        "mask_diel": sl["mask_diel"][:cur_b],
+                                        "y_mat": sl["y_mat"][:cur_b],
+                                        "mask_mat": sl["mask_mat"][:cur_b],
+                                        "y_slots": sl["y_slots"][:cur_b],
+                                        "mask_slots": sl["mask_slots"][:cur_b],
+                                        "prof_slots": sl["prof_slots"][:cur_b],
+                                    }
+                                finally:
+                                    if sl["event"] is not None:
+                                        sl["event"].record()
+                        finally:
+                            _holder.clear()
 
                     yield ep_idx, _ep_iter()
-                    del patches, t_arr, r0_arr, c0_arr
+                    holder.clear()
+                    del holder, t_arr, r0_arr, c0_arr
         finally:
             bg_exec.shutdown(wait=True, cancel_futures=True)
             del buffered
@@ -1740,6 +1902,30 @@ class PixelZTemporalDataset:
                 )
             slot_i = 0
             chunks = [sorted_days[i : i + bs] for i in range(0, len(sorted_days), bs)]
+            fg_map = self._fg_cache_map
+            fg_buf = self._fg_cache_buf
+            if (
+                fg_map is not None
+                and fg_buf is not None
+                and all(int(d) in fg_map for d in sorted_days.tolist())
+            ):
+                for ch in chunks:
+                    cur_b = len(ch)
+                    sl = grid_slots[slot_i]
+                    slot_i = (slot_i + 1) % n_slots
+                    if sl["event"] is not None:
+                        sl["event"].synchronize()
+                    slot_ids = [fg_map[int(d)] for d in ch.tolist()]
+                    sl["raw_np"][:cur_b, 0] = fg_buf[slot_ids]
+                    try:
+                        yield {
+                            "day_idx": torch.as_tensor(ch, dtype=torch.int64),
+                            "raw_seq": sl["raw"][:cur_b],
+                        }
+                    finally:
+                        if sl["event"] is not None:
+                            sl["event"].record()
+                return
             with ThreadPoolExecutor(max_workers=2) as pool:
                 it = iter(chunks)
                 q: deque[tuple[np.ndarray, Any]] = deque()
