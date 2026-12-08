@@ -61,7 +61,7 @@ from thesis_sm.models.local_unet import MultiGroupSensorAdapter, SensorPhysicsAd
 
 
 def build_v2_model(exp_cfg: ExperimentConfig, device: torch.device, in_channels: int | None = None) -> nn.Module:
-    """Instantiate `local_res_attn_unet` or `hydro_st_net` from `exp_cfg.v2`."""
+    """Instantiate `local_res_attn_unet`, `local_res_attn_unet_tcn`, or `hydro_st_net` from `exp_cfg.v2`."""
     v2 = exp_cfg.v2
     arch = str(v2.arch).strip()
     n_in = int(in_channels) if in_channels is not None else int(v2.in_channels)
@@ -72,6 +72,27 @@ def build_v2_model(exp_cfg: ExperimentConfig, device: torch.device, in_channels:
             out_channels=1,
             channels=v2.unet_channels,
             norm_groups=v2.norm_groups,
+            decoder_dropout=v2.spatial_dropout,
+            pad_multiple=v2.pad_multiple,
+            static_channels=8,
+            use_static_film=v2.use_static_film,
+            use_spca=v2.use_spca,
+            spca_mode=v2.spca_mode,
+            static_noise_std=v2.static_noise_std,
+            static_dropout=v2.static_dropout,
+        )
+    elif arch == "local_res_attn_unet_tcn":
+        model = build_model(
+            arch,
+            in_channels=n_in,
+            out_channels=1,
+            channels=v2.unet_channels,
+            temporal_channels=v2.temporal_channels,
+            temporal_dilations=v2.temporal_dilations,
+            temporal_fusion=v2.temporal_fusion,
+            temporal_channel_set=v2.temporal_channel_set,
+            norm_groups=v2.norm_groups,
+            temporal_dropout=v2.temporal_dropout,
             decoder_dropout=v2.spatial_dropout,
             pad_multiple=v2.pad_multiple,
             static_channels=8,
@@ -99,7 +120,10 @@ def build_v2_model(exp_cfg: ExperimentConfig, device: torch.device, in_channels:
             static_dropout=v2.static_dropout,
         )
     else:
-        raise ValueError(f"Unsupported v2 model arch {arch!r}; expected 'local_res_attn_unet' or 'hydro_st_net'")
+        raise ValueError(
+            f"Unsupported v2 model arch {arch!r}; expected 'local_res_attn_unet', "
+            "'local_res_attn_unet_tcn', or 'hydro_st_net'"
+        )
     return model.to(device=device)
 
 
@@ -670,8 +694,8 @@ def train_v2_fold(
 
     max_train_days = 64 if smoke_test else None
     n_train_days = min(len(train_ds.active_days), max_train_days) if max_train_days else len(train_ds.active_days)
-    preproc_tr = PixelZGPUInputPreprocessor(train_ds, device=dev, channels_last=use_cl)
-    preproc_ev = PixelZGPUInputPreprocessor(eval_ds, device=dev, channels_last=use_cl)
+    preproc_tr = PixelZGPUInputPreprocessor(train_ds, device=dev, channels_last=use_cl, use_amp=bool(rt.use_amp and dev.type == "cuda"))
+    preproc_ev = PixelZGPUInputPreprocessor(eval_ds, device=dev, channels_last=use_cl, use_amp=bool(rt.use_amp and dev.type == "cuda"))
 
     is_multigroup = bool(v2.use_spca and v2.spca_mode != "binary")
     model = build_v2_model(exp_cfg, device=dev, in_channels=train_ds.n_channels)
@@ -777,36 +801,37 @@ def train_v2_fold(
     if use_compile:
         print("[torch.compile] Compiling v2 model (pre-warming train & eval shapes before cache alloc)...", flush=True)
         model = maybe_compile_model(model, enabled=True, smoke_test=smoke_test, mode="default")
-        if effective_seq_len == 1:
-            # Warm up compiled kernels while full host RAM is free (before allocating fg_cache / patch_buf)
-            h_g, w_g = train_ds.grid_shape
-            p_w = min(v2.patch_size, h_g, w_g)
-            c_in = int(train_ds.n_channels)
-            x_tr = torch.zeros((v2.batch_size, c_in, p_w, p_w), dtype=torch.float32, device=dev)
-            sat_tr = torch.full((v2.batch_size, 1, p_w, p_w), 0.45, dtype=torch.float32, device=dev)
-            st_tr = torch.zeros((v2.batch_size, 8, p_w, p_w), dtype=torch.float32, device=dev)
-            if use_cl:
-                x_tr = x_tr.contiguous(memory_format=torch.channels_last)
-                st_tr = st_tr.contiguous(memory_format=torch.channels_last)
-            model.train()
-            with amp_autocast(dev, enabled=use_amp):
-                p1, p2 = _model_forward_pair(model, x_tr, sat_tr, st_tr, v2.use_static_film)
-                (p1.mean() + 0.0 * p2.mean()).backward()
-            model.zero_grad(set_to_none=True)
-            del x_tr, sat_tr, st_tr, p1, p2
+        # Warm up compiled kernels while full host RAM is free (before allocating fg_cache / patch_buf)
+        h_g, w_g = train_ds.grid_shape
+        p_w = min(v2.patch_size, h_g, w_g)
+        c_in = int(train_ds.n_channels)
+        tr_shape = (v2.batch_size, c_in, p_w, p_w) if effective_seq_len == 1 else (v2.batch_size, c_in, effective_seq_len, p_w, p_w)
+        x_tr = torch.zeros(tr_shape, dtype=torch.float32, device=dev)
+        sat_tr = torch.full((v2.batch_size, 1, p_w, p_w), 0.45, dtype=torch.float32, device=dev)
+        st_tr = torch.zeros((v2.batch_size, 8, p_w, p_w), dtype=torch.float32, device=dev)
+        if use_cl:
+            x_tr = x_tr.contiguous(memory_format=torch.channels_last)
+            st_tr = st_tr.contiguous(memory_format=torch.channels_last)
+        model.train()
+        with amp_autocast(dev, enabled=use_amp):
+            p1, p2 = _model_forward_pair(model, x_tr, sat_tr, st_tr, v2.use_static_film)
+            (p1.mean() + 0.0 * p2.mean()).backward()
+        model.zero_grad(set_to_none=True)
+        del x_tr, sat_tr, st_tr, p1, p2
 
-            x_ev = torch.zeros((v2.eval_batch_size, c_in, h_g, w_g), dtype=torch.float32, device=dev)
-            sat_ev = torch.full((v2.eval_batch_size, 1, h_g, w_g), 0.45, dtype=torch.float32, device=dev)
-            st_ev = torch.zeros((v2.eval_batch_size, 8, h_g, w_g), dtype=torch.float32, device=dev)
-            if use_cl:
-                x_ev = x_ev.contiguous(memory_format=torch.channels_last)
-                st_ev = st_ev.contiguous(memory_format=torch.channels_last)
-            model.eval()
-            with torch.inference_mode(), amp_autocast(dev, enabled=use_amp):
-                _model_forward_pair(model, x_ev, sat_ev, st_ev, v2.use_static_film)
-            del x_ev, sat_ev, st_ev
-            torch.cuda.synchronize(dev)
-            torch.cuda.reset_peak_memory_stats(dev)
+        ev_shape = (v2.eval_batch_size, c_in, h_g, w_g) if effective_seq_len == 1 else (v2.eval_batch_size, c_in, effective_seq_len, h_g, w_g)
+        x_ev = torch.zeros(ev_shape, dtype=torch.float32, device=dev)
+        sat_ev = torch.full((v2.eval_batch_size, 1, h_g, w_g), 0.45, dtype=torch.float32, device=dev)
+        st_ev = torch.zeros((v2.eval_batch_size, 8, h_g, w_g), dtype=torch.float32, device=dev)
+        if use_cl:
+            x_ev = x_ev.contiguous(memory_format=torch.channels_last)
+            st_ev = st_ev.contiguous(memory_format=torch.channels_last)
+        model.eval()
+        with torch.inference_mode(), amp_autocast(dev, enabled=use_amp):
+            _model_forward_pair(model, x_ev, sat_ev, st_ev, v2.use_static_film)
+        del x_ev, sat_ev, st_ev
+        torch.cuda.synchronize(dev)
+        torch.cuda.reset_peak_memory_stats(dev)
 
     bias_maps = (
         (
@@ -847,7 +872,7 @@ def train_v2_fold(
                         extra_ml_params[f"mrms_{k_m}"] = train_ds.extra_meta[k_m]
             mlog.log_params(
                 {
-                    "track": "exp01" if v2.extra_feature_channels else "exp00_v2",
+                    "track": "exp02" if v2.arch == "local_res_attn_unet_tcn" else ("exp01" if v2.extra_feature_channels else "exp00_v2"),
                     "mode": mode,
                     "fold": int(fold),
                     "eval_fold": int(eval_fold),
@@ -989,6 +1014,7 @@ def train_v2_fold(
                         batch_size=v2.batch_size,
                         max_days=max_train_days,
                         drop_last=not smoke_test,
+                        pin_memory=(dev.type == "cuda"),
                     ),
                 )
                 for ep_i in range(start_epoch, epochs)
@@ -1009,6 +1035,8 @@ def train_v2_fold(
                         if (not smoke_test) and len(bias_days_pool) > max_bias_days:
                             idx_sub = np.linspace(0, len(bias_days_pool) - 1, max_bias_days, dtype=int)
                             bias_days_pool = bias_days_pool[idx_sub]
+                    if dev.type == "cuda" and effective_seq_len > 1:
+                        torch.cuda.empty_cache()
                     sum_e, cnt_e = compute_exact_v2_bias(
                         model=model,
                         ds=train_ds,
@@ -1021,6 +1049,8 @@ def train_v2_fold(
                         pad_eval_bs=pad_eval_bs,
                         bias_slot_map=bias_slot_map,
                     )
+                    if dev.type == "cuda" and effective_seq_len > 1:
+                        torch.cuda.empty_cache()
                     bias_tracker.set_epoch_biases(sum_e, cnt_e)
 
                 model.train()
@@ -1168,14 +1198,19 @@ def train_v2_fold(
                     "lr": lr_now,
                 }
 
-                # Evaluate EMA weights: every epoch for L=1 inner_val, every 10 epochs for temporal seq_len>1 inner_val;
+                # Evaluate EMA weights: configurable cadence for inner_val;
                 # in cv5 (non-smoke), evaluate strictly once after training completes.
                 if mode == "cv5" and (not smoke_test):
                     run_eval_now = False
                 elif smoke_test or epoch == epochs - 1:
                     run_eval_now = True
                 elif mode == "inner_val":
-                    run_eval_now = True if effective_seq_len == 1 else ((epoch + 1) % 10 == 0)
+                    eval_every = (
+                        int(v2.eval_every_epochs)
+                        if v2.eval_every_epochs is not None
+                        else (1 if effective_seq_len == 1 else 2)
+                    )
+                    run_eval_now = (eval_every == 1) or ((epoch + 1) % eval_every == 0)
                 else:
                     run_eval_now = False
                 val_m: dict[str, Any] = {}
@@ -1188,12 +1223,18 @@ def train_v2_fold(
                         eval_days_fast = eval_days_fast_cached
                         eval_df_fast = eval_df_fast_cached
                     elif (not smoke_test) and mode == "inner_val":
-                        eval_stride = 12 if effective_seq_len > 1 else 4
+                        eval_stride = (
+                            int(v2.inner_eval_stride)
+                            if v2.inner_eval_stride is not None
+                            else (4 if effective_seq_len == 1 else 6)
+                        )
                         eval_days_fast = eval_days[::eval_stride]
                         eval_df_fast = eval_df[eval_df["time_idx"].isin(set(eval_days_fast.tolist()))].reset_index(drop=True)
                     else:
                         eval_days_fast = eval_days
                         eval_df_fast = eval_df
+                    if dev.type == "cuda" and effective_seq_len > 1:
+                        torch.cuda.empty_cache()
                     val_m, _ = evaluate_v2_split(
                         model=model,
                         ema=ema,
@@ -1211,6 +1252,8 @@ def train_v2_fold(
                         fast_eval=True,
                         pad_eval_bs=pad_eval_bs,
                     )
+                    if dev.type == "cuda" and effective_seq_len > 1:
+                        torch.cuda.empty_cache()
                     score_now = float(val_m.get("cal_ubrmse", val_m["ubrmse"])) if v2.use_spca else float(val_m["ubrmse"])
                     r_9k = float(val_m.get("pearson_r_9km", float("nan")))
                     r2_9k = float(val_m.get("r2_9km", float("nan")))
@@ -1354,6 +1397,8 @@ def train_v2_fold(
         if best_ckpt.get("ema_state_dict"):
             ema.load_state_dict(best_ckpt["ema_state_dict"])
 
+        if dev.type == "cuda" and effective_seq_len > 1:
+            torch.cuda.empty_cache()
         final_m, df_preds = evaluate_v2_split(
             model=model,
             ema=ema,
@@ -1371,6 +1416,8 @@ def train_v2_fold(
             fast_eval=False,
             pad_eval_bs=pad_eval_bs,
         )
+        if dev.type == "cuda" and effective_seq_len > 1:
+            torch.cuda.empty_cache()
         assert df_preds is not None
         spca_params: dict[str, Any] | None = None
         if v2.use_spca and unwrap_model(model).spca is not None:
