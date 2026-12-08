@@ -305,10 +305,16 @@ class V2TrainConfig:
     min_pearson_r_9km: float = 0.90
     min_r2_9km: float | None = None
     save_every_steps: int = 200
+    extra_feature_dir: Path | None = None
+    extra_feature_channels: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         self.unet_channels = tuple(int(c) for c in self.unet_channels)
         self.temporal_dilations = tuple(int(d) for d in self.temporal_dilations)
+        self.extra_feature_dir = Path(self.extra_feature_dir) if self.extra_feature_dir is not None else None
+        self.extra_feature_channels = tuple(str(c) for c in self.extra_feature_channels)
+        if self.extra_feature_channels and self.extra_feature_dir is None:
+            raise ValueError("extra_feature_dir must be set when extra_feature_channels is non-empty")
         if self.seq_len < 1 or self.patch_size < 16 or self.slab_days < self.seq_len:
             raise ValueError("Invalid seq_len / patch_size / slab_days in V2TrainConfig")
         if self.epochs < 1 or self.lr <= 0.0:

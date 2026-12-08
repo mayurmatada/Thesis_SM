@@ -59,14 +59,15 @@ from thesis_sm.models import build_model
 from thesis_sm.models.local_unet import MultiGroupSensorAdapter, SensorPhysicsAdapter
 
 
-def build_v2_model(exp_cfg: ExperimentConfig, device: torch.device) -> nn.Module:
+def build_v2_model(exp_cfg: ExperimentConfig, device: torch.device, in_channels: int | None = None) -> nn.Module:
     """Instantiate `local_res_attn_unet` or `hydro_st_net` from `exp_cfg.v2`."""
     v2 = exp_cfg.v2
     arch = str(v2.arch).strip()
+    n_in = int(in_channels) if in_channels is not None else int(v2.in_channels)
     if arch == "local_res_attn_unet":
         model = build_model(
             arch,
-            in_channels=v2.in_channels,
+            in_channels=n_in,
             out_channels=1,
             channels=v2.unet_channels,
             norm_groups=v2.norm_groups,
@@ -82,7 +83,7 @@ def build_v2_model(exp_cfg: ExperimentConfig, device: torch.device) -> nn.Module
     elif arch == "hydro_st_net":
         model = build_model(
             arch,
-            in_channels=v2.in_channels,
+            in_channels=n_in,
             out_channels=1,
             hidden_channels=v2.hidden_channels,
             temporal_dilations=v2.temporal_dilations,
@@ -637,6 +638,8 @@ def train_v2_fold(
         seed=fold_seed,
         year_stratified=v2.year_stratified_sampling,
         spca_mode=v2.spca_mode,
+        extra_feature_dir=v2.extra_feature_dir,
+        extra_feature_channels=v2.extra_feature_channels,
     )
     eval_ds = PixelZTemporalDataset(
         compiled_dir=exp_cfg.data.compiled_dir,
@@ -649,6 +652,8 @@ def train_v2_fold(
         seed=fold_seed,
         year_stratified=False,
         spca_mode=v2.spca_mode,
+        extra_feature_dir=v2.extra_feature_dir,
+        extra_feature_channels=v2.extra_feature_channels,
     )
     df_all = load_enriched_ground_obs(exp_cfg.data.compiled_dir, exp_cfg.data.downscale_dir)
     eval_df = df_all[df_all["fold"] == eval_fold].copy().reset_index(drop=True)
@@ -668,7 +673,7 @@ def train_v2_fold(
     preproc_ev = PixelZGPUInputPreprocessor(eval_ds, device=dev, channels_last=use_cl)
 
     is_multigroup = bool(v2.use_spca and v2.spca_mode != "binary")
-    model = build_v2_model(exp_cfg, device=dev)
+    model = build_v2_model(exp_cfg, device=dev, in_channels=train_ds.n_channels)
     if is_multigroup:
         spca_init = unwrap_model(model).spca
         assert isinstance(spca_init, MultiGroupSensorAdapter)
@@ -709,6 +714,8 @@ def train_v2_fold(
     print(f"EXP-00 v2 ({exp_cfg.name}) | arch={v2.arch} | mode={mode} | fold={fold} (eval_fold={eval_fold})", flush=True)
     print(f"Device: {_device_label(dev)} | AMP={use_amp} | ch_last={use_cl} | compile={use_compile} | fp16_cache={train_ds.use_fp16_cache} | seq_len={effective_seq_len} | patch={v2.patch_size} | params={param_count:,}", flush=True)
     print(f"Static-FiLM={v2.use_static_film} | SPCA={v2.use_spca} ({v2.spca_mode}) | l_9km_corr={v2.lambda_9km_corr} | l_mass_raw={v2.lambda_mass_raw}", flush=True)
+    if v2.extra_feature_channels:
+        print(f"Extra channels ({len(v2.extra_feature_channels)}): {list(v2.extra_feature_channels)} | in_channels={train_ds.n_channels}", flush=True)
     if is_multigroup:
         act_g = [g for i, g in enumerate(train_ds.group_names) if i != 0 and bool(train_ds.seen_group_mask[i])]
         uns_g = [g for i, g in enumerate(train_ds.group_names) if i != 0 and not bool(train_ds.seen_group_mask[i])]
@@ -802,15 +809,22 @@ def train_v2_fold(
             print(f"MLflow Run: {run_name} (run_id={mlog.run_id}) | URL: {mlog.run_url()}", flush=True)
             print(f"MLflow UI : {mlog.ui_command()}", flush=True)
         if resumed_run_id is None:
+            extra_ml_params: dict[str, Any] = {}
+            if train_ds.extra_meta is not None:
+                for k_m in ("cutoff_utc_hour", "native_resolution_km", "v12_switch_date"):
+                    if k_m in train_ds.extra_meta:
+                        extra_ml_params[f"mrms_{k_m}"] = train_ds.extra_meta[k_m]
             mlog.log_params(
                 {
-                    "track": "exp00_v2",
+                    "track": "exp01" if v2.extra_feature_channels else "exp00_v2",
                     "mode": mode,
                     "fold": int(fold),
                     "eval_fold": int(eval_fold),
                     "train_folds": list(train_folds),
+                    "in_channels": int(train_ds.n_channels),
                     "param_count": param_count,
                     "smoke_test": bool(smoke_test),
+                    **extra_ml_params,
                     **exp_cfg.to_dict(),
                 }
             )
@@ -1444,6 +1458,8 @@ def run_v2_experiment(
         from thesis_sm.modeling.pixel_climatology import PIXEL_Z_CHANNELS
         from thesis_sm.modeling.pixelz_lgbm import FORCING_CHANNELS
         feature_names = [f"{c}_z" for c in PIXEL_Z_CHANNELS] + list(FORCING_CHANNELS)
+        if exp_cfg.v2.extra_feature_channels:
+            feature_names = feature_names + list(exp_cfg.v2.extra_feature_channels)
         if exp_cfg.v2.use_static_film:
             feature_names = feature_names + [
                 "dem_1km", "slope_1km", "slope_std_1km", "twi_1km",

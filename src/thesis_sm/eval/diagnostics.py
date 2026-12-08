@@ -61,6 +61,35 @@ def tag_season(dates: Sequence[Any] | pd.Series) -> np.ndarray:
     return np.where(np.isin(months, [12, 1, 2]), "winter", "warm")
 
 
+def tag_rain_regime(df: pd.DataFrame) -> np.ndarray:
+    """Classify rows into event-aligned rain / dry-down regimes using MRMS (or Daymet fallback)."""
+    n = len(df)
+    out = np.full(n, "unknown", dtype=object)
+    has_mrms = all(c in df.columns for c in ("mrms_prcp_6h", "mrms_prcp_24h", "mrms_prcp_72h"))
+    if has_mrms:
+        p6 = df["mrms_prcp_6h"].to_numpy(dtype=np.float64)
+        p24 = df["mrms_prcp_24h"].to_numpy(dtype=np.float64)
+        p72 = df["mrms_prcp_72h"].to_numpy(dtype=np.float64)
+        fin = np.isfinite(p6) & np.isfinite(p24) & np.isfinite(p72)
+        m_act = fin & (p6 >= 1.0)
+        m_rec = fin & (~m_act) & (p24 >= 2.0)
+        m_ear = fin & (~m_act) & (~m_rec) & (p72 >= 2.0)
+        m_dry = fin & (~m_act) & (~m_rec) & (~m_ear)
+        out[m_act] = "active_rain_6h"
+        out[m_rec] = "recent_rain_24h"
+        out[m_ear] = "early_drydown_72h"
+        out[m_dry] = "extended_dry"
+        return out
+
+    if "days_since_rain" in df.columns:
+        dsr = df["days_since_rain"].to_numpy(dtype=np.float64)
+        fin = np.isfinite(dsr)
+        out[fin & (dsr < 0.5)] = "recent_rain_24h"
+        out[fin & (dsr >= 0.5) & (dsr <= 3.0)] = "early_drydown_72h"
+        out[fin & (dsr > 3.0)] = "extended_dry"
+    return out
+
+
 def tag_clay_bins(
     clay_pct: Sequence[float] | np.ndarray | pd.Series,
     edges: tuple[float, float] = (15.0, 22.0),
@@ -230,6 +259,35 @@ def evaluate_predictions_table(
                 }
             lst_strat["by_fold"] = per_fold_imp
         report["by_lst_imputed"] = lst_strat
+
+    if any(c in pdf.columns for c in ("mrms_prcp_24h", "days_since_rain")):
+        regimes = tag_rain_regime(pdf)
+        by_regime: dict[str, Any] = {}
+        for rname in ("active_rain_6h", "recent_rain_24h", "early_drydown_72h", "extended_dry"):
+            rm = regimes == rname
+            if np.any(rm):
+                by_regime[rname] = compute_core_metrics(pred[rm], obs[rm])
+        if by_regime:
+            report["by_rain_regime"] = by_regime
+
+    if "mrms_prcp_24h" in pdf.columns:
+        p24 = pdf["mrms_prcp_24h"].to_numpy(dtype=np.float64)
+        fin24 = np.isfinite(p24)
+        if np.any(fin24):
+            heavy = fin24 & (p24 >= 10.0)
+            non_heavy = fin24 & (p24 < 10.0)
+            report["by_heavy_rain"] = {
+                "heavy_24h_ge_10mm": compute_core_metrics(pred[heavy], obs[heavy]),
+                "non_heavy_24h_lt_10mm": compute_core_metrics(pred[non_heavy], obs[non_heavy]),
+            }
+        if "date" in pdf.columns:
+            d_str = pd.to_datetime(pdf["date"]).dt.strftime("%Y-%m-%d").to_numpy()
+            m_v11 = d_str < "2020-10-15"
+            m_v12 = d_str >= "2020-10-15"
+            report["by_mrms_era"] = {
+                "v11_2015_2020": compute_core_metrics(pred[m_v11], obs[m_v11]),
+                "v12_2020_2025": compute_core_metrics(pred[m_v12], obs[m_v12]),
+            }
 
     return report
 
@@ -1258,11 +1316,16 @@ def export_v2_diagnostic_maps(
             "arch", "in_channels", "seq_len", "hidden_channels", "unet_channels",
             "temporal_dilations", "norm_groups", "pad_multiple", "temporal_dropout",
             "spatial_dropout", "use_static_film", "use_spca", "spca_mode", "static_noise_std", "static_dropout",
+            "extra_feature_dir", "extra_feature_channels",
         ):
             if attr in ckpt_v2:
                 val = ckpt_v2[attr]
                 if attr in ("unet_channels", "temporal_dilations"):
                     val = tuple(int(v) for v in val)
+                elif attr == "extra_feature_channels":
+                    val = tuple(str(v) for v in val)
+                elif attr == "extra_feature_dir" and val is not None:
+                    val = Path(val)
                 setattr(cfg_k.v2, attr, val)
 
         eff_seq = 1 if cfg_k.v2.arch == "local_res_attn_unet" else int(cfg_k.v2.seq_len)
@@ -1276,6 +1339,8 @@ def export_v2_diagnostic_maps(
             patch_size=cfg_k.v2.patch_size,
             slab_days=cfg_k.v2.slab_days,
             year_stratified=False,
+            extra_feature_dir=cfg_k.v2.extra_feature_dir,
+            extra_feature_channels=cfg_k.v2.extra_feature_channels,
         )
         preproc = PixelZGPUInputPreprocessor(ds, device=dev, channels_last=use_cl)
         model = build_v2_model(cfg_k, device=dev)
@@ -1355,3 +1420,118 @@ def export_v2_diagnostic_maps(
     meta_p = out_p.with_name(out_p.stem + "_meta.json")
     _atomic_write_json(meta_p, meta_out)
     return meta_out
+
+
+def _load_eval_report_from_run_dir(run_dir: Path) -> dict[str, Any] | None:
+    rep_p = run_dir / "eval_report.json"
+    if rep_p.exists():
+        with rep_p.open("r", encoding="utf-8") as f:
+            rep = json.load(f)
+    else:
+        parq_files = sorted(run_dir.glob("preds_fold_*.parquet"))
+        if not parq_files:
+            return None
+        dfs = [pd.read_parquet(p) for p in parq_files]
+        df_all = pd.concat(dfs, ignore_index=True)
+        pred_col = "pred_cal" if "pred_cal" in df_all.columns else ("pred" if "pred" in df_all.columns else "theta_phys")
+        rep = evaluate_predictions_table(df_all, pred_col=pred_col, obs_col="obs", coarse_col="smap")
+
+    # Attach 9km consistency if available in summary_9km_and_porosity.json
+    s9_p = run_dir / "summary_9km_and_porosity.json"
+    if "consistency_9km" not in rep and s9_p.exists():
+        with s9_p.open("r", encoding="utf-8") as f:
+            s9 = json.load(f)
+        if "r2_9km" in s9:
+            rep["consistency_9km"] = s9
+    return rep
+
+
+def build_exp01_ablation_report(
+    ref_dir: str | Path,
+    exp01_dir: str | Path,
+    out_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Compare all EXP-01 variants against the locked EXP-00 v2 reference (`cv5_film_spca_sfam`)."""
+    ref_p = Path(ref_dir)
+    e01_p = Path(exp01_dir)
+    out_p = Path(out_dir) if out_dir is not None else e01_p
+    out_p.mkdir(parents=True, exist_ok=True)
+
+    ref_rep = _load_eval_report_from_run_dir(ref_p)
+    if ref_rep is None:
+        raise FileNotFoundError(f"Reference eval_report.json or preds_fold_*.parquet not found in {ref_p}")
+
+    # Support nested cv5* dirs (e.g. exp01/mrms_6h/cv5_film_spca_sfam) or direct variant dirs
+    cand_dirs: list[tuple[str, Path]] = []
+    if e01_p.exists():
+        for sub in sorted(e01_p.iterdir()):
+            if not sub.is_dir():
+                continue
+            if (sub / "eval_report.json").exists() or list(sub.glob("preds_fold_*.parquet")):
+                cand_dirs.append((sub.name, sub))
+            else:
+                for nested in sorted(sub.iterdir()):
+                    if nested.is_dir() and (
+                        (nested / "eval_report.json").exists() or list(nested.glob("preds_fold_*.parquet"))
+                    ):
+                        cand_dirs.append((f"{sub.name}/{nested.name}", nested))
+
+    variants: dict[str, Any] = {}
+    for label, cdir in cand_dirs:
+        cand_rep = _load_eval_report_from_run_dir(cdir)
+        if cand_rep is None:
+            continue
+        gate = check_promotion_gate(cand_rep, ref_rep)
+        ov = cand_rep.get("overall", {})
+        st_ns = cand_rep.get("station_summary", {}).get("non_soilscape", {})
+        variants[label] = {
+            "run_dir": str(cdir),
+            "overall": ov,
+            "station_non_soilscape": st_ns,
+            "by_rain_regime": cand_rep.get("by_rain_regime", {}),
+            "by_heavy_rain": cand_rep.get("by_heavy_rain", {}),
+            "by_mrms_era": cand_rep.get("by_mrms_era", {}),
+            "promotion_gate": gate,
+        }
+
+    ref_ov = ref_rep.get("overall", {})
+    ref_st = ref_rep.get("station_summary", {}).get("non_soilscape", {})
+    report = {
+        "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "reference_dir": str(ref_p),
+        "reference_overall": ref_ov,
+        "reference_station_non_soilscape": ref_st,
+        "variants": variants,
+    }
+    _atomic_write_json(out_p / "exp01_ablation_report.json", report)
+
+    lines = [
+        "# EXP-01 Ablation & Promotion Gate Report",
+        "",
+        f"- **Reference (`cv5_film_spca_sfam`):** ubRMSE={ref_ov.get('ubrmse', float('nan')):.4f}, "
+        f"RMSE={ref_ov.get('rmse', float('nan')):.4f}, Bias={ref_ov.get('bias', float('nan')):+.4f}, "
+        f"R={ref_ov.get('r', float('nan')):.4f}, R²={ref_ov.get('r2', float('nan')):+.4f}, "
+        f"StMed R²={ref_st.get('median_r_sq', float('nan')):.4f}",
+        "",
+        "| Variant | ubRMSE | ΔubRMSE | RMSE | Bias | R | R² | StMed R² | Folds Improved | Gate |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for label, v in variants.items():
+        ov = v["overall"]
+        st = v["station_non_soilscape"]
+        g = v["promotion_gate"]
+        lines.append(
+            f"| {label} | {ov.get('ubrmse', float('nan')):.4f} | "
+            f"{g.get('abs_ubrmse_gain', float('nan')):+.4f} | "
+            f"{ov.get('rmse', float('nan')):.4f} | "
+            f"{ov.get('bias', float('nan')):+.4f} | "
+            f"{ov.get('r', float('nan')):.4f} | "
+            f"{ov.get('r2', float('nan')):+.4f} | "
+            f"{st.get('median_r_sq', float('nan')):.4f} | "
+            f"{g.get('folds_improved_count', 0)}/5 | "
+            f"{'PASS' if g.get('passed') else 'FAIL'} |"
+        )
+    md_tmp = out_p / "exp01_ablation_report.md.tmp"
+    md_tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(md_tmp, out_p / "exp01_ablation_report.md")
+    return report

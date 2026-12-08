@@ -213,6 +213,12 @@ def load_enriched_ground_obs(compiled_dir: str | Path, downscale_dir: str | Path
     )
     try:
         smap_vals = np.asarray(dyn_mm[t_idx, sm_idx, rows, cols], dtype=np.float32)
+        if "prcp" in dyn_names and "daymet_prcp" not in df.columns:
+            df["daymet_prcp"] = np.asarray(dyn_mm[t_idx, dyn_names.index("prcp"), rows, cols], dtype=np.float32)
+        if "days_since_rain" in dyn_names and "days_since_rain" not in df.columns:
+            df["days_since_rain"] = np.asarray(
+                dyn_mm[t_idx, dyn_names.index("days_since_rain"), rows, cols], dtype=np.float32
+            )
     finally:
         del dyn_mm
 
@@ -242,6 +248,30 @@ def load_enriched_ground_obs(compiled_dir: str | Path, downscale_dir: str | Path
             df["lst_imputed_mask"] = np.asarray(lst_mm[t_idx, imp_idx, rows, cols], dtype=np.float32)
         finally:
             del lst_mm
+
+    mrms_dir = ddir / "extra_features" / "mrms_precip"
+    mrms_meta_p = mrms_dir / "mrms_meta.json"
+    mrms_dat_p = mrms_dir / "mrms_precip_1km.dat"
+    if mrms_meta_p.exists() and mrms_dat_p.exists():
+        with mrms_meta_p.open("r", encoding="utf-8") as f:
+            mrms_meta = json.load(f)
+        m_names = list(mrms_meta.get("channel_names", []))
+        m_days = int(mrms_meta.get("n_days", n_days))
+        m_h, m_w = map(int, mrms_meta.get("grid_shape", [h, w]))
+        if m_days == n_days and (m_h, m_w) == (h, w) and m_names:
+            mrms_mm = np.memmap(
+                mrms_dat_p,
+                dtype=np.float16,
+                mode="r",
+                shape=(m_days, len(m_names), m_h, m_w),
+            )
+            try:
+                for col_name in ("mrms_prcp_6h", "mrms_prcp_24h", "mrms_prcp_72h", "mrms_valid_24h"):
+                    if col_name in m_names and col_name not in df.columns:
+                        c_i = m_names.index(col_name)
+                        df[col_name] = np.asarray(mrms_mm[t_idx, c_i, rows, cols], dtype=np.float32)
+            finally:
+                del mrms_mm
 
     return df
 

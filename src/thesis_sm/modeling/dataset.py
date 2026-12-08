@@ -799,6 +799,8 @@ class PixelZTemporalDataset:
         seed: int = 42,
         year_stratified: bool = True,
         spca_mode: str = "binary",
+        extra_feature_dir: str | Path | None = None,
+        extra_feature_channels: Sequence[str] = (),
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -957,6 +959,66 @@ class PixelZTemporalDataset:
             for c in FORCING_CHANNELS
         ]
 
+        self.n_base_raw = int(self.n_raw)
+        self.extra_feature_dir = Path(extra_feature_dir) if extra_feature_dir is not None else None
+        self.extra_feature_channels = tuple(str(c) for c in extra_feature_channels)
+        self.extra_mm: np.memmap | None = None
+        self.extra_sel_idx: list[int] = []
+        self.extra_src_idx: list[int] = []
+        self.extra_log1p_flags: list[bool] = []
+        self.extra_means: list[float] = []
+        self.extra_inv_stds: list[float] = []
+        self.extra_meta: dict[str, Any] | None = None
+
+        if self.extra_feature_channels:
+            if self.extra_feature_dir is None:
+                raise ValueError("extra_feature_dir must be provided when extra_feature_channels is non-empty")
+            meta_cand = self.extra_feature_dir / "mrms_meta.json"
+            if not meta_cand.exists():
+                meta_cand = self.extra_feature_dir / "meta.json"
+            scalers_cand = self.extra_feature_dir / "mrms_scalers.json"
+            if not scalers_cand.exists():
+                scalers_cand = self.extra_feature_dir / "scalers.json"
+            with meta_cand.open("r", encoding="utf-8") as f:
+                extra_meta = json.load(f)
+            with scalers_cand.open("r", encoding="utf-8") as f:
+                extra_scalers = json.load(f)
+            if int(extra_meta["n_days"]) != self.n_days or tuple(extra_meta["grid_shape"]) != self.grid_shape:
+                raise ValueError(
+                    f"Extra feature shape mismatch: got {(extra_meta['n_days'], extra_meta['grid_shape'])}, "
+                    f"expected {(self.n_days, self.grid_shape)}"
+                )
+            if fold_key not in extra_scalers:
+                raise KeyError(f"Missing {fold_key!r} in {scalers_cand}")
+            extra_all_names = list(extra_meta["channel_names"])
+            missing_ch = [c for c in self.extra_feature_channels if c not in extra_all_names]
+            if missing_ch:
+                raise ValueError(f"Requested extra_feature_channels not found in {meta_cand}: {missing_ch}")
+
+            dat_name = str(extra_meta.get("dat_file", "mrms_precip_1km.dat"))
+            self.extra_meta = extra_meta
+            self.extra_sel_idx = [extra_all_names.index(c) for c in self.extra_feature_channels]
+            self.extra_mm = np.memmap(
+                self.extra_feature_dir / dat_name,
+                dtype=np.float16,
+                mode="r",
+                shape=(self.n_days, len(extra_all_names), h, w),
+            )
+            extra_log1p_set = set(extra_meta.get("log1p_channels", []))
+            extra_fold_sc = extra_scalers[fold_key]
+            self.extra_log1p_flags = [c in extra_log1p_set for c in self.extra_feature_channels]
+            self.extra_means = [float(extra_fold_sc[c]["mean"]) for c in self.extra_feature_channels]
+            self.extra_inv_stds = [
+                1.0 / max(1e-6, float(extra_fold_sc[c]["std"])) for c in self.extra_feature_channels
+            ]
+            self.extra_src_idx = [self.n_base_raw + i for i in range(len(self.extra_feature_channels))]
+            self.n_raw = self.n_base_raw + len(self.extra_feature_channels)
+            self.raw_offsets = np.concatenate(
+                [self.raw_offsets, np.zeros(len(self.extra_feature_channels), dtype=np.float32)]
+            )
+            self.channel_names.extend(self.extra_feature_channels)
+            self.n_channels = len(self.channel_names)
+
         # Build sparse per-day ground observation lookup from ground_station_obs.parquet
         obs_path = self.downscale_dir / "ground_station_obs.parquet"
         df_obs = pd.read_parquet(obs_path)
@@ -1039,12 +1101,20 @@ class PixelZTemporalDataset:
         """Read consecutive days `[start_day, end_day)` (clamping `< 0` to day `0`) into `(T, n_raw, H, W)`."""
         h, w = self.grid_shape
         t_indices = [max(0, min(self.n_days - 1, d)) for d in range(start_day, end_day)]
+        n_base = self.n_base_raw
         if self.use_fp16_cache and self.raw_mm is not None:
-            if start_day >= 0 and end_day <= self.n_days:
+            if start_day >= 0 and end_day <= self.n_days and self.extra_mm is None:
                 return np.asarray(self.raw_mm[start_day:end_day], dtype=np.float16)
             out_fp16 = np.empty((len(t_indices), self.n_raw, h, w), dtype=np.float16)
-            for i, t in enumerate(t_indices):
-                out_fp16[i] = self.raw_mm[t]
+            if start_day >= 0 and end_day <= self.n_days:
+                out_fp16[:, :n_base] = self.raw_mm[start_day:end_day]
+                if self.extra_mm is not None:
+                    out_fp16[:, n_base:] = self.extra_mm[start_day:end_day][:, self.extra_sel_idx]
+            else:
+                for i, t in enumerate(t_indices):
+                    out_fp16[i, :n_base] = self.raw_mm[t]
+                    if self.extra_mm is not None:
+                        out_fp16[i, n_base:] = self.extra_mm[t, self.extra_sel_idx]
             return out_fp16
 
         assert self.dyn_mm is not None and self.lst_mm is not None
@@ -1057,12 +1127,16 @@ class PixelZTemporalDataset:
                 out[:, ds0:ds1] = self.dyn_mm[start_day:end_day, ss0:ss1]
             for ds0, ds1, ss0, ss1 in self.lst_runs:
                 out[:, n_rd + ds0 : n_rd + ds1] = self.lst_mm[start_day:end_day, ss0:ss1]
+            if self.extra_mm is not None:
+                out[:, n_base:] = np.asarray(self.extra_mm[start_day:end_day][:, self.extra_sel_idx], dtype=np.float32)
         else:
             for i, t in enumerate(t_indices):
                 for ds0, ds1, ss0, ss1 in self.dyn_runs:
                     out[i, ds0:ds1] = self.dyn_mm[t, ss0:ss1]
                 for ds0, ds1, ss0, ss1 in self.lst_runs:
                     out[i, n_rd + ds0 : n_rd + ds1] = self.lst_mm[t, ss0:ss1]
+                if self.extra_mm is not None:
+                    out[i, n_base:] = np.asarray(self.extra_mm[t, self.extra_sel_idx], dtype=np.float32)
 
         if self.dsmap_raw_pos is not None:
             for i, t in enumerate(t_indices):
@@ -1075,12 +1149,15 @@ class PixelZTemporalDataset:
         """Read non-contiguous day indices into `(len(day_indices), n_raw, H, W)` (`float16` if cached else `float32`)."""
         h, w = self.grid_shape
         idx_arr = np.asarray(day_indices, dtype=np.int64)
+        n_base = self.n_base_raw
         if self.use_fp16_cache and self.raw_mm is not None:
             out_fp16 = np.empty((len(idx_arr), self.n_raw, h, w), dtype=np.float16)
             if len(idx_arr) == 0:
                 return out_fp16
             clamped = np.clip(idx_arr, 0, self.n_days - 1)
-            out_fp16[:] = self.raw_mm[clamped]
+            out_fp16[:, :n_base] = self.raw_mm[clamped]
+            if self.extra_mm is not None:
+                out_fp16[:, n_base:] = self.extra_mm[clamped][:, self.extra_sel_idx]
             return out_fp16
 
         assert self.dyn_mm is not None and self.lst_mm is not None
@@ -1094,6 +1171,8 @@ class PixelZTemporalDataset:
                 out[i, ds0:ds1] = self.dyn_mm[t, ss0:ss1]
             for ds0, ds1, ss0, ss1 in self.lst_runs:
                 out[i, n_rd + ds0 : n_rd + ds1] = self.lst_mm[t, ss0:ss1]
+            if self.extra_mm is not None:
+                out[i, n_base:] = np.asarray(self.extra_mm[t, self.extra_sel_idx], dtype=np.float32)
             if t == 0 and self.dsmap_raw_pos is not None:
                 sl = out[i, self.dsmap_raw_pos]
                 out[i, self.dsmap_raw_pos] = np.where(np.isfinite(sl), sl, self.dsmap_day0_fill)
@@ -1429,25 +1508,36 @@ class PixelZTemporalDataset:
             all_needed_days = sorted(day_to_targets.keys())
             min_d, max_d = all_needed_days[0], all_needed_days[-1]
             c_len = max(1, int(chunk_days))
+            n_base = self.n_base_raw
             for d0 in range(min_d, max_d + 1, c_len):
                 d1 = min(max_d + 1, d0 + c_len)
                 # Skip empty chunks
                 chunk_days_present = [t for t in range(d0, d1) if t in day_to_targets]
                 if not chunk_days_present:
                     continue
-                if self.use_fp16_cache and len(chunk_days_present) >= int(0.6 * (d1 - d0)):
-                    slab = self._read_raw_days(d0, d1)
+                if self.use_fp16_cache and self.raw_mm is not None and len(chunk_days_present) >= int(0.6 * (d1 - d0)):
+                    # Slice directly from base and extra memmaps to avoid allocating/copying a merged slab
+                    base_slab = np.asarray(self.raw_mm[d0:d1], dtype=np.float16)
                     for t in chunk_days_present:
-                        day_grid = slab[t - d0]
+                        day_grid = base_slab[t - d0]
                         for ep_local, item_idx, r0, c0 in day_to_targets[t]:
-                            per_ep_patches[ep_local][item_idx] = day_grid[:, r0 : r0 + p, c0 : c0 + p]
+                            per_ep_patches[ep_local][item_idx, :n_base] = day_grid[:, r0 : r0 + p, c0 : c0 + p]
+                    del base_slab
+                    if self.extra_mm is not None:
+                        extra_slab = np.asarray(self.extra_mm[d0:d1], dtype=np.float16)
+                        sel_idx = self.extra_sel_idx
+                        for t in chunk_days_present:
+                            e_grid = extra_slab[t - d0]
+                            for ep_local, item_idx, r0, c0 in day_to_targets[t]:
+                                per_ep_patches[ep_local][item_idx, n_base:] = e_grid[sel_idx, r0 : r0 + p, c0 : c0 + p]
+                        del extra_slab
                 else:
                     slab = self._read_selected_days(chunk_days_present)
                     for idx_d, t in enumerate(chunk_days_present):
                         day_grid = slab[idx_d]
                         for ep_local, item_idx, r0, c0 in day_to_targets[t]:
                             per_ep_patches[ep_local][item_idx] = day_grid[:, r0 : r0 + p, c0 : c0 + p]
-                del slab
+                    del slab
 
         results: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         for ep, items, patches in zip(ep_list, per_ep_items, per_ep_patches):
@@ -1530,77 +1620,94 @@ class PixelZTemporalDataset:
                 }
             )
 
-        for b_start in range(0, len(ep_list), k_block):
-            sub_epochs = ep_list[b_start : b_start + k_block]
-            buffered = self.prefetch_patch_epochs(sub_epochs, max_days=max_days, margin=margin)
-            while buffered:
-                ep_idx, patches, t_arr, r0_arr, c0_arr = buffered.pop(0)
-                def _ep_iter(
-                    _patches: np.ndarray = patches,
-                    _t_arr: np.ndarray = t_arr,
-                    _r0_arr: np.ndarray = r0_arr,
-                    _c0_arr: np.ndarray = c0_arr,
-                ) -> Iterator[dict[str, torch.Tensor]]:
-                    n_total = len(_t_arr)
-                    slot_i = 0
-                    for b0 in range(0, n_total, bs):
-                        cur_b = min(bs, n_total - b0)
-                        if drop_last and cur_b < bs:
-                            continue
-                        sl = slots[slot_i]
-                        slot_i = (slot_i + 1) % n_slots
-                        if sl["event"] is not None:
-                            sl["event"].synchronize()
-                        sl["raw_np"][:cur_b, 0] = _patches[b0 : b0 + cur_b]
-                        sl["day_idx_np"][:cur_b] = _t_arr[b0 : b0 + cur_b]
-                        sl["r0_np"][:cur_b] = _r0_arr[b0 : b0 + cur_b]
-                        sl["c0_np"][:cur_b] = _c0_arr[b0 : b0 + cur_b]
-                        for i in range(cur_b):
-                            ya, ma, yd, md, ym, mm = self._build_day_targets(
-                                int(_t_arr[b0 + i]),
-                                r0=int(_r0_arr[b0 + i]),
-                                c0=int(_c0_arr[b0 + i]),
-                                ph=p,
-                                pw=p,
-                            )
-                            sl["y_all_np"][i] = ya
-                            sl["mask_all_np"][i] = ma
-                            sl["y_diel_np"][i] = yd
-                            sl["mask_diel_np"][i] = md
-                            sl["y_mat_np"][i] = ym
-                            sl["mask_mat_np"][i] = mm
-                            ysl, msl, psl = self._build_day_slot_targets(
-                                int(_t_arr[b0 + i]),
-                                r0=int(_r0_arr[b0 + i]),
-                                c0=int(_c0_arr[b0 + i]),
-                                ph=p,
-                                pw=p,
-                            )
-                            sl["y_slots_np"][i] = ysl
-                            sl["mask_slots_np"][i] = msl
-                            sl["prof_slots_np"][i] = psl
-                        try:
-                            yield {
-                                "day_idx": sl["day_idx"][:cur_b],
-                                "r0": sl["r0"][:cur_b],
-                                "c0": sl["c0"][:cur_b],
-                                "raw_seq": sl["raw"][:cur_b],
-                                "y_all": sl["y_all"][:cur_b],
-                                "mask_all": sl["mask_all"][:cur_b],
-                                "y_diel": sl["y_diel"][:cur_b],
-                                "mask_diel": sl["mask_diel"][:cur_b],
-                                "y_mat": sl["y_mat"][:cur_b],
-                                "mask_mat": sl["mask_mat"][:cur_b],
-                                "y_slots": sl["y_slots"][:cur_b],
-                                "mask_slots": sl["mask_slots"][:cur_b],
-                                "prof_slots": sl["prof_slots"][:cur_b],
-                            }
-                        finally:
+        blocks = [ep_list[b_start : b_start + k_block] for b_start in range(0, len(ep_list), k_block)]
+        bg_exec = ThreadPoolExecutor(max_workers=1)
+        buffered: list[Any] = []
+        try:
+            next_fut = bg_exec.submit(self.prefetch_patch_epochs, blocks[0], max_days=max_days, margin=margin)
+            for b_i in range(len(blocks)):
+                buffered = next_fut.result()
+                next_fut = None
+                has_next = (b_i + 1) < len(blocks)
+                while buffered:
+                    ep_idx, patches, t_arr, r0_arr, c0_arr = buffered.pop(0)
+                    # Overlap disk I/O of the next epoch block with GPU compute of this block
+                    # once at least one epoch has been popped to keep peak RAM swap-free.
+                    if has_next and next_fut is None:
+                        next_fut = bg_exec.submit(
+                            self.prefetch_patch_epochs,
+                            blocks[b_i + 1],
+                            max_days=max_days,
+                            margin=margin,
+                        )
+                    def _ep_iter(
+                        _patches: np.ndarray = patches,
+                        _t_arr: np.ndarray = t_arr,
+                        _r0_arr: np.ndarray = r0_arr,
+                        _c0_arr: np.ndarray = c0_arr,
+                    ) -> Iterator[dict[str, torch.Tensor]]:
+                        n_total = len(_t_arr)
+                        slot_i = 0
+                        for b0 in range(0, n_total, bs):
+                            cur_b = min(bs, n_total - b0)
+                            if drop_last and cur_b < bs:
+                                continue
+                            sl = slots[slot_i]
+                            slot_i = (slot_i + 1) % n_slots
                             if sl["event"] is not None:
-                                sl["event"].record()
+                                sl["event"].synchronize()
+                            sl["raw_np"][:cur_b, 0] = _patches[b0 : b0 + cur_b]
+                            sl["day_idx_np"][:cur_b] = _t_arr[b0 : b0 + cur_b]
+                            sl["r0_np"][:cur_b] = _r0_arr[b0 : b0 + cur_b]
+                            sl["c0_np"][:cur_b] = _c0_arr[b0 : b0 + cur_b]
+                            for i in range(cur_b):
+                                ya, ma, yd, md, ym, mm = self._build_day_targets(
+                                    int(_t_arr[b0 + i]),
+                                    r0=int(_r0_arr[b0 + i]),
+                                    c0=int(_c0_arr[b0 + i]),
+                                    ph=p,
+                                    pw=p,
+                                )
+                                sl["y_all_np"][i] = ya
+                                sl["mask_all_np"][i] = ma
+                                sl["y_diel_np"][i] = yd
+                                sl["mask_diel_np"][i] = md
+                                sl["y_mat_np"][i] = ym
+                                sl["mask_mat_np"][i] = mm
+                                ysl, msl, psl = self._build_day_slot_targets(
+                                    int(_t_arr[b0 + i]),
+                                    r0=int(_r0_arr[b0 + i]),
+                                    c0=int(_c0_arr[b0 + i]),
+                                    ph=p,
+                                    pw=p,
+                                )
+                                sl["y_slots_np"][i] = ysl
+                                sl["mask_slots_np"][i] = msl
+                                sl["prof_slots_np"][i] = psl
+                            try:
+                                yield {
+                                    "day_idx": sl["day_idx"][:cur_b],
+                                    "r0": sl["r0"][:cur_b],
+                                    "c0": sl["c0"][:cur_b],
+                                    "raw_seq": sl["raw"][:cur_b],
+                                    "y_all": sl["y_all"][:cur_b],
+                                    "mask_all": sl["mask_all"][:cur_b],
+                                    "y_diel": sl["y_diel"][:cur_b],
+                                    "mask_diel": sl["mask_diel"][:cur_b],
+                                    "y_mat": sl["y_mat"][:cur_b],
+                                    "mask_mat": sl["mask_mat"][:cur_b],
+                                    "y_slots": sl["y_slots"][:cur_b],
+                                    "mask_slots": sl["mask_slots"][:cur_b],
+                                    "prof_slots": sl["prof_slots"][:cur_b],
+                                }
+                            finally:
+                                if sl["event"] is not None:
+                                    sl["event"].record()
 
-                yield ep_idx, _ep_iter()
-                del patches, t_arr, r0_arr, c0_arr
+                    yield ep_idx, _ep_iter()
+                    del patches, t_arr, r0_arr, c0_arr
+        finally:
+            bg_exec.shutdown(wait=True, cancel_futures=True)
             del buffered
             gc.collect()
 
@@ -1775,6 +1882,22 @@ class PixelZGPUInputPreprocessor:
         self.profile_weights = torch.from_numpy(ds.profile_weights.copy()).to(self.device)
         self._ar_p = torch.arange(self.patch_size, dtype=torch.int64, device=self.device)
 
+        self.n_extra = len(ds.extra_feature_channels)
+        if self.n_extra > 0:
+            self.extra_src_idx = torch.tensor(ds.extra_src_idx, dtype=torch.int64, device=self.device)
+            self.extra_log1p_mask = torch.tensor(ds.extra_log1p_flags, dtype=torch.bool, device=self.device).view(1, -1, 1, 1, 1)
+            self.extra_mean = torch.tensor(ds.extra_means, dtype=torch.float32, device=self.device).view(1, -1, 1, 1, 1)
+            self.extra_inv_std = torch.tensor(ds.extra_inv_stds, dtype=torch.float32, device=self.device).view(1, -1, 1, 1, 1)
+
+    def _normalize_extra(self, raw_cl: torch.Tensor, land_5d: torch.Tensor) -> torch.Tensor | None:
+        if self.n_extra == 0:
+            return None
+        e_raw = raw_cl.index_select(1, self.extra_src_idx)
+        e_fin = torch.isfinite(e_raw)
+        e_pos = torch.where(self.extra_log1p_mask, torch.log1p(torch.clamp(e_raw, min=0.0)), e_raw)
+        e_norm = (e_pos - self.extra_mean) * self.extra_inv_std
+        return torch.where(land_5d & e_fin & torch.isfinite(e_norm), e_norm, self._zero)
+
     def _compute_doy_norm(
         self,
         day_idx: torch.Tensor | None,
@@ -1847,7 +1970,8 @@ class PixelZGPUInputPreprocessor:
         else:
             f_norm = f_norm_sp
 
-        x_seq = torch.cat([z_norm, f_norm], dim=1)  # (B, 25, L, P, P)
+        e_norm = self._normalize_extra(raw_cl, land_5d)
+        x_seq = torch.cat([z_norm, f_norm, e_norm], dim=1) if e_norm is not None else torch.cat([z_norm, f_norm], dim=1)  # (B, C, L, P, P)
 
         sm_raw_t = raw_cl[:, self.smap_raw_pos : self.smap_raw_pos + 1, -1, :, :]
         sm_surface = torch.where(land_p & torch.isfinite(sm_raw_t), sm_raw_t, self._zero)
@@ -1989,7 +2113,8 @@ class PixelZGPUInputPreprocessor:
         else:
             f_norm = f_norm_sp
 
-        x_seq = torch.cat([z_norm, f_norm], dim=1)
+        e_norm = self._normalize_extra(raw_cl, land_5d)
+        x_seq = torch.cat([z_norm, f_norm, e_norm], dim=1) if e_norm is not None else torch.cat([z_norm, f_norm], dim=1)
         sm_raw_t = raw_cl[:, self.smap_raw_pos : self.smap_raw_pos + 1, -1, :, :]
         sm_surface = torch.where(self.valid_land_mask & torch.isfinite(sm_raw_t), sm_raw_t, self._zero)
         sm_surface_z = z_norm[:, 0:1, -1, :, :]
