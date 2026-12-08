@@ -227,22 +227,7 @@ Implement one reference training/evaluation path and make architecture variants 
 
 This isolates spatial self-attention from temporal sequence learning. Keep the 30-band inputs and U-Net encoder/decoder; tokenize only the downsampled bottleneck feature map and add one or two compact Transformer blocks with 2D positional information before decoding. Do not tokenize all `167 × 278` input pixels for global attention. Compare against EXP-00 with a parameter-matched convolutional bottleneck block, identical loss and folds. Promote this variant only if it improves held-out spatial-block results without erasing fine-scale texture or worsening runtime substantially.
 
-### EXP-04 — Prithvi-EO-2.0 HLS Feature Encoder (foundation-model experiment)
 
-**Question:** Do pretrained multi-temporal optical representations improve 1 km soil-moisture predictions beyond NDVI/EVI and the existing covariates?
-
-**Candidate:** Start with the smaller [Prithvi-EO-2.0-100M-TL](https://huggingface.co/ibm-nasa-geospatial/Prithvi-EO-2.0-100M-TL), not the 300M/600M variants. Its published input is six HLS bands—Blue, Green, Red, Narrow NIR, SWIR 1, SWIR 2—and its pretraining is on multi-temporal HLS imagery. It is not a drop-in replacement for the project's 30-band feature stack or a soil-moisture model.
-
-**Implementation**
-
-1. Confirm HLS data access, licensing, date coverage, cloud/quality flags, CRS, reflectance scaling, and acquisition-time support for the chosen evaluation dates. Use only the same target dates available to all compared models.
-2. Generate temporally ordered, georeferenced HLS patches using the official model input conventions. Preserve per-band cloud/validity masks and dates. For causal runs, exclude acquisitions or composite support not available by the target time; otherwise label the experiment retrospective.
-3. Run the pretrained encoder on overlapping tiles using its official TerraTorch configuration; spatially pool/aggregate encoder feature maps onto the exact 1 km model grid and cache them. Verify alignment with known grid coordinates before training.
-4. First **freeze the encoder** and train a small feature projection/fusion layer with the reference U-Net decoder and the same Stage 2 losses. Fuse at one or more matching encoder scales; keep the original 30 bands available.
-5. Compare against (a) EXP-00; (b) EXP-00 plus raw/standard HLS-derived inputs with a randomly initialized equivalent fusion head; and (c) frozen pretrained Prithvi features. This separates benefit from extra optical data from benefit due to pretraining.
-6. Only if frozen Prithvi features improve outer-fold results, try partial fine-tuning of the last encoder block or small adapters at a lower learning rate. Full fine-tuning is not the first experiment because station supervision is sparse.
-
-**Evidence caution:** IBM's [soil-moisture GFM study](https://research.ibm.com/publications/soil-moisture-estimation-with-geospatial-foundation-models-and-satellite-imagery) demonstrates a closely related setup using Sentinel-1/2 and Texas soil sensors, but reports its U-Net baselines while describing Prithvi fine-tuning as ongoing. Treat Prithvi benefit here as an open hypothesis.
 
 
 ---
