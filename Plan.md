@@ -195,12 +195,15 @@ Implement one reference training/evaluation path and make architecture variants 
 
 **Implementation**
 
-1. Verify the prediction timestamp and the source rainfall accumulation intervals, then ingest **NOAA NCEP Stage IV (~4 km hourly radar+gauge QPE)** (selected over coarser ~11 km ERA5-Land/IMERG and un-harmonized raw MRMS for highest 2015–2025 Oklahoma precipitation accuracy and RFC quality control).
-2. For each target time `t`, calculate accumulations over `[t−6 h,t]`, `[t−24 h,t]`, and `[t−72 h,t]`, respecting source interval bounds, missing-data/quality flags, and UTC boundaries. Store per-window coverage/validity indicators; do not treat unavailable intervals as zero rainfall.
-3. Keep the existing Daymet channels in place. Add each window first as a separate, interpretable feature ablation; apply training-fold-only scaling/transforms.
-4. Compare EXP-00 + each rainfall window and a combined-window variant on the same station/date folds. Check event-stratified skill around rain and dry-down periods.
+1. Verify the prediction timestamp (`13:30 UTC` overpass midpoint) and the source rainfall accumulation intervals, then ingest **NOAA MRMS 1 km (`0.01° × 0.01°`) QPE (`06H`, `24H`, `72H` ending at `13:00 UTC`)**:
+   - **MRMS v11 (`2015-03-31`–`2020-10-14`):** `GaugeCorr_QPE_{06H,24H,72H}` from Iowa Environmental Mesonet (`mtarchive.geol.iastate.edu`) with `RadarOnly_QPE_*` fallback.
+   - **MRMS v12+ (`2020-10-15`–`2025-12-31`):** `MultiSensor_QPE_{06H,24H,72H}_Pass2` from NOAA Open Data Dissemination (`noaa-mrms-pds.s3.amazonaws.com`, IEM mirror) with `Pass1` / `RadarOnly_QPE_*` fallback.
+   - Track per-day `source_tier` (`0=missing`, `1=primary`, `2=fallback`) and run an explicit `v11 → v12` continuity audit across `2020-10-15` (and report `by_mrms_era` in diagnostics).
+2. For each target day `t` (`13:00 UTC` cutoff, strictly `<= 13:30 UTC`), store `mrms_prcp_{6h,24h,72h}` and binary validity indicators `mrms_valid_{6h,24h,72h}`. Leave missing days and MRMS negative sentinels (`-3.0`/`-1.0`) strictly as `NaN` (`mrms_valid_* = 0.0`); never treat unavailable intervals as zero rainfall.
+3. Keep the existing Daymet channels in place in a zero-overwrite versioned sidecar cache (`Data/Oklahoma/Compiled/downscale/extra_features/mrms_precip/`). Add each window first as a separate, interpretable feature ablation (`+6h`, `+24h`, `+72h`, `+all`); apply training-fold-only `log1p` mean/std scaling to `mrms_prcp_*` while keeping `mrms_valid_*` unscaled in `[0, 1]`.
+4. Compare `EXP-00 v2` (`cv5_film_spca_sfam`) + each rainfall window and a combined-window variant on the same station/date folds (screening Fold 0 + Fold 1 first before 5-fold CV). Check event-stratified skill around rain and dry-down periods (`by_rain_regime`, `by_heavy_rain`, `by_mrms_era`).
 
-**Interpretation constraint:** hourly reanalysis/satellite rainfall supplies temporal detail but is much coarser than the 1 km grid. It must not be presented as 1 km observed rainfall. Any downscaled rainfall field would be a separate experiment requiring independent validation.
+**Interpretation note:** MRMS 1 km QPE matches the `EPSG:32614` 1 km target grid directly without 4× spatial upsampling, while remaining a radar+gauge QPE product subject to radar-beam/gauge-density uncertainty and the `2020-10-15` `v11 → v12` algorithm transition.
 
 ### EXP-02 — Causal Temporal Convolution Branch (highest-priority architecture experiment)
 
@@ -241,44 +244,5 @@ This isolates spatial self-attention from temporal sequence learning. Keep the 3
 
 **Evidence caution:** IBM's [soil-moisture GFM study](https://research.ibm.com/publications/soil-moisture-estimation-with-geospatial-foundation-models-and-satellite-imagery) demonstrates a closely related setup using Sentinel-1/2 and Texas soil sensors, but reports its U-Net baselines while describing Prithvi fine-tuning as ongoing. Treat Prithvi benefit here as an open hypothesis.
 
-### EXP-05 — U-Net with a Sparse Grid-Graph Residual Branch (high effort, exploratory)
-
-**Question:** Do explicit spatial or terrain-connected relations add value beyond convolutional neighborhoods?
-
-**Graph definition**
-
-* **Nodes:** one node per valid non-water 1 km cell in the unpadded `167 × 278` grid. Keep the same cell index mapping used by rasters and station masks.
-* **Base edges:** undirected 8-neighbor adjacency between valid cells, excluding edges across water and the domain boundary. Store a sparse `edge_index` once and test normalized GraphSAGE message passing as the simple graph baseline.
-* **Optional terrain edges:** add a separately flagged, directed downslope/flow edge derived from the high-resolution DEM and aggregated to the 1 km grid. Keep these separate from local edges so their value can be ablated. Do not assume a static flow edge proves water transfer or impose it as a hard physical law.
-* **Node inputs:** the U-Net's final full-resolution decoder feature vector (one vector per 1 km cell), selected static descriptors (elevation/slope/TWI/soil texture), and optionally its provisional soil-moisture estimate. Do not include station target values as node inputs.
-
-**Spatial graph architecture and training:** Use the trained EXP-00 U-Net to produce a provisional prediction and final full-resolution decoder feature map. Project the decoder feature at each valid cell to one graph-node embedding, run two small residual GraphSAGE layers with a gated skip connection, and predict a bounded residual correction `delta_theta` per cell. Final output is `theta_unet + delta_theta`, clipped/penalized by the same physical bounds. Initialize the graph correction near zero. First freeze the U-Net and train the graph branch against the fold-specific Stage 1 proxy plus sparse Stage 2 station/mass losses; only consider joint fine-tuning of the last decoder block if the frozen correction is useful.
-
-**Optional spatiotemporal extension (only after the spatial graph wins):** Build a short space-time graph at the U-Net bottleneck, not at full 1 km pixel resolution. Each node represents one bottleneck cell at one input time; connect spatial neighbors within each frame and connect the same cell to its immediately preceding frame with a directed causal edge. Use a short history (for example 7 daily steps); keep the 3-hourly SMAP history as a separate channel group or add it only in a later ablation. Apply shared message-passing layers and read out the target-time nodes to a residual map. This tests explicit spatial-plus-temporal propagation without constructing a graph over every cell for all 30 days. All sequence nodes and edges must obey the same as-of-time cutoff as EXP-02/03.
-
-**Ablations:** (a) U-Net control; (b) local 8-neighbor graph correction; (c) local plus DEM-derived flow edges. Keep graph construction independent of labels and fold-invariant; compute all training losses only on training stations. Validate memory/runtime with one tile/day and sparse operations before full temporal training. Compare against a parameter-matched convolutional residual head so gains are not merely extra capacity.
-
-**Leakage and risks:** station targets must never be node features or passed along edges. Message passing over covariates in held-out blocks is transductive; report this explicitly and optionally cut edges at outer-fold boundaries as a stricter inductive check. The regular grid already suits convolution; graph message passing may smooth away fine texture, and terrain links may encode an incorrect hydrologic assumption. This experiment is lower priority than temporal inputs or the pretrained HLS encoder unless diagnostic residuals show spatially connected errors.
-
-### EXP-06 — Granite LST as a Step 4A Comparator (optional, separate track)
-
-The [Granite Geospatial LST model](https://huggingface.co/ibm-granite/granite-geospatial-land-surface-temperature) is a possible alternative LST reconstruction method, not a soil-moisture predictor. Its documented training uses HLS and ERA5-Land over cities, which differs from this project's MODIS-based rural setting. Only test it against Step 4A on identical synthetic cloud masks and clear-sky held-out targets; evaluate day/night and multi-day gap performance before feeding any output into EXP-00. Keep it separate from Step 4B architecture comparisons until its LST gains and input availability are established.
-
-### EXP-07 — Prithvi WxC / Granite WxC (not a direct SMAP candidate)
-
-The [Granite WxC downscaling model](https://huggingface.co/ibm-granite/granite-geospatial-wxc-downscaling) is trained for weather/climate fields such as temperature and wind, not soil moisture. Do not use its output as a 1 km SMAP estimate. Consider it only in a distinct experiment that downscales an atmospheric covariate and validates that covariate against independent fine-resolution observations; without such reference data, omit it.
 
 ---
-
-## 8. Run Order and Next Steps
-
-1. **Gate A — Data contract (`DONE`):** SMAP `13:30 UTC` / `window_mean` locked, `ARM:Tyro` excluded (`135,771` clean obs verified), and `pixel_clim_stats.npz` built.
-2. **Gate B — `EXP-00 v2` reference (`IN PROGRESS — Fold-0 Screen DONE`):**
-   * Reproducible 5-fold `Pixel-Z` LightGBM (`1d`/`14d`) baselines and Fold-0 `S1–S5` screen completed.
-   * **Immediate Next Steps:** Confirm combined **`S6` (`LocalResAttnUNet + Static-FiLM + SPCA`)** on Fold 0 `inner_val`, run full 5-fold CV (`--mode cv5`) on the winning variant (plus optional 5-fold `HydroSTNet` comparison), and lock Gate B diagnostics (`06_exp00_diagnostics.ipynb` + `gate-b-exp00-reference`).
-3. **Screen inputs first:** run EXP-01 rainfall windows, then extend EXP-02 temporal convolution (building on `HydroSTNet` `S2` by adding pre-target 3-hourly SMAP and 7-/30-day weather sequences).
-4. **Screen Transformer variants:** run EXP-03 with the same sequence as EXP-02; run EXP-03S separately to isolate spatial attention at the bottleneck.
-5. **Foundation model:** run EXP-04 if HLS access and temporal alignment are feasible; begin frozen, then selectively fine-tune only if justified.
-6. **Graph experiment:** run EXP-05 after the U-Net residual diagnostics are available; begin with the spatial local-edge graph, then test terrain edges. Attempt the short spatiotemporal graph only if the spatial graph adds value.
-7. **Separate LST/weather experiments:** EXP-06 and EXP-07 do not enter the main soil-moisture leaderboard unless they produce independently validated inputs.
-8. **Finalist confirmation:** rerun only the strongest one or two candidates with multiple seeds and the rolling-origin/contiguous-year evaluation. Select based on consistent held-out station performance, uncertainty, calibration/bias, subgroup robustness, and coarse-scale consistency—not one best fold.
