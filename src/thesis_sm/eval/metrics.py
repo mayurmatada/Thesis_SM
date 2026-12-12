@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from thesis_sm.modeling.spatial_ops import aggregate_9km_numpy
+from thesis_sm.modeling.sensor_groups import compute_obs_weight_matrix
 
 
 def compute_core_metrics(pred: np.ndarray, obs: np.ndarray) -> dict[str, float | int]:
@@ -72,6 +73,56 @@ def _to_pandas(df: Any) -> pd.DataFrame:
     if hasattr(df, "to_pandas"):
         return df.to_pandas()
     return pd.DataFrame(df)
+
+
+def compute_pixel_day_average_metrics(
+    df: Any,
+    pred_col: str = "pred_cal",
+    obs_col: str = "obs",
+    day_col: str = "time_idx",
+    row_col: str = "row",
+    col_col: str = "col",
+    network_col: str = "network",
+    sensor_col: str = "sensor",
+    spca_mode: str = "sensor_family",
+) -> dict[str, float | int]:
+    """Score one pixel-day after averaging observations and predictions within profile, then across profiles."""
+    pdf = _to_pandas(df)
+    if pdf.empty:
+        return compute_core_metrics(np.empty(0), np.empty(0))
+
+    required = (pred_col, obs_col, day_col, row_col, col_col, sensor_col)
+    missing = [col for col in required if col not in pdf.columns]
+    if missing:
+        raise ValueError(f"Pixel-day metrics require columns {missing}")
+
+    pred = pdf[pred_col].to_numpy(dtype=np.float64)
+    obs = pdf[obs_col].to_numpy(dtype=np.float64)
+    valid = np.isfinite(pred) & np.isfinite(obs)
+    if not valid.any():
+        return compute_core_metrics(np.empty(0), np.empty(0))
+    pdf = pdf.loc[valid].copy()
+
+    networks = pdf[network_col].tolist() if network_col in pdf.columns else [""] * len(pdf)
+    weights = compute_obs_weight_matrix(networks, pdf[sensor_col].tolist(), spca_mode)
+    pdf["_profile_key"] = [
+        ",".join(str(i) for i in np.flatnonzero(row > 0.0))
+        for row in weights
+    ]
+
+    profile_cols = [day_col, row_col, col_col, "_profile_key"]
+    profile_means = (
+        pdf.groupby(profile_cols, as_index=False, sort=False)[[obs_col, pred_col]]
+        .mean()
+    )
+    pixel_days = (
+        profile_means.groupby([day_col, row_col, col_col], as_index=False, sort=False)[[obs_col, pred_col]]
+        .mean()
+    )
+    return compute_core_metrics(
+        pixel_days[pred_col].to_numpy(dtype=np.float64),
+        pixel_days[obs_col].to_numpy(dtype=np.float64),
+    )
 
 
 def compute_psd1(

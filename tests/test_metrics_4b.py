@@ -22,6 +22,7 @@ from thesis_sm.eval import (
     classify_annual_hydro_regimes,
     compute_9km_consistency,
     compute_core_metrics,
+    compute_pixel_day_average_metrics,
     compute_porosity_violations,
     compute_psd1,
     compute_psd2,
@@ -63,6 +64,23 @@ class TestMetricsAndDiagnostics4B(unittest.TestCase):
         m_const = compute_core_metrics(np.array([0.2, 0.2, 0.2]), np.array([0.1, 0.2, 0.3]))
         self.assertEqual(m_const["n"], 3)
         self.assertTrue(np.isnan(m_const["r"]))
+
+    def test_pixel_day_average_metrics_equal_weight_profiles_not_stations(self) -> None:
+        df = pd.DataFrame(
+            [
+                {"time_idx": 1, "row": 4, "col": 7, "network": "ARM", "station_id": "A1",
+                 "sensor": "Stevens-Hydraprobe-Digital", "obs": 0.20, "pred_cal": 0.25},
+                {"time_idx": 1, "row": 4, "col": 7, "network": "ARM", "station_id": "A2",
+                 "sensor": "Stevens-Hydraprobe-Digital", "obs": 0.30, "pred_cal": 0.25},
+                {"time_idx": 1, "row": 4, "col": 7, "network": "Mesonet", "station_id": "M1",
+                 "sensor": "CSI-229L", "obs": 0.40, "pred_cal": 0.35},
+            ]
+        )
+        metrics = compute_pixel_day_average_metrics(df)
+        self.assertEqual(metrics["n"], 1)
+        self.assertAlmostEqual(metrics["bias"], -0.025, places=7)
+        self.assertAlmostEqual(metrics["rmse"], 0.025, places=7)
+        self.assertAlmostEqual(metrics["ubrmse"], 0.0, places=7)
 
     def test_psd1_hand_computed_psd2_9km_stack_and_porosity(self) -> None:
         # Hand-computed PSD1 across 3 stations:
