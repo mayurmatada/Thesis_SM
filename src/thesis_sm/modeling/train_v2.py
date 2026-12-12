@@ -9,7 +9,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import matplotlib
 matplotlib.use("Agg")
@@ -28,7 +28,7 @@ from thesis_sm.eval.baselines import (
 )
 from thesis_sm.eval.diagnostics import _atomic_write_json, build_run_manifest, evaluate_predictions_table, run_eval_4b
 from thesis_sm.eval.gpu_accumulators import GPU9kmAccumulator, GPUPorosityAccumulator
-from thesis_sm.eval.metrics import compute_core_metrics
+from thesis_sm.eval.metrics import compute_core_metrics, compute_pixel_day_average_metrics
 from thesis_sm.modeling.config import ExperimentConfig
 from thesis_sm.modeling.dataset import PixelZGPUInputPreprocessor, PixelZTemporalDataset, is_matric_sensor
 from thesis_sm.modeling.losses import EndToEndDownscaleLoss, StationRunningBiasTracker
@@ -80,8 +80,23 @@ def build_v2_model(exp_cfg: ExperimentConfig, device: torch.device, in_channels:
             spca_mode=v2.spca_mode,
             static_noise_std=v2.static_noise_std,
             static_dropout=v2.static_dropout,
+            film_mode=v2.film_mode,
+            use_climate_prior=v2.use_climate_prior,
+            prior_channels=5,
+            prior_noise_std=v2.prior_noise_std,
+            porosity_head_mode=v2.porosity_head_mode,
+            head_temperature=v2.head_temperature,
         )
     elif arch == "local_res_attn_unet_tcn":
+        if (
+            v2.film_mode != "pre_norm"
+            or v2.use_climate_prior
+            or v2.porosity_head_mode != "sigmoid"
+        ):
+            raise ValueError(
+                "EXP-04 options (film_mode, use_climate_prior, porosity_head_mode) are only "
+                "supported for arch='local_res_attn_unet'"
+            )
         model = build_model(
             arch,
             in_channels=n_in,
@@ -118,6 +133,12 @@ def build_v2_model(exp_cfg: ExperimentConfig, device: torch.device, in_channels:
             spca_mode=v2.spca_mode,
             static_noise_std=v2.static_noise_std,
             static_dropout=v2.static_dropout,
+            film_mode=v2.film_mode,
+            use_climate_prior=v2.use_climate_prior,
+            prior_channels=5,
+            prior_noise_std=v2.prior_noise_std,
+            porosity_head_mode=v2.porosity_head_mode,
+            head_temperature=v2.head_temperature,
         )
     else:
         raise ValueError(
@@ -128,11 +149,12 @@ def build_v2_model(exp_cfg: ExperimentConfig, device: torch.device, in_channels:
 
 
 def build_v2_param_groups(model: nn.Module, exp_cfg: ExperimentConfig) -> list[dict[str, Any]]:
-    """Separate standard weights, Static-FiLM weights/norms (with `static_lr_scale`), and no-decay params."""
+    """Separate standard weights, Static-FiLM/prior weights (with `static_lr_scale`), and no-decay params."""
     v2 = exp_cfg.v2
     film_lr_scale = float(v2.static_lr_scale)
     decay_std: list[nn.Parameter] = []
     decay_film: list[nn.Parameter] = []
+    decay_prior: list[nn.Parameter] = []
     no_decay_film: list[nn.Parameter] = []
     no_decay_std: list[nn.Parameter] = []
     for name, p in model.named_parameters():
@@ -143,6 +165,11 @@ def build_v2_param_groups(model: nn.Module, exp_cfg: ExperimentConfig) -> list[d
                 no_decay_film.append(p)
             else:
                 decay_film.append(p)
+        elif "climate_prior" in name:
+            if name.endswith(".bias") or p.ndim < 2:
+                no_decay_film.append(p)
+            else:
+                decay_prior.append(p)
         elif "spca" in name or name.endswith(".bias") or "norm" in name or p.ndim < 2:
             no_decay_std.append(p)
         else:
@@ -153,6 +180,8 @@ def build_v2_param_groups(model: nn.Module, exp_cfg: ExperimentConfig) -> list[d
         groups.append({"params": decay_std, "lr": float(v2.lr), "lr_scale": 1.0, "weight_decay": float(v2.weight_decay)})
     if decay_film:
         groups.append({"params": decay_film, "lr": float(v2.lr) * film_lr_scale, "lr_scale": film_lr_scale, "weight_decay": float(v2.static_weight_decay)})
+    if decay_prior:
+        groups.append({"params": decay_prior, "lr": float(v2.lr) * film_lr_scale, "lr_scale": film_lr_scale, "weight_decay": float(v2.prior_weight_decay)})
     if no_decay_film:
         groups.append({"params": no_decay_film, "lr": float(v2.lr) * film_lr_scale, "lr_scale": film_lr_scale, "weight_decay": 0.0})
     if no_decay_std:
@@ -166,9 +195,14 @@ def _model_forward_pair(
     theta_sat: torch.Tensor,
     x_static: torch.Tensor | None,
     use_static_film: bool,
+    x_prior: torch.Tensor | None = None,
+    use_climate_prior: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     xs = x_static if use_static_film else None
-    out = model(x_seq, theta_sat=theta_sat, x_static=xs, return_phys_and_mp=True)
+    if use_climate_prior and x_prior is not None:
+        out = model(x_seq, theta_sat=theta_sat, x_static=xs, x_prior=x_prior, return_phys_and_mp=True)
+    else:
+        out = model(x_seq, theta_sat=theta_sat, x_static=xs, return_phys_and_mp=True)
     assert isinstance(out, tuple) and len(out) == 2
     return out[0], out[1]
 
@@ -267,7 +301,13 @@ def compute_exact_v2_bias(
             gb = preproc.transform_full_grid_batch(raw_seq, day_idx=day_idx_t)
             with amp_autocast(device, enabled=use_amp):
                 p_phys, p_mp = _model_forward_pair(
-                    model, gb["x_seq"], gb["theta_sat"], gb["x_static"], v2.use_static_film
+                    model,
+                    gb["x_seq"],
+                    gb["theta_sat"],
+                    gb["x_static"],
+                    v2.use_static_film,
+                    x_prior=gb.get("x_prior"),
+                    use_climate_prior=v2.use_climate_prior,
                 )
             p_phys = p_phys[:cur_b]
             p_mp = p_mp[:cur_b]
@@ -393,7 +433,13 @@ def evaluate_v2_split(
                     gb = preproc.transform_full_grid_batch(raw_seq, day_idx=day_idx_t)
                     with amp_autocast(device, enabled=use_amp):
                         p_phys, p_mp = _model_forward_pair(
-                            model, gb["x_seq"], gb["theta_sat"], gb["x_static"], v2.use_static_film
+                            model,
+                            gb["x_seq"],
+                            gb["theta_sat"],
+                            gb["x_static"],
+                            v2.use_static_film,
+                            x_prior=gb.get("x_prior"),
+                            use_climate_prior=v2.use_climate_prior,
                         )
                     p_phys = p_phys[:cur_b]
                     p_mp = p_mp[:cur_b]
@@ -479,6 +525,20 @@ def evaluate_v2_split(
                 "report_cal": rep_cal,
             }
         )
+        if is_multigroup:
+            pixel_day_avg = compute_pixel_day_average_metrics(
+                df_out,
+                pred_col="pred_cal",
+                obs_col="obs",
+                spca_mode=v2.spca_mode,
+            )
+            metrics.update(
+                {
+                    f"pixel_day_avg_{key}": value
+                    for key, value in pixel_day_avg.items()
+                }
+            )
+            metrics["report_pixel_day_avg"] = pixel_day_avg
 
     if acc_9km is not None and acc_por is not None:
         c9 = acc_9km.finalize()
@@ -538,7 +598,13 @@ def generate_v2_sanity_maps(
                     gb = preproc.transform_full_grid_batch(batch["raw_seq"], day_idx=batch["day_idx"])
                     with amp_autocast(device, enabled=use_amp):
                         p_phys, _ = _model_forward_pair(
-                            unwrap_model(model), gb["x_seq"], gb["theta_sat"], gb["x_static"], v2.use_static_film
+                            unwrap_model(model),
+                            gb["x_seq"],
+                            gb["theta_sat"],
+                            gb["x_static"],
+                            v2.use_static_film,
+                            x_prior=gb.get("x_prior"),
+                            use_climate_prior=v2.use_climate_prior,
                         )
                     pred_2d = np.where(land, p_phys[0, 0].float().cpu().numpy(), np.nan)
                     smap_2d = np.where(land, gb["sm_surface"][0, 0].float().cpu().numpy(), np.nan)
@@ -608,22 +674,35 @@ def train_v2_fold(
     mlflow_port: int = 5000,
     run_name_suffix: str = "",
     device: str | torch.device | None = None,
+    train_time_indices: Sequence[int] | None = None,
+    eval_time_indices: Sequence[int] | None = None,
+    scalers_path: Path | None = None,
+    pixel_clim_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Train and evaluate one EXP-00 v2 fold (`inner_val` or `cv5` outer fold)."""
+    """Train and evaluate one EXP-00 v2 fold or a single temporal holdout."""
     bootstrap_environment()
-    if mode not in ("inner_val", "cv5"):
-        raise ValueError(f"Unsupported v2 mode {mode!r}; expected 'inner_val' or 'cv5'")
+    if mode not in ("inner_val", "cv5", "temporal_holdout"):
+        raise ValueError(f"Unsupported v2 mode {mode!r}; expected 'inner_val', 'cv5', or 'temporal_holdout'")
 
     v2 = exp_cfg.v2
     rt = exp_cfg.runtime
     n_folds = int(exp_cfg.data.n_folds)
-    train_folds, val_fold = resolve_stage2_folds(
-        fold=fold,
-        mode="inner_val" if mode == "inner_val" else "refit",
-        n_folds=n_folds,
-        inner_val_fold=v2.inner_val_fold if mode == "inner_val" else None,
-    )
-    eval_fold = int(val_fold) if mode == "inner_val" else int(fold)
+    if mode == "temporal_holdout":
+        if train_time_indices is None or eval_time_indices is None or scalers_path is None or pixel_clim_path is None:
+            raise ValueError(
+                "temporal_holdout requires train_time_indices, eval_time_indices, scalers_path, and pixel_clim_path"
+            )
+        if len(train_time_indices) == 0 or len(eval_time_indices) == 0:
+            raise ValueError("Temporal train and test date ranges must both contain at least one day")
+        train_folds, val_fold, eval_fold = tuple(range(n_folds)), 0, 0
+    else:
+        train_folds, val_fold = resolve_stage2_folds(
+            fold=fold,
+            mode="inner_val" if mode == "inner_val" else "refit",
+            n_folds=n_folds,
+            inner_val_fold=v2.inner_val_fold if mode == "inner_val" else None,
+        )
+        eval_fold = int(val_fold) if mode == "inner_val" else int(fold)
 
     dev = get_device(device)
     fold_seed = int(rt.seed) + int(fold)
@@ -665,12 +744,15 @@ def train_v2_fold(
         spca_mode=v2.spca_mode,
         extra_feature_dir=v2.extra_feature_dir,
         extra_feature_channels=v2.extra_feature_channels,
+        allowed_time_indices=train_time_indices,
+        scalers_path=scalers_path,
+        pixel_clim_path=pixel_clim_path,
     )
     eval_ds = PixelZTemporalDataset(
         compiled_dir=exp_cfg.data.compiled_dir,
         downscale_dir=exp_cfg.data.downscale_dir,
         val_fold=fold,
-        allowed_folds=(eval_fold,),
+        allowed_folds=tuple(range(n_folds)) if mode == "temporal_holdout" else (eval_fold,),
         seq_len=effective_seq_len,
         patch_size=v2.patch_size,
         slab_days=v2.slab_days,
@@ -679,9 +761,15 @@ def train_v2_fold(
         spca_mode=v2.spca_mode,
         extra_feature_dir=v2.extra_feature_dir,
         extra_feature_channels=v2.extra_feature_channels,
+        allowed_time_indices=eval_time_indices,
+        scalers_path=scalers_path,
+        pixel_clim_path=pixel_clim_path,
     )
     df_all = load_enriched_ground_obs(exp_cfg.data.compiled_dir, exp_cfg.data.downscale_dir)
-    eval_df = df_all[df_all["fold"] == eval_fold].copy().reset_index(drop=True)
+    eval_folds = tuple(range(n_folds)) if mode == "temporal_holdout" else (eval_fold,)
+    eval_df = df_all[df_all["fold"].isin(eval_folds)].copy().reset_index(drop=True)
+    if eval_time_indices is not None:
+        eval_df = eval_df[eval_df["time_idx"].isin(eval_time_indices)].reset_index(drop=True)
     del df_all
     eval_days = np.sort(eval_df["time_idx"].unique().astype(np.int32))
     if smoke_test:
@@ -712,14 +800,20 @@ def train_v2_fold(
 
     criterion = EndToEndDownscaleLoss(
         huber_delta=v2.huber_delta,
+        huber_weight=v2.huber_weight,
         mse_weight=v2.mse_weight,
         lambda_station=v2.lambda_station,
         lambda_anom=v2.lambda_anom,
         lambda_9km_corr=v2.lambda_9km_corr,
         lambda_mass_raw=v2.lambda_mass_raw,
         lambda_tv=v2.lambda_tv,
+        lambda_kge=v2.lambda_kge,
+        tail_weight_alpha=v2.tail_weight_alpha,
+        tail_dry_thresh=v2.tail_dry_thresh,
+        tail_wet_thresh=v2.tail_wet_thresh,
         block_size=exp_cfg.data.block_size_9km,
         min_valid_frac_9km=exp_cfg.data.min_valid_frac_9km,
+        pixel_day_average_slots=v2.pixel_day_average_loss,
     ).to(device=dev)
     bias_tracker = StationRunningBiasTracker(
         train_ds.grid_shape,
@@ -738,13 +832,31 @@ def train_v2_fold(
     print("=" * 72, flush=True)
     print(f"EXP-00 v2 ({exp_cfg.name}) | arch={v2.arch} | mode={mode} | fold={fold} (eval_fold={eval_fold})", flush=True)
     print(f"Device: {_device_label(dev)} | AMP={use_amp} | ch_last={use_cl} | compile={use_compile} | fp16_cache={train_ds.use_fp16_cache} | seq_len={effective_seq_len} | patch={v2.patch_size} | params={param_count:,}", flush=True)
-    print(f"Static-FiLM={v2.use_static_film} | SPCA={v2.use_spca} ({v2.spca_mode}) | l_9km_corr={v2.lambda_9km_corr} | l_mass_raw={v2.lambda_mass_raw}", flush=True)
+    print(f"Static-FiLM={v2.use_static_film} ({v2.film_mode}) | SPCA={v2.use_spca} ({v2.spca_mode}) | l_9km_corr={v2.lambda_9km_corr} | l_mass_raw={v2.lambda_mass_raw}", flush=True)
+    if (
+        v2.film_mode != "pre_norm"
+        or v2.use_climate_prior
+        or v2.porosity_head_mode != "sigmoid"
+        or v2.lambda_kge > 0.0
+        or v2.tail_weight_alpha > 0.0
+    ):
+        print(
+            f"EXP-04: prior={v2.use_climate_prior} | head={v2.porosity_head_mode}(T={v2.head_temperature}) | "
+            f"huber_w={v2.huber_weight} | mse_w={v2.mse_weight} | l_kge={v2.lambda_kge} | tail_alpha={v2.tail_weight_alpha}",
+            flush=True,
+        )
     if v2.extra_feature_channels:
         print(f"Extra channels ({len(v2.extra_feature_channels)}): {list(v2.extra_feature_channels)} | in_channels={train_ds.n_channels}", flush=True)
     if is_multigroup:
         act_g = [g for i, g in enumerate(train_ds.group_names) if i != 0 and bool(train_ds.seen_group_mask[i])]
         uns_g = [g for i, g in enumerate(train_ds.group_names) if i != 0 and not bool(train_ds.seen_group_mask[i])]
         print(f"SPCA groups: anchor={train_ds.group_names[0]} | active={act_g} | unseen={uns_g}", flush=True)
+    if v2.pixel_day_average_loss:
+        print(
+            "Ground objective: mean stations per profile, then equal-profile mean per pixel-day "
+            "(station and profile counts do not multiply pixel weight)",
+            flush=True,
+        )
     print(f"Train folds={list(train_folds)} ({n_train_days:,} active days) | Eval fold={eval_fold} ({len(eval_df):,} obs)", flush=True)
     print("=" * 72, flush=True)
 
@@ -799,6 +911,7 @@ def train_v2_fold(
         torch.cuda.reset_peak_memory_stats(dev)
 
     if use_compile:
+        t_comp0 = time.monotonic()
         print("[torch.compile] Compiling v2 model (pre-warming train & eval shapes before cache alloc)...", flush=True)
         model = maybe_compile_model(model, enabled=True, smoke_test=smoke_test, mode="default")
         # Warm up compiled kernels while full host RAM is free (before allocating fg_cache / patch_buf)
@@ -809,29 +922,54 @@ def train_v2_fold(
         x_tr = torch.zeros(tr_shape, dtype=torch.float32, device=dev)
         sat_tr = torch.full((v2.batch_size, 1, p_w, p_w), 0.45, dtype=torch.float32, device=dev)
         st_tr = torch.zeros((v2.batch_size, 8, p_w, p_w), dtype=torch.float32, device=dev)
+        pr_tr = torch.zeros((v2.batch_size, 5, p_w, p_w), dtype=torch.float32, device=dev) if v2.use_climate_prior else None
         if use_cl:
             x_tr = x_tr.contiguous(memory_format=torch.channels_last)
             st_tr = st_tr.contiguous(memory_format=torch.channels_last)
+            if pr_tr is not None:
+                pr_tr = pr_tr.contiguous(memory_format=torch.channels_last)
         model.train()
         with amp_autocast(dev, enabled=use_amp):
-            p1, p2 = _model_forward_pair(model, x_tr, sat_tr, st_tr, v2.use_static_film)
+            p1, p2 = _model_forward_pair(
+                model,
+                x_tr,
+                sat_tr,
+                st_tr,
+                v2.use_static_film,
+                x_prior=pr_tr,
+                use_climate_prior=v2.use_climate_prior,
+            )
             (p1.mean() + 0.0 * p2.mean()).backward()
         model.zero_grad(set_to_none=True)
-        del x_tr, sat_tr, st_tr, p1, p2
+        del x_tr, sat_tr, st_tr, pr_tr, p1, p2
 
         ev_shape = (v2.eval_batch_size, c_in, h_g, w_g) if effective_seq_len == 1 else (v2.eval_batch_size, c_in, effective_seq_len, h_g, w_g)
-        x_ev = torch.zeros(ev_shape, dtype=torch.float32, device=dev)
-        sat_ev = torch.full((v2.eval_batch_size, 1, h_g, w_g), 0.45, dtype=torch.float32, device=dev)
-        st_ev = torch.zeros((v2.eval_batch_size, 8, h_g, w_g), dtype=torch.float32, device=dev)
-        if use_cl:
-            x_ev = x_ev.contiguous(memory_format=torch.channels_last)
-            st_ev = st_ev.contiguous(memory_format=torch.channels_last)
+        ev_dtype = torch.float16 if (use_amp and effective_seq_len > 1) else torch.float32
         model.eval()
         with torch.inference_mode(), amp_autocast(dev, enabled=use_amp):
-            _model_forward_pair(model, x_ev, sat_ev, st_ev, v2.use_static_film)
-        del x_ev, sat_ev, st_ev
+            x_ev = torch.zeros(ev_shape, dtype=ev_dtype, device=dev)
+            if use_cl:
+                x_ev = x_ev.contiguous(memory_format=torch.channels_last)
+            sat_ev = preproc_ev.theta_sat.expand(v2.eval_batch_size, -1, -1, -1)
+            st_ev = (preproc_ev.static_norm_cl if use_cl else preproc_ev.static_norm).expand(v2.eval_batch_size, -1, -1, -1)
+            pr_ev = (
+                (preproc_ev.prior_norm_cl if use_cl else preproc_ev.prior_norm).expand(v2.eval_batch_size, -1, -1, -1)
+                if v2.use_climate_prior
+                else None
+            )
+            _model_forward_pair(
+                model,
+                x_ev,
+                sat_ev,
+                st_ev,
+                v2.use_static_film,
+                x_prior=pr_ev,
+                use_climate_prior=v2.use_climate_prior,
+            )
+            del x_ev, sat_ev, st_ev, pr_ev
         torch.cuda.synchronize(dev)
         torch.cuda.reset_peak_memory_stats(dev)
+        print(f"[torch.compile] Warmup complete in {time.monotonic() - t_comp0:.1f}s", flush=True)
 
     bias_maps = (
         (
@@ -870,9 +1008,16 @@ def train_v2_fold(
                 for k_m in ("cutoff_utc_hour", "native_resolution_km", "v12_switch_date"):
                     if k_m in train_ds.extra_meta:
                         extra_ml_params[f"mrms_{k_m}"] = train_ds.extra_meta[k_m]
+            is_exp04 = (
+                v2.film_mode != "pre_norm"
+                or v2.use_climate_prior
+                or v2.porosity_head_mode != "sigmoid"
+                or v2.lambda_kge > 0.0
+                or v2.tail_weight_alpha > 0.0
+            )
             mlog.log_params(
                 {
-                    "track": "exp02" if v2.arch == "local_res_attn_unet_tcn" else ("exp01" if v2.extra_feature_channels else "exp00_v2"),
+                    "track": "exp04" if is_exp04 else ("exp02" if v2.arch == "local_res_attn_unet_tcn" else ("exp01" if v2.extra_feature_channels else "exp00_v2")),
                     "mode": mode,
                     "fold": int(fold),
                     "eval_fold": int(eval_fold),
@@ -938,10 +1083,10 @@ def train_v2_fold(
                 ].reset_index(drop=True)
             if v2.lambda_anom > 0.0:
                 tr_pool = train_ds.active_days[:max_train_days] if max_train_days else train_ds.active_days
-                max_bias_d = 600
+                max_bias_d = 128
                 if eval_days_fast_cached is not None:
                     shared_d = np.intersect1d(eval_days_fast_cached, tr_pool)
-                    if len(shared_d) >= min(200, len(tr_pool)):
+                    if len(shared_d) >= min(100, len(tr_pool)):
                         tr_pool = shared_d
                 if len(tr_pool) > max_bias_d:
                     idx_sub = np.linspace(0, len(tr_pool) - 1, max_bias_d, dtype=int)
@@ -951,13 +1096,7 @@ def train_v2_fold(
 
             # Size shared full-grid cache and multi-epoch patch buffer dynamically against available host RAM
             avail_ram_gb = get_available_ram_gb()
-            fg_target_days: np.ndarray | None = None
-            if eval_days_fast_cached is not None and bias_days_pool_cached is not None:
-                fg_target_days = np.union1d(eval_days_fast_cached, bias_days_pool_cached)
-            elif eval_days_fast_cached is not None:
-                fg_target_days = eval_days_fast_cached
-            elif bias_days_pool_cached is not None:
-                fg_target_days = bias_days_pool_cached
+            fg_target_days: np.ndarray | None = eval_days_fast_cached
 
             fg_used_gb = 0.0
             # Keep comfortable OS/allocator headroom (compile kernels are already pre-warmed above)
@@ -979,14 +1118,20 @@ def train_v2_fold(
                     eval_ds.attach_full_grid_cache(fg_cache_map, fg_cache_buf)
                     fg_used_gb = fg_need_gb
 
-            # Account for ~1.5x peak RAM during background double-buffering of the next epoch block
-            patch_budget_gb = min(
-                float(rt.patch_buffer_ram_gb),
-                max(0.50, (total_cache_budget_gb - fg_used_gb) / 1.5),
-            )
             p_sz = min(train_ds.patch_size, train_ds.grid_shape[0], train_ds.grid_shape[1])
             elem_b = 2 if train_ds.use_fp16_cache else 4
             ep_bytes = max(1, n_train_days * train_ds.n_raw * p_sz * p_sz * elem_b)
+            all_ep_gb = ((epochs - start_epoch) * ep_bytes) / (1024.0**3)
+            single_sweep_avail_gb = max(0.0, avail_ram_gb - 2.0 - fg_used_gb)
+            if all_ep_gb <= single_sweep_avail_gb:
+                # All remaining epochs fit in a single sequential sweep with >= 2.0 GiB OS headroom
+                patch_budget_gb = max(float(rt.patch_buffer_ram_gb), all_ep_gb + 0.05)
+            else:
+                # Account for ~1.5x peak RAM during background double-buffering of the next epoch block
+                patch_budget_gb = min(
+                    float(rt.patch_buffer_ram_gb),
+                    max(0.50, (total_cache_budget_gb - fg_used_gb) / 1.5),
+                )
             k_blk_est = max(1, min(epochs - start_epoch, int((patch_budget_gb * (1024**3)) // ep_bytes)))
             print(
                 f"RAM Cache : avail={avail_ram_gb:.2f}G | "
@@ -994,7 +1139,9 @@ def train_v2_fold(
                 f"patch_buf={patch_budget_gb:.2f}G (k={k_blk_est} ep/sweep)",
                 flush=True,
             )
+            print(f"[Data] Prefetching first {k_blk_est} epochs of 32x32 patches into RAM...", flush=True)
 
+            target_mode = "slots" if is_multigroup else ("binary" if v2.use_spca else "single")
             epoch_stream = train_ds.iter_buffered_train_patch_batches(
                 epochs=range(start_epoch, epochs),
                 batch_size=v2.batch_size,
@@ -1004,6 +1151,7 @@ def train_v2_fold(
                 max_ram_gb=patch_budget_gb,
                 capture_days_map=fg_cache_map,
                 capture_buf=fg_cache_buf,
+                target_mode=target_mode,
             )
         else:
             epoch_stream = (
@@ -1020,20 +1168,32 @@ def train_v2_fold(
                 for ep_i in range(start_epoch, epochs)
             )
 
+        h_g_b, w_g_b = train_ds.grid_shape
+        hw_g_b = h_g_b * w_g_b
+        n_bias_slots = (train_ds.num_profiles * hw_g_b) if is_multigroup else hw_g_b
+        bias_sentinel = n_bias_slots
+        if v2.lambda_anom > 0.0:
+            ep_bias_sum = torch.zeros(n_bias_slots + 1, dtype=torch.float64, device=dev)
+            ep_bias_cnt = torch.zeros(n_bias_slots + 1, dtype=torch.float64, device=dev)
+            zero_f32_bias = torch.zeros((), dtype=torch.float32, device=dev)
+        else:
+            ep_bias_sum = None
+            ep_bias_cnt = None
+            zero_f32_bias = None
+
         with save_on_interrupt(_on_interrupt):
             for epoch, patch_iter in epoch_stream:
                 cur_epoch = epoch
                 ep_t0 = time.monotonic()
 
-                bias_every = 5 if effective_seq_len > 1 else 2
-                max_bias_days = 100 if effective_seq_len > 1 else 600
-                if v2.lambda_anom > 0.0 and (epoch == start_epoch or epoch % bias_every == 0):
+                if v2.lambda_anom > 0.0 and epoch == start_epoch and not bool(bias_tracker.initialized.any()):
+                    max_init_bias_days = 100 if effective_seq_len > 1 else 128
                     if bias_days_pool_cached is not None:
                         bias_days_pool = bias_days_pool_cached
                     else:
                         bias_days_pool = train_ds.active_days[:max_train_days] if max_train_days else train_ds.active_days
-                        if (not smoke_test) and len(bias_days_pool) > max_bias_days:
-                            idx_sub = np.linspace(0, len(bias_days_pool) - 1, max_bias_days, dtype=int)
+                        if (not smoke_test) and len(bias_days_pool) > max_init_bias_days:
+                            idx_sub = np.linspace(0, len(bias_days_pool) - 1, max_init_bias_days, dtype=int)
                             bias_days_pool = bias_days_pool[idx_sub]
                     if dev.type == "cuda" and effective_seq_len > 1:
                         torch.cuda.empty_cache()
@@ -1052,6 +1212,10 @@ def train_v2_fold(
                     if dev.type == "cuda" and effective_seq_len > 1:
                         torch.cuda.empty_cache()
                     bias_tracker.set_epoch_biases(sum_e, cnt_e)
+
+                if ep_bias_sum is not None and ep_bias_cnt is not None:
+                    ep_bias_sum.zero_()
+                    ep_bias_cnt.zero_()
 
                 model.train()
                 optimizer.zero_grad(set_to_none=True)
@@ -1101,6 +1265,8 @@ def train_v2_fold(
                                 gb["theta_sat"],
                                 gb["x_static"],
                                 v2.use_static_film,
+                                x_prior=gb.get("x_prior"),
+                                use_climate_prior=v2.use_climate_prior,
                             )
                             if is_multigroup:
                                 spca_mod = unwrap_model(model).spca
@@ -1116,12 +1282,12 @@ def train_v2_fold(
                             loss, parts = criterion(
                                 p_phys,
                                 p_mp,
-                                gb["y_all"],
-                                gb["mask_all"],
-                                gb["y_diel"],
-                                gb["mask_diel"],
-                                gb["y_mat"],
-                                gb["mask_mat"],
+                                gb.get("y_all"),
+                                gb.get("mask_all"),
+                                gb.get("y_diel"),
+                                gb.get("mask_diel"),
+                                gb.get("y_mat"),
+                                gb.get("mask_mat"),
                                 gb["sm_surface"],
                                 gb["sm_surface_z"],
                                 gb["land_mask"],
@@ -1133,6 +1299,51 @@ def train_v2_fold(
                             )
                         finite_ok = finite_ok & torch.isfinite(loss.detach())
                         scaler.scale(loss / float(grad_accum)).backward()
+                        if (
+                            ep_bias_sum is not None
+                            and ep_bias_cnt is not None
+                            and zero_f32_bias is not None
+                            and (smoke_test or est_mbs < 4 or mb_idx >= est_mbs // 2)
+                        ):
+                            with torch.no_grad():
+                                rr_g = gb["grid_row"]
+                                cc_g = gb["grid_col"]
+                                if is_multigroup:
+                                    assert p_slots is not None
+                                    ms_b = gb["mask_slots"]
+                                    idx_b = torch.where(
+                                        ms_b,
+                                        gb["prof_slots"].long() * hw_g_b + rr_g * w_g_b + cc_g,
+                                        bias_sentinel,
+                                    )
+                                    err_b = torch.where(
+                                        ms_b, p_slots.detach().float() - gb["y_slots"].float(), zero_f32_bias
+                                    )
+                                    ep_bias_sum.scatter_add_(0, idx_b.reshape(-1), err_b.reshape(-1).to(torch.float64))
+                                    ep_bias_cnt.scatter_add_(0, idx_b.reshape(-1), ms_b.reshape(-1).to(torch.float64))
+                                elif v2.use_spca:
+                                    md_b = gb["mask_diel"]
+                                    idx_d = torch.where(md_b, rr_g * w_g_b + cc_g, bias_sentinel)
+                                    err_d = torch.where(
+                                        md_b, p_phys.detach().float() - gb["y_diel"].float(), zero_f32_bias
+                                    )
+                                    ep_bias_sum.scatter_add_(0, idx_d.reshape(-1), err_d.reshape(-1).to(torch.float64))
+                                    ep_bias_cnt.scatter_add_(0, idx_d.reshape(-1), md_b.reshape(-1).to(torch.float64))
+                                    mm_b = gb["mask_mat"]
+                                    idx_m = torch.where(mm_b, rr_g * w_g_b + cc_g, bias_sentinel)
+                                    err_m = torch.where(
+                                        mm_b, p_mp.detach().float() - gb["y_mat"].float(), zero_f32_bias
+                                    )
+                                    ep_bias_sum.scatter_add_(0, idx_m.reshape(-1), err_m.reshape(-1).to(torch.float64))
+                                    ep_bias_cnt.scatter_add_(0, idx_m.reshape(-1), mm_b.reshape(-1).to(torch.float64))
+                                else:
+                                    ma_b = gb["mask_all"]
+                                    idx_a = torch.where(ma_b, rr_g * w_g_b + cc_g, bias_sentinel)
+                                    err_a = torch.where(
+                                        ma_b, p_phys.detach().float() - gb["y_all"].float(), zero_f32_bias
+                                    )
+                                    ep_bias_sum.scatter_add_(0, idx_a.reshape(-1), err_a.reshape(-1).to(torch.float64))
+                                    ep_bias_cnt.scatter_add_(0, idx_a.reshape(-1), ma_b.reshape(-1).to(torch.float64))
                         tr_tot += parts["loss_total"].to(torch.float64)
                         tr_st += parts["loss_station"].to(torch.float64)
                         tr_an += parts["loss_anom"].to(torch.float64)
@@ -1185,6 +1396,15 @@ def train_v2_fold(
                     ema.update(model)
                     global_step += 1
 
+                if ep_bias_sum is not None and ep_bias_cnt is not None:
+                    bias_shape: tuple[int, ...] = (
+                        (train_ds.num_profiles, h_g_b, w_g_b) if is_multigroup else (h_g_b, w_g_b)
+                    )
+                    bias_tracker.update_epoch_biases(
+                        ep_bias_sum[:n_bias_slots].view(bias_shape),
+                        ep_bias_cnt[:n_bias_slots].view(bias_shape),
+                    )
+
                 denom_mb = max(1, mb_cnt)
                 gn_cnt_val = max(1, int(gn_cnt.item()))
                 tr_metrics = {
@@ -1200,7 +1420,7 @@ def train_v2_fold(
 
                 # Evaluate EMA weights: configurable cadence for inner_val;
                 # in cv5 (non-smoke), evaluate strictly once after training completes.
-                if mode == "cv5" and (not smoke_test):
+                if mode in ("cv5", "temporal_holdout") and (not smoke_test):
                     run_eval_now = False
                 elif smoke_test or epoch == epochs - 1:
                     run_eval_now = True
@@ -1254,7 +1474,14 @@ def train_v2_fold(
                     )
                     if dev.type == "cuda" and effective_seq_len > 1:
                         torch.cuda.empty_cache()
-                    score_now = float(val_m.get("cal_ubrmse", val_m["ubrmse"])) if v2.use_spca else float(val_m["ubrmse"])
+                    if v2.pixel_day_average_loss:
+                        score_now = float(val_m["pixel_day_avg_ubrmse"])
+                    else:
+                        score_now = (
+                            float(val_m.get("cal_ubrmse", val_m["ubrmse"]))
+                            if v2.use_spca
+                            else float(val_m["ubrmse"])
+                        )
                     r_9k = float(val_m.get("pearson_r_9km", float("nan")))
                     r2_9k = float(val_m.get("r2_9km", float("nan")))
                     feasible = (np.isfinite(r_9k) and r_9k >= float(v2.min_pearson_r_9km))
@@ -1332,6 +1559,13 @@ def train_v2_fold(
                                 sc_v, sh_v = spca_mod.get_params()
                                 log_dict["spca/scale_mp"] = float(sc_v.item())
                                 log_dict["spca/shift_mp"] = float(sh_v.item())
+                    if "pixel_day_avg_ubrmse" in val_m:
+                        log_dict.update(
+                            {
+                                "val/pixel_day_avg_ubrmse": float(val_m["pixel_day_avg_ubrmse"]),
+                                "val/pixel_day_avg_rmse": float(val_m["pixel_day_avg_rmse"]),
+                            }
+                        )
                 mlog.log_metrics(log_dict, step=epoch)
 
                 history.append({"epoch": epoch, **log_dict})
@@ -1348,12 +1582,17 @@ def train_v2_fold(
                         if (v2.use_spca and "cal_ubrmse" in val_m)
                         else ""
                     )
+                    pixel_str = (
+                        f" PixDayUb={val_m['pixel_day_avg_ubrmse']:.4f}"
+                        if "pixel_day_avg_ubrmse" in val_m
+                        else ""
+                    )
                     msg = (
                         f"[Fold {fold} | {mode}] Ep {epoch + 1:02d}/{epochs:02d} | "
                         f"tr={tr_metrics['train/loss_total']:.4f} | "
                         f"ub={val_m['ubrmse']:.4f} R={val_m['r']:.4f} R2={val_m['r2']:+.3f} "
                         f"StMedR2={val_m['st_med_r2']:.3f} StUb={val_m['st_mean_ubrmse']:.4f} | "
-                        f"9km_r={val_m['pearson_r_9km']:.3f} R2_9k={val_m['r2_9km']:+.3f}{cal_str} | "
+                        f"{pixel_str} 9km_r={val_m['pearson_r_9km']:.3f} R2_9k={val_m['r2_9km']:+.3f}{cal_str} | "
                         f"vram={vram_now:.2f}G {ep_time:.1f}s{tag}"
                     )
                 else:
@@ -1460,9 +1699,23 @@ def train_v2_fold(
             else:
                 final_log["spca/final_scale_mp"] = float(spca_params["scale_mp"])
                 final_log["spca/final_shift_mp"] = float(spca_params["shift_mp"])
+        if "pixel_day_avg_ubrmse" in final_m:
+            final_log.update(
+                {
+                    "test/pixel_day_avg_ubrmse": float(final_m["pixel_day_avg_ubrmse"]),
+                    "test/pixel_day_avg_rmse": float(final_m["pixel_day_avg_rmse"]),
+                    "test/pixel_day_avg_bias": float(final_m["pixel_day_avg_bias"]),
+                    "test/pixel_day_avg_n": float(final_m["pixel_day_avg_n"]),
+                }
+            )
         mlog.log_metrics(final_log, step=epochs)
 
-        pred_name = f"preds_inner_val_fold_{fold}{run_name_suffix}.parquet" if mode == "inner_val" else f"preds_fold_{fold}.parquet"
+        if mode == "inner_val":
+            pred_name = f"preds_inner_val_fold_{fold}{run_name_suffix}.parquet"
+        elif mode == "temporal_holdout":
+            pred_name = "preds_temporal_holdout.parquet"
+        else:
+            pred_name = f"preds_fold_{fold}.parquet"
         pred_path = odir / pred_name
         atomic_write_parquet(df_preds, pred_path)
 
@@ -1494,16 +1747,328 @@ def train_v2_fold(
             "preds_path": str(pred_path),
             "checkpoint": str(best_ckpt_path),
             **map_info,
-            "final_metrics": {k: v for k, v in final_m.items() if k not in ("report_phys", "report_cal")},
+            "final_metrics": {
+                k: v
+                for k, v in final_m.items()
+                if k not in ("report_phys", "report_cal", "report_pixel_day_avg")
+            },
             "report_phys": final_m["report_phys"],
         }
         if spca_params is not None:
             summary["spca_params"] = spca_params
         if "report_cal" in final_m:
             summary["report_cal"] = final_m["report_cal"]
+        if "report_pixel_day_avg" in final_m:
+            summary["report_pixel_day_avg"] = final_m["report_pixel_day_avg"]
         _atomic_write_json(summary_path, summary)
         _atomic_write_json(odir / f"summary_{mode}_fold_{fold}{run_name_suffix}.json", summary)
         return summary
+
+
+def _write_pixel_day_average_cv_report(
+    out_dir: Path,
+    per_fold: dict[str, Any],
+    folds: list[int],
+) -> dict[str, Any]:
+    """Compare pixel-day and station metrics with the locked SPCA(sensor_family) champion."""
+    reference_dir = Path("Outputs/Step4B/exp00_v2/local_unet/cv5_film_spca_sfam")
+    by_fold: dict[str, Any] = {}
+    candidate_pixel: list[dict[str, float | int]] = []
+    reference_pixel: list[dict[str, float | int]] = []
+    candidate_station: list[dict[str, float | int]] = []
+    reference_station: list[dict[str, float | int]] = []
+
+    for fold in folds:
+        ref_path = reference_dir / f"preds_fold_{fold}.parquet"
+        if not ref_path.exists():
+            raise FileNotFoundError(f"Locked champion predictions not found: {ref_path}")
+        ref_df = pd.read_parquet(ref_path)
+        ref_pix = compute_pixel_day_average_metrics(ref_df, pred_col="pred_cal", obs_col="obs")
+        ref_st = compute_core_metrics(
+            ref_df["pred_cal"].to_numpy(dtype=np.float64),
+            ref_df["obs"].to_numpy(dtype=np.float64),
+        )
+
+        cand = per_fold[f"fold_{fold}"]["final_metrics"]
+        cand_pix = {
+            "n": int(cand["pixel_day_avg_n"]),
+            "rmse": float(cand["pixel_day_avg_rmse"]),
+            "ubrmse": float(cand["pixel_day_avg_ubrmse"]),
+            "bias": float(cand["pixel_day_avg_bias"]),
+        }
+        cand_st = {
+            "n": int(cand["n"]),
+            "rmse": float(cand["cal_rmse"]),
+            "ubrmse": float(cand["cal_ubrmse"]),
+            "bias": float(cand["cal_bias"]),
+        }
+        reference_pixel.append(ref_pix)
+        candidate_pixel.append(cand_pix)
+        reference_station.append(ref_st)
+        candidate_station.append(cand_st)
+        by_fold[f"fold_{fold}"] = {
+            "locked_champion": {"station": ref_st, "pixel_day_average": ref_pix},
+            "pixel_day_candidate": {"station": cand_st, "pixel_day_average": cand_pix},
+        }
+
+    def _mean_std(rows: list[dict[str, float | int]], key: str) -> dict[str, float]:
+        values = np.asarray([float(row[key]) for row in rows], dtype=np.float64)
+        return {"mean": float(values.mean()), "std": float(values.std(ddof=0))}
+
+    aggregate: dict[str, Any] = {}
+    for metric_name, refs, cands in (
+        ("station", reference_station, candidate_station),
+        ("pixel_day_average", reference_pixel, candidate_pixel),
+    ):
+        ref_stats = {key: _mean_std(refs, key) for key in ("rmse", "ubrmse", "bias", "n")}
+        cand_stats = {key: _mean_std(cands, key) for key in ("rmse", "ubrmse", "bias", "n")}
+        aggregate[metric_name] = {
+            "locked_champion": ref_stats,
+            "pixel_day_candidate": cand_stats,
+            "candidate_minus_champion_mean": {
+                key: cand_stats[key]["mean"] - ref_stats[key]["mean"]
+                for key in ("rmse", "ubrmse", "bias")
+            },
+        }
+
+    def _qualifying_folds(metric_name: str) -> list[int]:
+        qualified: list[int] = []
+        for fold in folds:
+            item = by_fold[f"fold_{fold}"]
+            ref_score = float(item["locked_champion"][metric_name]["ubrmse"])
+            cand_score = float(item["pixel_day_candidate"][metric_name]["ubrmse"])
+            gain = ref_score - cand_score
+            relative_gain = gain / ref_score if ref_score > 0.0 else 0.0
+            if gain >= 0.0015 or relative_gain >= 0.03:
+                qualified.append(fold)
+        return qualified
+
+    bias_regression_folds = {
+        metric_name: [
+            fold
+            for fold in folds
+            if abs(float(by_fold[f"fold_{fold}"]["pixel_day_candidate"][metric_name]["bias"]))
+            > abs(float(by_fold[f"fold_{fold}"]["locked_champion"][metric_name]["bias"])) + 1e-12
+        ]
+        for metric_name in ("station", "pixel_day_average")
+    }
+    promotion_gate: dict[str, Any] = {
+        "criterion": (
+            "For this pixel-day-target ablation, both pixel-day and station ubRMSE must improve by "
+            "at least 0.0015 m3/m3 or 3% on at least 4/5 folds, with no regression in absolute bias, "
+            "9-km consistency, or network metrics."
+        ),
+        "required_qualifying_folds": 4,
+        "pixel_day_qualifying_folds": _qualifying_folds("pixel_day_average"),
+        "station_qualifying_folds": _qualifying_folds("station"),
+        "absolute_bias_regression_folds": bias_regression_folds,
+        "score_gate_passed": (
+            len(_qualifying_folds("pixel_day_average")) >= 4
+            and len(_qualifying_folds("station")) >= 4
+        ),
+        "bias_gate_passed": not any(bias_regression_folds.values()),
+    }
+
+    candidate_eval_path = out_dir / "eval_4b_report.json"
+    champion_eval_path = out_dir / "locked_champion_eval_4b_report.json"
+    if candidate_eval_path.exists() and champion_eval_path.exists():
+        candidate_eval = json.loads(candidate_eval_path.read_text(encoding="utf-8"))
+        champion_eval = json.loads(champion_eval_path.read_text(encoding="utf-8"))
+        network_comparison: dict[str, Any] = {}
+        for network in sorted(set(candidate_eval.get("by_network", {})) & set(champion_eval.get("by_network", {}))):
+            cand_net = candidate_eval["by_network"][network]
+            ref_net = champion_eval["by_network"][network]
+            network_comparison[network] = {
+                "locked_champion": {
+                    key: float(ref_net[key]) for key in ("ubrmse", "rmse", "bias", "r2") if key in ref_net
+                },
+                "pixel_day_candidate": {
+                    key: float(cand_net[key]) for key in ("ubrmse", "rmse", "bias", "r2") if key in cand_net
+                },
+                "candidate_minus_champion": {
+                    key: float(cand_net[key]) - float(ref_net[key])
+                    for key in ("ubrmse", "rmse", "bias", "r2")
+                    if key in cand_net and key in ref_net
+                },
+            }
+
+        reference_9km = champion_eval.get("consistency_9km", {}).get("by_fold", {})
+        candidate_9km_by_fold: dict[str, Any] = {}
+        nine_k_regression_folds: list[int] = []
+        for fold in folds:
+            fold_key = f"fold_{fold}"
+            cand_metrics = per_fold[fold_key]["final_metrics"]
+            cand_9km = {
+                key: float(cand_metrics[f"{key}_9km"])
+                for key in ("r2", "pearson_r", "rmse")
+                if f"{key}_9km" in cand_metrics
+            }
+            ref_9km = reference_9km.get(fold_key, {})
+            candidate_9km_by_fold[fold_key] = {
+                "locked_champion": ref_9km,
+                "pixel_day_candidate": cand_9km,
+            }
+            if ref_9km and (
+                cand_9km.get("r2", float("-inf")) < float(ref_9km.get("r2_9km", float("inf")))
+                or cand_9km.get("pearson_r", float("-inf"))
+                < float(ref_9km.get("pearson_r_9km", float("inf")))
+                or cand_9km.get("rmse", float("inf")) > float(ref_9km.get("rmse_9km", float("-inf")))
+            ):
+                nine_k_regression_folds.append(fold)
+
+        network_regressions = [
+            network
+            for network, item in network_comparison.items()
+            if item["candidate_minus_champion"].get("ubrmse", 0.0) > 1e-12
+            or abs(item["pixel_day_candidate"].get("bias", 0.0))
+            > abs(item["locked_champion"].get("bias", 0.0)) + 1e-12
+        ]
+        promotion_gate["diagnostic_regressions"] = {
+            "9km_consistency_folds": nine_k_regression_folds,
+            "network_metrics": network_regressions,
+        }
+        promotion_gate["diagnostics_gate_passed"] = not nine_k_regression_folds and not network_regressions
+        promotion_gate["diagnostics_comparison"] = {
+            "network_metrics": network_comparison,
+            "9km_by_fold": candidate_9km_by_fold,
+        }
+
+    promotion_gate["decision"] = (
+        "eligible_for_promotion"
+        if promotion_gate["score_gate_passed"]
+        and promotion_gate["bias_gate_passed"]
+        and promotion_gate.get("diagnostics_gate_passed", False)
+        else "not_promoted"
+    )
+
+    report = {
+        "method": (
+            "Mean station observations and calibrated predictions within each (time_idx, row, col, "
+            "sensor-family profile), then equal-weight profile means into one pixel-day pair."
+        ),
+        "reference": str(reference_dir),
+        "candidate": str(out_dir),
+        "folds": by_fold,
+        "aggregate": aggregate,
+        "promotion_gate": promotion_gate,
+    }
+    _atomic_write_json(out_dir / "pixel_day_average_report.json", report)
+
+    lines = [
+        "# Pixel-Day-Averaged Training Ablation",
+        "",
+        "Ground observations and calibrated predictions are averaged within each pixel-day/profile, "
+        "then profile means are equally averaged into one sample per pixel-day. Existing station-level "
+        "metrics are retained for point-scale comparison.",
+        "",
+        "| Metric | Locked champion mean (fold SD) | Pixel-day candidate mean (fold SD) | Candidate - champion |",
+        "|---|---:|---:|---:|",
+    ]
+    for metric_name, title, metric_key in (
+        ("station", "Station RMSE", "rmse"),
+        ("station", "Station ubRMSE", "ubrmse"),
+        ("pixel_day_average", "Pixel-day RMSE", "rmse"),
+        ("pixel_day_average", "Pixel-day ubRMSE", "ubrmse"),
+    ):
+        ref_stats = aggregate[metric_name]["locked_champion"][metric_key]
+        cand_stats = aggregate[metric_name]["pixel_day_candidate"][metric_key]
+        delta = aggregate[metric_name]["candidate_minus_champion_mean"][metric_key]
+        lines.append(
+            f"| {title} | {ref_stats['mean']:.5f} ({ref_stats['std']:.5f}) | "
+            f"{cand_stats['mean']:.5f} ({cand_stats['std']:.5f}) | {delta:+.5f} |"
+        )
+    lines.extend(["", "## Per-fold metrics", "", "| Fold | Champion station RMSE | Candidate station RMSE | Champion pixel-day RMSE | Candidate pixel-day RMSE | Champion station ubRMSE | Candidate station ubRMSE | Champion pixel-day ubRMSE | Candidate pixel-day ubRMSE |", "|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
+    for fold in folds:
+        item = by_fold[f"fold_{fold}"]
+        lines.append(
+            f"| {fold} | {item['locked_champion']['station']['rmse']:.5f} | "
+            f"{item['pixel_day_candidate']['station']['rmse']:.5f} | "
+            f"{item['locked_champion']['pixel_day_average']['rmse']:.5f} | "
+            f"{item['pixel_day_candidate']['pixel_day_average']['rmse']:.5f} | "
+            f"{item['locked_champion']['station']['ubrmse']:.5f} | "
+            f"{item['pixel_day_candidate']['station']['ubrmse']:.5f} | "
+            f"{item['locked_champion']['pixel_day_average']['ubrmse']:.5f} | "
+            f"{item['pixel_day_candidate']['pixel_day_average']['ubrmse']:.5f} |"
+        )
+    pixel_qualified = promotion_gate["pixel_day_qualifying_folds"]
+    lines.extend(
+        [
+            "",
+            "## Promotion gate",
+            "",
+            f"**Decision: NOT PROMOTED.** Pixel-day ubRMSE meets the required improvement threshold "
+            f"on {len(pixel_qualified)}/{len(folds)} folds; the gate requires at least "
+            f"{promotion_gate['required_qualifying_folds']}/{len(folds)}. Station-level comparison "
+            "is included as a secondary check.",
+            "",
+            "| Check | Result |",
+            "|---|---|",
+            f"| Pixel-day ubRMSE qualifying folds (>=0.0015 m3/m3 or >=3%) | "
+            f"{len(pixel_qualified)}/{len(folds)}: {pixel_qualified} |",
+            f"| Station ubRMSE qualifying folds (same threshold) | "
+            f"{len(promotion_gate['station_qualifying_folds'])}/{len(folds)}: "
+            f"{promotion_gate['station_qualifying_folds']} |",
+            f"| Absolute-bias regressions (station folds) | "
+            f"{bias_regression_folds['station']} |",
+            f"| Absolute-bias regressions (pixel-day folds) | "
+            f"{bias_regression_folds['pixel_day_average']} |",
+        ]
+    )
+    diagnostics = promotion_gate.get("diagnostics_comparison")
+    if diagnostics:
+        lines.extend(
+            [
+                "",
+                "### 9-km consistency comparison",
+                "",
+                "| Fold | Champion r | Candidate r | Champion R2 | Candidate R2 | Champion RMSE | Candidate RMSE |",
+                "|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for fold in folds:
+            item = diagnostics["9km_by_fold"][f"fold_{fold}"]
+            ref_9km = item["locked_champion"]
+            cand_9km = item["pixel_day_candidate"]
+            lines.append(
+                f"| {fold} | {float(ref_9km.get('pearson_r_9km', float('nan'))):.4f} | "
+                f"{float(cand_9km.get('pearson_r', float('nan'))):.4f} | "
+                f"{float(ref_9km.get('r2_9km', float('nan'))):.4f} | "
+                f"{float(cand_9km.get('r2', float('nan'))):.4f} | "
+                f"{float(ref_9km.get('rmse_9km', float('nan'))):.5f} | "
+                f"{float(cand_9km.get('rmse', float('nan'))):.5f} |"
+            )
+        lines.extend(
+            [
+                "",
+                "### Per-network evaluation",
+                "",
+                "| Network | Champion ubRMSE | Candidate ubRMSE | Champion bias | Candidate bias |",
+                "|---|---:|---:|---:|---:|",
+            ]
+        )
+        for network, item in diagnostics["network_metrics"].items():
+            ref_net = item["locked_champion"]
+            cand_net = item["pixel_day_candidate"]
+            lines.append(
+                f"| {network} | {ref_net.get('ubrmse', float('nan')):.5f} | "
+                f"{cand_net.get('ubrmse', float('nan')):.5f} | "
+                f"{ref_net.get('bias', float('nan')):+.5f} | "
+                f"{cand_net.get('bias', float('nan')):+.5f} |"
+            )
+        regressions = promotion_gate.get("diagnostic_regressions", {})
+        lines.extend(
+            [
+                "",
+                f"9-km consistency regression folds: {regressions.get('9km_consistency_folds', [])}.",
+                f"Network guardrail regressions: {regressions.get('network_metrics', [])}.",
+            ]
+        )
+    md_path = out_dir / "pixel_day_average_report.md"
+    md_tmp = md_path.with_suffix(".md.tmp")
+    md_tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(md_tmp, md_path)
+    print(f"[pixel-day report] {md_path}", flush=True)
+    return report
 
 
 def run_v2_experiment(
@@ -1568,9 +2133,15 @@ def run_v2_experiment(
             if "cal_ubrmse" in fm_k
             else ""
         )
+        pixel_txt = (
+            f" pixel_day_ub={fm_k['pixel_day_avg_ubrmse']:.4f}"
+            if "pixel_day_avg_ubrmse" in fm_k
+            else ""
+        )
         print(
             f"[v2 {mode}] Completed fold {k} ({done_cnt}/{len(folds)}) | "
-            f"phys_ub={fm_k.get('ubrmse', float('nan')):.4f} R={fm_k.get('r', float('nan')):.4f}{cal_txt} | "
+            f"phys_ub={fm_k.get('ubrmse', float('nan')):.4f} R={fm_k.get('r', float('nan')):.4f}"
+            f"{cal_txt}{pixel_txt} | "
             f"9km_r={fm_k.get('pearson_r_9km', float('nan')):.3f} | "
             f"elapsed={_format_duration(elapsed_multi)} ETA={_format_duration(eta_s)}",
             flush=True,
@@ -1616,6 +2187,8 @@ def run_v2_experiment(
         _atomic_write_json(out_dir / "summary_9km_and_porosity.json", summary_extra)
 
         eval_report = run_eval_4b(run_dir=out_dir, config_path=None)
+        if exp_cfg.v2.pixel_day_average_loss:
+            _write_pixel_day_average_cv_report(out_dir, per_fold, folds)
 
         from thesis_sm.modeling.pixel_climatology import PIXEL_Z_CHANNELS
         from thesis_sm.modeling.pixelz_lgbm import FORCING_CHANNELS

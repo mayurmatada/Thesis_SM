@@ -1,0 +1,87 @@
+# EXP-04: PostNorm-DualFiLM + Low-Rank Climate/Soil Prior + Extreme-Preserving KGE/Tail Loss + Linear-Clamped Porosity Head
+
+name: exp04_dual_film_kge_prior
+description: "EXP-04 PostNorm-DualFiLM + Low-Rank Climate/Soil Prior + KGE/Tail Loss on LocalResAttnUNet + SPCA(sensor_family)"
+
+data:
+  pipeline_config: configs/oklahoma.yaml
+  compiled_dir: Data/Oklahoma/Compiled
+  downscale_dir: Data/Oklahoma/Compiled/downscale
+  proxies_dir: Data/Oklahoma/Compiled/downscale/proxies
+  checkpoints_dir: Checkpoints/Step4B/exp04/dual_film_kge_prior
+  outputs_dir: Outputs/Step4B/exp04/dual_film_kge_prior
+  mlflow_db: Outputs/Step4B/mlflow.db
+  n_folds: 5
+  block_size_9km: 9
+  min_valid_frac_9km: 0.5
+
+v2:
+  arch: local_res_attn_unet
+  in_channels: 25
+  seq_len: 1
+  patch_size: 32
+  slab_days: 96
+  unet_channels: [32, 64]
+  norm_groups: 8
+  pad_multiple: 8
+  spatial_dropout: 0.10
+  use_static_film: true
+  film_mode: post_norm_dual
+  use_climate_prior: true
+  prior_noise_std: 0.05
+  prior_weight_decay: 0.10
+  porosity_head_mode: linear_clamped
+  head_temperature: 1.5
+  use_spca: true
+  spca_mode: sensor_family
+  static_noise_std: 0.15
+  static_dropout: 0.30
+  static_weight_decay: 0.10
+  static_lr_scale: 0.5
+
+  epochs: 25
+  warmup_epochs: 2
+  lr: 0.001
+  min_lr: 0.00001
+  weight_decay: 0.001
+  grad_clip: 1.0
+  ema_decay: 0.995
+  batch_size: 16
+  grad_accum_steps: 1
+  eval_batch_size: 24
+
+  huber_delta: 0.04
+  huber_weight: 0.25
+  mse_weight: 1.0
+  lambda_station: 1.0
+  lambda_anom: 1.0
+  lambda_kge: 0.015
+  tail_weight_alpha: 1.0
+  tail_dry_thresh: 0.15
+  tail_wet_thresh: 0.38
+  lambda_9km_corr: 0.015
+  lambda_mass_raw: 0.0
+  lambda_tv: 0.002
+
+  bias_ema_momentum: 0.95
+  year_stratified_sampling: true
+  spatial_augment: true
+  station_dropout_prob: 0.20
+  early_stop_patience: 7
+  inner_val_fold: 1
+  min_pearson_r_9km: 0.80
+  min_r2_9km: null
+  save_every_steps: 200
+
+runtime:
+  seed: 42
+  deterministic: false
+  micro_batch_size: 16
+  grad_accum_steps: 1
+  loader_threads: 4
+  loader_prefetch: 4
+  use_amp: true
+  use_channels_last: true
+  use_compile: true
+  mlflow_experiment: Thesis_SM_Step4B
+  progress_log_path: /tmp/thesis_sm_progress.log

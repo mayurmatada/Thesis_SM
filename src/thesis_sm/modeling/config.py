@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -275,10 +276,17 @@ class V2TrainConfig:
     use_static_film: bool = False
     use_spca: bool = False
     spca_mode: str = "binary"
+    pixel_day_average_loss: bool = False
     static_noise_std: float = 0.15
     static_dropout: float = 0.30
     static_weight_decay: float = 0.10
     static_lr_scale: float = 0.5
+    film_mode: str = "pre_norm"
+    use_climate_prior: bool = False
+    prior_noise_std: float = 0.05
+    prior_weight_decay: float = 0.10
+    porosity_head_mode: str = "sigmoid"
+    head_temperature: float = 1.5
 
     epochs: int = 30
     warmup_epochs: int = 2
@@ -292,9 +300,14 @@ class V2TrainConfig:
     eval_batch_size: int = 4
 
     huber_delta: float = 0.04
+    huber_weight: float = 1.0
     mse_weight: float = 0.5
     lambda_station: float = 1.0
     lambda_anom: float = 1.0
+    lambda_kge: float = 0.0
+    tail_weight_alpha: float = 0.0
+    tail_dry_thresh: float = 0.15
+    tail_wet_thresh: float = 0.38
     lambda_9km_corr: float = 0.15
     lambda_mass_raw: float = 0.0
     lambda_tv: float = 0.002
@@ -352,6 +365,24 @@ class V2TrainConfig:
             raise ValueError(
                 f"spca_mode must be 'binary', 'network', or 'sensor_family', got {self.spca_mode!r}"
             )
+        if self.pixel_day_average_loss and (not self.use_spca or self.spca_mode != "sensor_family"):
+            raise ValueError("pixel_day_average_loss requires use_spca=true and spca_mode='sensor_family'")
+        self.film_mode = str(self.film_mode).strip().lower()
+        if self.film_mode not in ("pre_norm", "post_norm_dual"):
+            raise ValueError(f"film_mode must be 'pre_norm' or 'post_norm_dual', got {self.film_mode!r}")
+        self.porosity_head_mode = str(self.porosity_head_mode).strip().lower()
+        if self.porosity_head_mode not in ("sigmoid", "linear_clamped", "temp_sigmoid"):
+            raise ValueError(
+                f"porosity_head_mode must be 'sigmoid', 'linear_clamped', or 'temp_sigmoid', got {self.porosity_head_mode!r}"
+            )
+        if float(self.head_temperature) <= 0.0:
+            raise ValueError(f"head_temperature must be > 0, got {self.head_temperature}")
+        if float(self.huber_weight) < 0.0 or float(self.lambda_kge) < 0.0 or float(self.tail_weight_alpha) < 0.0:
+            raise ValueError("huber_weight, lambda_kge, and tail_weight_alpha must be >= 0")
+        if float(self.tail_dry_thresh) >= float(self.tail_wet_thresh):
+            raise ValueError(
+                f"tail_dry_thresh ({self.tail_dry_thresh}) must be < tail_wet_thresh ({self.tail_wet_thresh})"
+            )
 
 
 @dataclass
@@ -395,6 +426,29 @@ class RuntimeConfig:
 
 
 @dataclass
+class TemporalHoldoutConfig:
+    """Single train/test date split for interannual generalization."""
+
+    train_start_date: str = "2015-03-31"
+    train_end_date: str = "2024-12-31"
+    test_start_date: str = "2025-01-01"
+    test_end_date: str = "2025-12-31"
+    preprocessing_chunk_days: int = 32
+
+    def __post_init__(self) -> None:
+        dates = (
+            dt.date.fromisoformat(self.train_start_date),
+            dt.date.fromisoformat(self.train_end_date),
+            dt.date.fromisoformat(self.test_start_date),
+            dt.date.fromisoformat(self.test_end_date),
+        )
+        if dates[0] > dates[1] or dates[2] > dates[3] or dates[1] >= dates[2]:
+            raise ValueError("Temporal holdout dates must be ordered, non-overlapping train then test ranges")
+        if self.preprocessing_chunk_days < 1:
+            raise ValueError("preprocessing_chunk_days must be >= 1")
+
+
+@dataclass
 class ExperimentConfig:
     """Top-level Step 4B experiment configuration."""
 
@@ -407,6 +461,7 @@ class ExperimentConfig:
     stage2_unet: Stage2UNetConfig = field(default_factory=Stage2UNetConfig)
     v2: V2TrainConfig = field(default_factory=V2TrainConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+    temporal_holdout: TemporalHoldoutConfig = field(default_factory=TemporalHoldoutConfig)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain JSON/YAML-compatible dictionary."""
@@ -432,4 +487,5 @@ def load_experiment_config(path: str | Path) -> ExperimentConfig:
         stage2_unet=Stage2UNetConfig(**(raw.get("stage2_unet") or {})),
         v2=V2TrainConfig(**(raw.get("v2") or {})),
         runtime=RuntimeConfig(**(raw.get("runtime") or {})),
+        temporal_holdout=TemporalHoldoutConfig(**(raw.get("temporal_holdout") or {})),
     )

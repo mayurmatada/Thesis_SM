@@ -6,7 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -43,6 +43,7 @@ def build_pixel_climatology(
     overwrite: bool = False,
     log_path: str | Path = Path("/tmp/thesis_sm_progress.log"),
     log1p_channels: tuple[str, ...] = PIXEL_Z_LOG1P_CHANNELS,
+    time_indices: Sequence[int] | None = None,
 ) -> Path:
     """Compute unsupervised per-pixel temporal mean and std for the 10 Pixel-Z channels.
 
@@ -52,14 +53,35 @@ def build_pixel_climatology(
     ddir = Path(downscale_dir)
     target_path = Path(out_path) if out_path is not None else default_pixel_clim_path(ddir)
 
-    if not overwrite and target_path.exists() and target_path.stat().st_size > 0:
-        print(f"[SKIP] Existing pixel climatology cache -> {target_path}", flush=True)
-        return target_path
-
     with (cdir / "metadata.json").open("r", encoding="utf-8") as f:
         base_meta = json.load(f)
 
     n_days = int(base_meta["n_days"])
+    selected_days = (
+        np.arange(n_days, dtype=np.int64)
+        if time_indices is None
+        else np.asarray(time_indices, dtype=np.int64)
+    )
+    if selected_days.ndim != 1 or selected_days.size == 0:
+        raise ValueError("time_indices must be a non-empty one-dimensional sequence")
+    if np.any(selected_days < 0) or np.any(selected_days >= n_days):
+        raise ValueError(f"time_indices must be within [0, {n_days})")
+    if np.unique(selected_days).size != selected_days.size:
+        raise ValueError("time_indices must not contain duplicates")
+    if not overwrite and target_path.exists() and target_path.stat().st_size > 0:
+        if time_indices is None:
+            print(f"[SKIP] Existing pixel climatology cache -> {target_path}", flush=True)
+            return target_path
+        with np.load(target_path, allow_pickle=False) as existing:
+            cached_indices = existing["time_indices"] if "time_indices" in existing else None
+        if cached_indices is not None and np.array_equal(cached_indices, selected_days):
+            print(f"[SKIP] Matching pixel climatology cache -> {target_path}", flush=True)
+            return target_path
+        raise ValueError(
+            f"Existing pixel climatology cache does not match requested time_indices: {target_path}; "
+            "set overwrite=True to rebuild it"
+        )
+
     h, w = map(int, base_meta["grid_shape"])
     dyn_base = list(base_meta["dynamic_base_names"])
     lst_base = list(base_meta["lst_recon_4a_names"])
@@ -93,22 +115,26 @@ def build_pixel_climatology(
     )
 
     step = max(1, int(chunk_t))
-    n_chunks = int(math.ceil(n_days / step))
-    print(f"Building unsupervised pixel climatology ({n_ch} channels, {n_days} days) -> {target_path}", flush=True)
+    n_chunks = int(math.ceil(len(selected_days) / step))
+    print(
+        f"Building unsupervised pixel climatology ({n_ch} channels, {len(selected_days)} days) -> {target_path}",
+        flush=True,
+    )
 
     try:
         with FileProgressLogger("build-pixel-clim", total=n_chunks, log_path=log_path) as prog:
-            for c_i, t0 in enumerate(range(0, n_days, step), start=1):
-                t1 = min(n_days, t0 + step)
+            for c_i, i0 in enumerate(range(0, len(selected_days), step), start=1):
+                i1 = min(len(selected_days), i0 + step)
+                days = selected_days[i0:i1]
 
-                dyn_chunk = np.asarray(dyn_mm[t0:t1, dyn_idx, :, :], dtype=np.float32)
+                dyn_chunk = np.asarray(dyn_mm[days[:, None], dyn_idx, :, :], dtype=np.float32)
                 for k_i, is_log in enumerate(dyn_log1p_flags):
                     if is_log:
                         sl = dyn_chunk[:, k_i]
                         fin = np.isfinite(sl)
                         dyn_chunk[:, k_i] = np.where(fin, np.log1p(np.clip(sl, 0.0, None)), np.nan)
 
-                lst_chunk = np.asarray(lst_mm[t0:t1, lst_idx, :, :], dtype=np.float32)
+                lst_chunk = np.asarray(lst_mm[days[:, None], lst_idx, :, :], dtype=np.float32)
                 both = np.concatenate([dyn_chunk, lst_chunk], axis=1)  # (dt, n_ch, H, W)
                 fin_both = np.isfinite(both) & valid_mask[None, None, :, :]
                 clean = np.where(fin_both, both.astype(np.float64), 0.0)
@@ -116,7 +142,7 @@ def build_pixel_climatology(
                 sum_arr += clean.sum(axis=0)
                 sumsq_arr += (clean * clean).sum(axis=0)
                 cnt_arr += fin_both.sum(axis=0, dtype=np.float64)
-                prog.step(c_i, note=f"days {t0}..{t1 - 1}")
+                prog.step(c_i, note=f"indices {int(days[0])}..{int(days[-1])}")
     finally:
         del dyn_mm, lst_mm
 
@@ -143,7 +169,8 @@ def build_pixel_climatology(
         log1p_channels=np.asarray(sorted(log1p_set)),
         mean=mean_f32,
         std=std_f32,
-        n_days=np.int32(n_days),
+        n_days=np.int32(len(selected_days)),
+        time_indices=selected_days,
     )
     os.replace(tmp_path, target_path)
     print(f"Saved pixel climatology cache -> {target_path} ({target_path.stat().st_size / 1e6:.2f} MB)", flush=True)
@@ -161,6 +188,7 @@ def load_pixel_climatology(path: str | Path) -> dict[str, Any]:
         mean = z["mean"].astype(np.float32)
         std = z["std"].astype(np.float32)
         n_days = int(z["n_days"]) if "n_days" in z else -1
+        time_indices = z["time_indices"].astype(np.int64) if "time_indices" in z else None
     if mean.shape != std.shape or mean.ndim != 3 or mean.shape[0] != len(channel_names):
         raise ValueError(f"Invalid pixel climatology shapes: mean={mean.shape}, std={std.shape}, channels={channel_names}")
     return {
@@ -169,4 +197,5 @@ def load_pixel_climatology(path: str | Path) -> dict[str, Any]:
         "mean": mean,
         "std": std,
         "n_days": n_days,
+        "time_indices": time_indices,
     }

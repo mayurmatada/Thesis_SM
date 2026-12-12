@@ -822,6 +822,9 @@ class PixelZTemporalDataset:
         spca_mode: str = "binary",
         extra_feature_dir: str | Path | None = None,
         extra_feature_channels: Sequence[str] = (),
+        allowed_time_indices: Sequence[int] | None = None,
+        scalers_path: str | Path | None = None,
+        pixel_clim_path: str | Path | None = None,
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -842,18 +845,28 @@ class PixelZTemporalDataset:
             self.base_meta = json.load(f)
         with (self.downscale_dir / "metadata.json").open("r", encoding="utf-8") as f:
             self.ds_meta = json.load(f)
-        with (self.downscale_dir / "scalers.json").open("r", encoding="utf-8") as f:
+        scaler_file = Path(scalers_path) if scalers_path is not None else self.downscale_dir / "scalers.json"
+        with scaler_file.open("r", encoding="utf-8") as f:
             scalers_all = json.load(f)
 
         fold_key = f"fold_{self.val_fold}"
         if fold_key not in scalers_all:
-            raise KeyError(f"Missing {fold_key!r} in {self.downscale_dir / 'scalers.json'}")
+            raise KeyError(f"Missing {fold_key!r} in {scaler_file}")
         self.fold_scalers: dict[str, dict[str, float]] = scalers_all[fold_key]
 
         self.n_days = int(self.ds_meta["n_days"])
         self.grid_shape = (int(self.ds_meta["grid_shape"][0]), int(self.ds_meta["grid_shape"][1]))
         h, w = self.grid_shape
         self.dates: list[str] = list(self.base_meta["dates"])
+        if allowed_time_indices is None:
+            self.allowed_time_indices: tuple[int, ...] | None = None
+        else:
+            time_indices = tuple(int(t) for t in allowed_time_indices)
+            if not time_indices or any(t < 0 or t >= self.n_days for t in time_indices):
+                raise ValueError(f"allowed_time_indices must be non-empty values within [0, {self.n_days})")
+            if len(set(time_indices)) != len(time_indices):
+                raise ValueError("allowed_time_indices must not contain duplicates")
+            self.allowed_time_indices = time_indices
         self.dsmap_day0_fill = float(self.ds_meta.get("dSMAP_1d_day0_fill", 0.0))
 
         self.dyn_base_names: list[str] = list(self.base_meta["dynamic_base_names"])
@@ -885,11 +898,42 @@ class PixelZTemporalDataset:
             static_norm[out_i] = np.where(self.valid_land_mask & np.isfinite(normed), normed, 0.0).astype(np.float32)
         self.static_norm = static_norm
 
-        clim = load_pixel_climatology(default_pixel_clim_path(self.downscale_dir))
+        clim_file = Path(pixel_clim_path) if pixel_clim_path is not None else default_pixel_clim_path(self.downscale_dir)
+        clim = load_pixel_climatology(clim_file)
         self.clim_channels = list(clim["channel_names"])
         self.clim_log1p_set = set(clim.get("log1p_channels", ()))
         self.clim_mean = clim["mean"]  # (10, H, W)
         self.clim_std = np.maximum(clim["std"], 1e-5)  # (10, H, W)
+
+        # Leak-free 5-channel regional climate/soil prior:
+        # [cm_sm_surface, cm_API_30d, sand_0_5, clay_0_5, twi_1km]
+        self.prior_channel_names: tuple[str, ...] = (
+            "cm_sm_surface",
+            "cm_API_30d",
+            "sand_0_5",
+            "clay_0_5",
+            "twi_1km",
+        )
+        prior_norm = np.zeros((5, h, w), dtype=np.float32)
+        clim_name_to_idx = {c: i for i, c in enumerate(self.clim_channels)}
+        for out_p, clim_key in ((0, "sm_surface"), (1, "API_30d")):
+            if clim_key in clim_name_to_idx:
+                raw_cm = self.clim_mean[clim_name_to_idx[clim_key]].astype(np.float32, copy=False)
+                fold_vals = raw_cm[self.fold_mask & np.isfinite(raw_cm)]
+                if fold_vals.size < 2:
+                    fold_vals = raw_cm[self.valid_land_mask & np.isfinite(raw_cm)]
+                if fold_vals.size >= 1:
+                    cm_m = float(np.mean(fold_vals, dtype=np.float64))
+                    cm_s = max(float(np.std(fold_vals, dtype=np.float64)), 1e-5)
+                else:
+                    cm_m, cm_s = 0.0, 1.0
+                normed = (raw_cm - cm_m) / cm_s
+                prior_norm[out_p] = np.where(self.valid_land_mask & np.isfinite(normed), normed, 0.0).astype(np.float32)
+        static_name_to_idx = {c: i for i, c in enumerate(self.static_channels)}
+        for out_p, st_key in ((2, "sand_0_5"), (3, "clay_0_5"), (4, "twi_1km")):
+            if st_key in static_name_to_idx:
+                prior_norm[out_p] = static_norm[static_name_to_idx[st_key]]
+        self.prior_norm = prior_norm
 
         # Detect compact contiguous float16 cache under downscale_dir
         fp16_dat = self.downscale_dir / V2_RAW_FP16_NAME
@@ -993,6 +1037,7 @@ class PixelZTemporalDataset:
         self.extra_meta: dict[str, Any] | None = None
         self._fg_cache_map: dict[int, int] | None = None
         self._fg_cache_buf: np.ndarray | None = None
+        self._fg_pin_slots: dict[tuple[int, bool], list[dict[str, Any]]] = {}
 
         if self.extra_feature_channels:
             if self.extra_feature_dir is None:
@@ -1053,6 +1098,8 @@ class PixelZTemporalDataset:
         if "soil_moisture" in df_obs.columns and "obs" not in df_obs.columns:
             df_obs = df_obs.rename(columns={"soil_moisture": "obs"})
         df_sub = df_obs[df_obs["fold"].isin(self.allowed_folds)].copy()
+        if self.allowed_time_indices is not None:
+            df_sub = df_sub[df_sub["time_idx"].isin(self.allowed_time_indices)]
         if not df_sub.empty:
             ok_land = self.fold_mask[df_sub["row"].to_numpy(np.int64), df_sub["col"].to_numpy(np.int64)]
             df_sub = df_sub[ok_land].reset_index(drop=True)
@@ -1134,6 +1181,7 @@ class PixelZTemporalDataset:
         """Detach any shared in-RAM full-grid buffer."""
         self._fg_cache_map = None
         self._fg_cache_buf = None
+        self._fg_pin_slots.clear()
 
     def _read_raw_days(self, start_day: int, end_day: int) -> np.ndarray:
         """Read consecutive days `[start_day, end_day)` (clamping `< 0` to day `0`) into `(T, n_raw, H, W)`."""
@@ -1735,8 +1783,16 @@ class PixelZTemporalDataset:
         max_ram_gb: float = 1.6,
         capture_days_map: dict[int, int] | None = None,
         capture_buf: np.ndarray | None = None,
+        target_mode: str = "all",
     ) -> Iterator[tuple[int, Iterator[dict[str, torch.Tensor]]]]:
         """Yield `(epoch, batch_iterator)` buffering multiple epochs per sequential disk sweep under `max_ram_gb`."""
+        t_mode = str(target_mode).strip().lower()
+        if t_mode not in ("all", "slots", "binary", "single"):
+            raise ValueError(f"Unsupported target_mode {target_mode!r}; expected 'all', 'slots', 'binary', or 'single'")
+        need_all = t_mode in ("all", "single")
+        need_bin = t_mode in ("all", "binary")
+        need_slots = t_mode in ("all", "slots")
+
         ep_list = [int(ep) for ep in epochs]
         if not ep_list or len(self.active_days) == 0:
             return
@@ -1756,71 +1812,93 @@ class PixelZTemporalDataset:
         slots: list[dict[str, Any]] = []
         for _ in range(n_slots):
             raw_t = torch.empty((bs, 1, self.n_raw, p, p), dtype=raw_dtype, pin_memory=use_pin)
-            ya_t = torch.empty((bs, 1, p, p), dtype=torch.float32, pin_memory=use_pin)
-            ma_t = torch.empty((bs, 1, p, p), dtype=torch.bool, pin_memory=use_pin)
-            yd_t = torch.empty((bs, 1, p, p), dtype=torch.float32, pin_memory=use_pin)
-            md_t = torch.empty((bs, 1, p, p), dtype=torch.bool, pin_memory=use_pin)
-            ym_t = torch.empty((bs, 1, p, p), dtype=torch.float32, pin_memory=use_pin)
-            mm_t = torch.empty((bs, 1, p, p), dtype=torch.bool, pin_memory=use_pin)
-            ysl_t = torch.empty((bs, self.max_slots, p, p), dtype=torch.float32, pin_memory=use_pin)
-            msl_t = torch.empty((bs, self.max_slots, p, p), dtype=torch.bool, pin_memory=use_pin)
-            psl_t = torch.empty((bs, self.max_slots, p, p), dtype=torch.uint8, pin_memory=use_pin)
             r0_t = torch.empty((bs,), dtype=torch.int64, pin_memory=use_pin)
             c0_t = torch.empty((bs,), dtype=torch.int64, pin_memory=use_pin)
             day_t = torch.empty((bs,), dtype=torch.int64, pin_memory=use_pin)
-            slots.append(
-                {
-                    "raw": raw_t,
-                    "raw_np": raw_t.numpy(),
-                    "y_all": ya_t,
-                    "y_all_np": ya_t.numpy(),
-                    "mask_all": ma_t,
-                    "mask_all_np": ma_t.numpy(),
-                    "y_diel": yd_t,
-                    "y_diel_np": yd_t.numpy(),
-                    "mask_diel": md_t,
-                    "mask_diel_np": md_t.numpy(),
-                    "y_mat": ym_t,
-                    "y_mat_np": ym_t.numpy(),
-                    "mask_mat": mm_t,
-                    "mask_mat_np": mm_t.numpy(),
-                    "y_slots": ysl_t,
-                    "y_slots_np": ysl_t.numpy(),
-                    "mask_slots": msl_t,
-                    "mask_slots_np": msl_t.numpy(),
-                    "prof_slots": psl_t,
-                    "prof_slots_np": psl_t.numpy(),
-                    "r0": r0_t,
-                    "r0_np": r0_t.numpy(),
-                    "c0": c0_t,
-                    "c0_np": c0_t.numpy(),
-                    "day_idx": day_t,
-                    "day_idx_np": day_t.numpy(),
-                    "event": torch.cuda.Event() if use_pin else None,
-                }
-            )
+            sl_dict: dict[str, Any] = {
+                "raw": raw_t,
+                "raw_np": raw_t.numpy(),
+                "r0": r0_t,
+                "r0_np": r0_t.numpy(),
+                "c0": c0_t,
+                "c0_np": c0_t.numpy(),
+                "day_idx": day_t,
+                "day_idx_np": day_t.numpy(),
+                "event": torch.cuda.Event() if use_pin else None,
+            }
+            if need_all or need_bin:
+                ya_t = torch.empty((bs, 1, p, p), dtype=torch.float32, pin_memory=use_pin)
+                ma_t = torch.empty((bs, 1, p, p), dtype=torch.bool, pin_memory=use_pin)
+                yd_t = torch.empty((bs, 1, p, p), dtype=torch.float32, pin_memory=use_pin)
+                md_t = torch.empty((bs, 1, p, p), dtype=torch.bool, pin_memory=use_pin)
+                ym_t = torch.empty((bs, 1, p, p), dtype=torch.float32, pin_memory=use_pin)
+                mm_t = torch.empty((bs, 1, p, p), dtype=torch.bool, pin_memory=use_pin)
+                sl_dict.update(
+                    {
+                        "y_all": ya_t,
+                        "y_all_np": ya_t.numpy(),
+                        "mask_all": ma_t,
+                        "mask_all_np": ma_t.numpy(),
+                        "y_diel": yd_t,
+                        "y_diel_np": yd_t.numpy(),
+                        "mask_diel": md_t,
+                        "mask_diel_np": md_t.numpy(),
+                        "y_mat": ym_t,
+                        "y_mat_np": ym_t.numpy(),
+                        "mask_mat": mm_t,
+                        "mask_mat_np": mm_t.numpy(),
+                    }
+                )
+            if need_slots:
+                ysl_t = torch.empty((bs, self.max_slots, p, p), dtype=torch.float32, pin_memory=use_pin)
+                msl_t = torch.empty((bs, self.max_slots, p, p), dtype=torch.bool, pin_memory=use_pin)
+                psl_t = torch.empty((bs, self.max_slots, p, p), dtype=torch.uint8, pin_memory=use_pin)
+                sl_dict.update(
+                    {
+                        "y_slots": ysl_t,
+                        "y_slots_np": ysl_t.numpy(),
+                        "mask_slots": msl_t,
+                        "mask_slots_np": msl_t.numpy(),
+                        "prof_slots": psl_t,
+                        "prof_slots_np": psl_t.numpy(),
+                    }
+                )
+            slots.append(sl_dict)
 
         blocks = [ep_list[b_start : b_start + k_block] for b_start in range(0, len(ep_list), k_block)]
-        bg_exec = ThreadPoolExecutor(max_workers=1)
+        bg_exec = ThreadPoolExecutor(max_workers=1) if len(blocks) > 1 else None
         buffered: list[Any] = []
         try:
-            next_fut = bg_exec.submit(
-                self.prefetch_patch_epochs,
-                blocks[0],
-                max_days=max_days,
-                margin=margin,
-                capture_days_map=capture_days_map,
-                capture_buf=capture_buf,
+            next_fut = (
+                bg_exec.submit(
+                    self.prefetch_patch_epochs,
+                    blocks[0],
+                    max_days=max_days,
+                    margin=margin,
+                    capture_days_map=capture_days_map,
+                    capture_buf=capture_buf,
+                )
+                if bg_exec is not None
+                else None
             )
             for b_i in range(len(blocks)):
-                buffered = next_fut.result()
-                next_fut = None
+                if next_fut is not None:
+                    buffered = next_fut.result()
+                    next_fut = None
+                else:
+                    buffered = self.prefetch_patch_epochs(
+                        blocks[b_i],
+                        max_days=max_days,
+                        margin=margin,
+                        capture_days_map=capture_days_map,
+                        capture_buf=capture_buf,
+                    )
                 has_next = (b_i + 1) < len(blocks)
                 while buffered:
                     ep_idx, patches, t_arr, r0_arr, c0_arr = buffered.pop(0)
                     # Trigger background prefetch of the next block once <= half of the current block remains
                     # so disk I/O overlaps GPU compute without doubling peak RAM usage.
-                    if has_next and next_fut is None and len(buffered) <= prefetch_trigger_rem:
+                    if bg_exec is not None and has_next and next_fut is None and len(buffered) <= prefetch_trigger_rem:
                         next_fut = bg_exec.submit(
                             self.prefetch_patch_epochs,
                             blocks[b_i + 1],
@@ -1852,58 +1930,66 @@ class PixelZTemporalDataset:
                                 sl["day_idx_np"][:cur_b] = _t_arr[b0 : b0 + cur_b]
                                 sl["r0_np"][:cur_b] = _r0_arr[b0 : b0 + cur_b]
                                 sl["c0_np"][:cur_b] = _c0_arr[b0 : b0 + cur_b]
-                                sl["y_all_np"][:cur_b].fill(0.0)
-                                sl["mask_all_np"][:cur_b].fill(False)
-                                sl["y_diel_np"][:cur_b].fill(0.0)
-                                sl["mask_diel_np"][:cur_b].fill(False)
-                                sl["y_mat_np"][:cur_b].fill(0.0)
-                                sl["mask_mat_np"][:cur_b].fill(False)
-                                sl["y_slots_np"][:cur_b].fill(0.0)
-                                sl["mask_slots_np"][:cur_b].fill(False)
-                                sl["prof_slots_np"][:cur_b].fill(0)
+                                if need_all or need_bin:
+                                    sl["y_all_np"][:cur_b].fill(0.0)
+                                    sl["mask_all_np"][:cur_b].fill(False)
+                                    sl["y_diel_np"][:cur_b].fill(0.0)
+                                    sl["mask_diel_np"][:cur_b].fill(False)
+                                    sl["y_mat_np"][:cur_b].fill(0.0)
+                                    sl["mask_mat_np"][:cur_b].fill(False)
+                                if need_slots:
+                                    sl["y_slots_np"][:cur_b].fill(0.0)
+                                    sl["mask_slots_np"][:cur_b].fill(False)
+                                    sl["prof_slots_np"][:cur_b].fill(0)
                                 for i in range(cur_b):
                                     ti = int(_t_arr[b0 + i])
                                     r0i = int(_r0_arr[b0 + i])
                                     c0i = int(_c0_arr[b0 + i])
-                                    self._fill_day_targets_inplace(
-                                        ti,
-                                        r0i,
-                                        c0i,
-                                        p,
-                                        p,
-                                        sl["y_all_np"][i],
-                                        sl["mask_all_np"][i],
-                                        sl["y_diel_np"][i],
-                                        sl["mask_diel_np"][i],
-                                        sl["y_mat_np"][i],
-                                        sl["mask_mat_np"][i],
-                                    )
-                                    self._fill_day_slot_targets_inplace(
-                                        ti,
-                                        r0i,
-                                        c0i,
-                                        p,
-                                        p,
-                                        sl["y_slots_np"][i],
-                                        sl["mask_slots_np"][i],
-                                        sl["prof_slots_np"][i],
-                                    )
+                                    if need_all or need_bin:
+                                        self._fill_day_targets_inplace(
+                                            ti,
+                                            r0i,
+                                            c0i,
+                                            p,
+                                            p,
+                                            sl["y_all_np"][i],
+                                            sl["mask_all_np"][i],
+                                            sl["y_diel_np"][i],
+                                            sl["mask_diel_np"][i],
+                                            sl["y_mat_np"][i],
+                                            sl["mask_mat_np"][i],
+                                        )
+                                    if need_slots:
+                                        self._fill_day_slot_targets_inplace(
+                                            ti,
+                                            r0i,
+                                            c0i,
+                                            p,
+                                            p,
+                                            sl["y_slots_np"][i],
+                                            sl["mask_slots_np"][i],
+                                            sl["prof_slots_np"][i],
+                                        )
                                 try:
-                                    yield {
+                                    out_b: dict[str, torch.Tensor] = {
                                         "day_idx": sl["day_idx"][:cur_b],
                                         "r0": sl["r0"][:cur_b],
                                         "c0": sl["c0"][:cur_b],
                                         "raw_seq": sl["raw"][:cur_b],
-                                        "y_all": sl["y_all"][:cur_b],
-                                        "mask_all": sl["mask_all"][:cur_b],
-                                        "y_diel": sl["y_diel"][:cur_b],
-                                        "mask_diel": sl["mask_diel"][:cur_b],
-                                        "y_mat": sl["y_mat"][:cur_b],
-                                        "mask_mat": sl["mask_mat"][:cur_b],
-                                        "y_slots": sl["y_slots"][:cur_b],
-                                        "mask_slots": sl["mask_slots"][:cur_b],
-                                        "prof_slots": sl["prof_slots"][:cur_b],
                                     }
+                                    if need_all:
+                                        out_b["y_all"] = sl["y_all"][:cur_b]
+                                        out_b["mask_all"] = sl["mask_all"][:cur_b]
+                                    if need_bin:
+                                        out_b["y_diel"] = sl["y_diel"][:cur_b]
+                                        out_b["mask_diel"] = sl["mask_diel"][:cur_b]
+                                        out_b["y_mat"] = sl["y_mat"][:cur_b]
+                                        out_b["mask_mat"] = sl["mask_mat"][:cur_b]
+                                    if need_slots:
+                                        out_b["y_slots"] = sl["y_slots"][:cur_b]
+                                        out_b["mask_slots"] = sl["mask_slots"][:cur_b]
+                                        out_b["prof_slots"] = sl["prof_slots"][:cur_b]
+                                    yield out_b
                                 finally:
                                     if sl["event"] is not None:
                                         sl["event"].record()
@@ -1914,7 +2000,8 @@ class PixelZTemporalDataset:
                     holder.clear()
                     del holder, t_arr, r0_arr, c0_arr
         finally:
-            bg_exec.shutdown(wait=True, cancel_futures=True)
+            if bg_exec is not None:
+                bg_exec.shutdown(wait=True, cancel_futures=True)
             del buffered
             gc.collect()
 
@@ -1935,16 +2022,20 @@ class PixelZTemporalDataset:
             h, w = self.grid_shape
             raw_dtype = torch.float16 if self.use_fp16_cache else torch.float32
             n_slots = 2
-            grid_slots: list[dict[str, Any]] = []
-            for _ in range(n_slots):
-                raw_buf = torch.empty((bs, 1, self.n_raw, h, w), dtype=raw_dtype, pin_memory=use_pin)
-                grid_slots.append(
-                    {
-                        "raw": raw_buf,
-                        "raw_np": raw_buf.numpy(),
-                        "event": torch.cuda.Event() if use_pin else None,
-                    }
-                )
+            pin_key = (bs, use_pin)
+            grid_slots = self._fg_pin_slots.get(pin_key)
+            if grid_slots is None:
+                grid_slots = []
+                for _ in range(n_slots):
+                    raw_buf = torch.empty((bs, 1, self.n_raw, h, w), dtype=raw_dtype, pin_memory=use_pin)
+                    grid_slots.append(
+                        {
+                            "raw": raw_buf,
+                            "raw_np": raw_buf.numpy(),
+                            "event": torch.cuda.Event() if use_pin else None,
+                        }
+                    )
+                self._fg_pin_slots[pin_key] = grid_slots
             slot_i = 0
             chunks = [sorted_days[i : i + bs] for i in range(0, len(sorted_days), bs)]
             fg_map = self._fg_cache_map
@@ -1961,7 +2052,11 @@ class PixelZTemporalDataset:
                     if sl["event"] is not None:
                         sl["event"].synchronize()
                     slot_ids = [fg_map[int(d)] for d in ch.tolist()]
-                    sl["raw_np"][:cur_b, 0] = fg_buf[slot_ids]
+                    s0 = slot_ids[0]
+                    if cur_b > 1 and slot_ids == list(range(s0, s0 + cur_b)):
+                        sl["raw_np"][:cur_b, 0] = fg_buf[s0 : s0 + cur_b]
+                    else:
+                        np.take(fg_buf, slot_ids, axis=0, out=sl["raw_np"][:cur_b, 0])
                     try:
                         yield {
                             "day_idx": torch.as_tensor(ch, dtype=torch.int64),
@@ -2065,10 +2160,13 @@ class PixelZGPUInputPreprocessor:
         self.valid_land_mask = torch.from_numpy(ds.valid_land_mask.copy()).view(1, 1, h, w).to(self.device)
         self.theta_sat = torch.from_numpy(ds.theta_sat.copy()).view(1, 1, h, w).to(self.device)
         self.static_norm = torch.from_numpy(ds.static_norm.copy()).unsqueeze(0).to(self.device)  # (1, 8, H, W)
+        self.prior_norm = torch.from_numpy(ds.prior_norm.copy()).unsqueeze(0).to(self.device)  # (1, 5, H, W)
         if self.channels_last:
             self.static_norm_cl = self.static_norm.contiguous(memory_format=torch.channels_last)
+            self.prior_norm_cl = self.prior_norm.contiguous(memory_format=torch.channels_last)
         else:
             self.static_norm_cl = self.static_norm
+            self.prior_norm_cl = self.prior_norm
 
         self.clim_mean = torch.from_numpy(ds.clim_mean.copy()).unsqueeze(0).to(self.device)  # (1, 10, H, W)
         self.clim_inv_std = torch.from_numpy((1.0 / ds.clim_std).astype(np.float32)).unsqueeze(0).to(self.device)
@@ -2175,10 +2273,13 @@ class PixelZGPUInputPreprocessor:
         ar_w = self._ar_p if p_w == self.patch_size else torch.arange(p_w, dtype=torch.int64, device=self.device)
         rr = r0[:, None, None] + ar_h[None, :, None]
         cc = c0[:, None, None] + ar_w[None, None, :]
+        rr_map = rr.unsqueeze(1)
+        cc_map = cc.unsqueeze(1)
 
-        land_p = self.valid_land_mask[0, :, rr, cc].permute(1, 0, 2, 3)
-        sat_p = self.theta_sat[0, :, rr, cc].permute(1, 0, 2, 3)
+        land_p = self.valid_land_mask[0, 0, rr, cc].unsqueeze(1)
+        sat_p = self.theta_sat[0, 0, rr, cc].unsqueeze(1)
         stat_p = self.static_norm[0, :, rr, cc].permute(1, 0, 2, 3)
+        prior_p = self.prior_norm[0, :, rr, cc].permute(1, 0, 2, 3)
         cm_p = self.clim_mean[0, :, rr, cc].permute(1, 0, 2, 3).unsqueeze(2)
         ci_p = self.clim_inv_std[0, :, rr, cc].permute(1, 0, 2, 3).unsqueeze(2)
 
@@ -2210,12 +2311,14 @@ class PixelZGPUInputPreprocessor:
         sm_surface = torch.where(land_p & torch.isfinite(sm_raw_t), sm_raw_t, self._zero)
         sm_surface_z = z_norm[:, 0:1, -1, :, :]  # sm_surface_z is channel 0 of PIXEL_Z_CHANNELS
 
-        y_all = batch["y_all"].to(self.device, non_blocking=nb)
-        m_all = batch["mask_all"].to(self.device, non_blocking=nb)
-        y_diel = batch["y_diel"].to(self.device, non_blocking=nb)
-        m_diel = batch["mask_diel"].to(self.device, non_blocking=nb)
-        y_mat = batch["y_mat"].to(self.device, non_blocking=nb)
-        m_mat = batch["mask_mat"].to(self.device, non_blocking=nb)
+        has_all = ("y_all" in batch) and ("mask_all" in batch)
+        y_all = batch["y_all"].to(self.device, non_blocking=nb) if has_all else None
+        m_all = batch["mask_all"].to(self.device, non_blocking=nb) if has_all else None
+        has_bin = ("y_diel" in batch) and ("mask_diel" in batch) and ("y_mat" in batch) and ("mask_mat" in batch)
+        y_diel = batch["y_diel"].to(self.device, non_blocking=nb) if has_bin else None
+        m_diel = batch["mask_diel"].to(self.device, non_blocking=nb) if has_bin else None
+        y_mat = batch["y_mat"].to(self.device, non_blocking=nb) if has_bin else None
+        m_mat = batch["mask_mat"].to(self.device, non_blocking=nb) if has_bin else None
         has_slots = ("y_slots" in batch) and ("mask_slots" in batch) and ("prof_slots" in batch)
         y_slots = batch["y_slots"].to(self.device, non_blocking=nb) if has_slots else None
         m_slots = batch["mask_slots"].to(self.device, non_blocking=nb) if has_slots else None
@@ -2256,16 +2359,21 @@ class PixelZGPUInputPreprocessor:
                 return t
 
             stat_p = _aug4(stat_p)
+            prior_p = _aug4(prior_p)
             sat_p = _aug4(sat_p)
             land_p = _aug4(land_p)
             sm_surface = _aug4(sm_surface)
             sm_surface_z = _aug4(sm_surface_z)
-            y_all = _aug4(y_all)
-            m_all = _aug4(m_all)
-            y_diel = _aug4(y_diel)
-            m_diel = _aug4(m_diel)
-            y_mat = _aug4(y_mat)
-            m_mat = _aug4(m_mat)
+            rr_map = _aug4(rr_map)
+            cc_map = _aug4(cc_map)
+            if y_all is not None and m_all is not None:
+                y_all = _aug4(y_all)
+                m_all = _aug4(m_all)
+            if y_diel is not None and m_diel is not None and y_mat is not None and m_mat is not None:
+                y_diel = _aug4(y_diel)
+                m_diel = _aug4(m_diel)
+                y_mat = _aug4(y_mat)
+                m_mat = _aug4(m_mat)
             if y_slots is not None and m_slots is not None and prof_slots is not None:
                 y_slots = _aug4(y_slots)
                 m_slots = _aug4(m_slots)
@@ -2275,13 +2383,15 @@ class PixelZGPUInputPreprocessor:
 
         drop_p = float(station_dropout_prob)
         if drop_p > 0.0:
-            keep = torch.rand(m_all.shape, generator=generator, device=self.device) >= drop_p
-            m_all_drop = m_all & keep
-            m_all = torch.where(m_all_drop.any(), m_all_drop, m_all)
-            m_diel_drop = m_diel & keep
-            m_diel = torch.where((m_diel_drop | m_mat).any(), m_diel_drop, m_diel)
-            m_mat_drop = m_mat & keep
-            m_mat = torch.where((m_diel | m_mat_drop).any(), m_mat_drop, m_mat)
+            keep = torch.rand((b_sz, 1, p_h, p_w), generator=generator, device=self.device) >= drop_p
+            if m_all is not None:
+                m_all_drop = m_all & keep
+                m_all = torch.where(m_all_drop.any(), m_all_drop, m_all)
+            if m_diel is not None and m_mat is not None:
+                m_diel_drop = m_diel & keep
+                m_mat_drop = m_mat & keep
+                m_diel = torch.where((m_diel_drop | m_mat).any(), m_diel_drop, m_diel)
+                m_mat = torch.where((m_diel | m_mat_drop).any(), m_mat_drop, m_mat)
             if m_slots is not None:
                 m_slots_drop = m_slots & keep
                 m_slots = torch.where(m_slots_drop.any(), m_slots_drop, m_slots)
@@ -2289,24 +2399,31 @@ class PixelZGPUInputPreprocessor:
         if self.channels_last and l_len == 1:
             x_out = x_seq[:, :, 0, :, :].contiguous(memory_format=torch.channels_last)
             stat_out = stat_p.contiguous(memory_format=torch.channels_last)
+            prior_out = prior_p.contiguous(memory_format=torch.channels_last)
         else:
             x_out = x_seq
             stat_out = stat_p
+            prior_out = prior_p
 
         out_dict: dict[str, torch.Tensor] = {
             "x_seq": x_out,
             "x_static": stat_out,
-            "theta_sat": sat_p,
+            "x_prior": prior_out,
+            "theta_sat": sat_p.contiguous(),
             "land_mask": land_p,
             "sm_surface": sm_surface,
             "sm_surface_z": sm_surface_z,
-            "y_all": y_all,
-            "mask_all": m_all,
-            "y_diel": y_diel,
-            "mask_diel": m_diel,
-            "y_mat": y_mat,
-            "mask_mat": m_mat,
+            "grid_row": rr_map,
+            "grid_col": cc_map,
         }
+        if y_all is not None and m_all is not None:
+            out_dict["y_all"] = y_all
+            out_dict["mask_all"] = m_all
+        if y_diel is not None and m_diel is not None and y_mat is not None and m_mat is not None:
+            out_dict["y_diel"] = y_diel
+            out_dict["mask_diel"] = m_diel
+            out_dict["y_mat"] = y_mat
+            out_dict["mask_mat"] = m_mat
         if y_slots is not None and m_slots is not None and prof_slots is not None:
             out_dict["y_slots"] = y_slots
             out_dict["mask_slots"] = m_slots
@@ -2367,17 +2484,21 @@ class PixelZGPUInputPreprocessor:
         if self.channels_last and l_len == 1:
             x_out = x_seq[:, :, 0, :, :].contiguous(memory_format=torch.channels_last)
             stat_out = self.static_norm_cl.expand(b_sz, -1, -1, -1)
+            prior_out = self.prior_norm_cl.expand(b_sz, -1, -1, -1)
         elif self.use_amp and l_len > 1:
             x_out = x_seq.to(dtype=torch.float16)
             stat_out = self.static_norm.expand(b_sz, -1, -1, -1)
+            prior_out = self.prior_norm.expand(b_sz, -1, -1, -1)
         else:
             x_out = x_seq
             stat_out = self.static_norm.expand(b_sz, -1, -1, -1)
+            prior_out = self.prior_norm.expand(b_sz, -1, -1, -1)
         del x_seq
 
         return {
             "x_seq": x_out,
             "x_static": stat_out,
+            "x_prior": prior_out,
             "theta_sat": self.theta_sat.expand(b_sz, -1, -1, -1),
             "land_mask": self.valid_land_mask,
             "sm_surface": sm_surface,

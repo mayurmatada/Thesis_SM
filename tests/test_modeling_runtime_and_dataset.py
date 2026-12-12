@@ -338,6 +338,7 @@ class TestModelingConfigRuntimeAndDataset(unittest.TestCase):
             self.assertEqual(res["pid"], 4242)
             self.assertEqual(res["url"], "http://127.0.0.1:5055")
             popen_mock.assert_called_once()
+            self.assertEqual(popen_mock.call_args.args[0][-2:], ["--workers", "1"])
 
             # 3) Subprocess exits immediately -> failed gracefully without raising
             dead_proc = mock.MagicMock()

@@ -1316,6 +1316,7 @@ def export_v2_diagnostic_maps(
             "arch", "in_channels", "seq_len", "hidden_channels", "unet_channels",
             "temporal_dilations", "norm_groups", "pad_multiple", "temporal_dropout",
             "spatial_dropout", "use_static_film", "use_spca", "spca_mode", "static_noise_std", "static_dropout",
+            "film_mode", "use_climate_prior", "prior_noise_std", "porosity_head_mode", "head_temperature",
             "extra_feature_dir", "extra_feature_channels",
         ):
             if attr in ckpt_v2:
@@ -1361,7 +1362,13 @@ def export_v2_diagnostic_maps(
                     gb = preproc.transform_full_grid_batch(batch["raw_seq"], day_idx=batch["day_idx"])
                     with amp_autocast(dev, enabled=use_amp):
                         p_phys, _ = _model_forward_pair(
-                            model, gb["x_seq"], gb["theta_sat"], gb["x_static"], cfg_k.v2.use_static_film
+                            model,
+                            gb["x_seq"],
+                            gb["theta_sat"],
+                            gb["x_static"],
+                            cfg_k.v2.use_static_film,
+                            x_prior=gb.get("x_prior"),
+                            use_climate_prior=cfg_k.v2.use_climate_prior,
                         )
                     arr = p_phys[:, 0].float().cpu().numpy()
                     arr[:, ~valid_mask] = np.nan
