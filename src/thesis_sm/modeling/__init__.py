@@ -8,6 +8,7 @@ from thesis_sm.modeling.config import (
     Stage1LGBMConfig,
     Stage1UNetConfig,
     Stage2UNetConfig,
+    TemporalHoldoutConfig,
     load_experiment_config,
 )
 
@@ -19,5 +20,6 @@ __all__ = [
     "Stage1LGBMConfig",
     "Stage1UNetConfig",
     "Stage2UNetConfig",
+    "TemporalHoldoutConfig",
     "load_experiment_config",
 ]
