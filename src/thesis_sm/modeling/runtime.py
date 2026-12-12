@@ -135,6 +135,8 @@ def maybe_compile_model(
         if hasattr(torch, "_inductor") and hasattr(torch._inductor, "config"):
             # Cap Inductor compile workers so low-RAM / WSL2 hosts don't OOM during first-batch warmup
             torch._inductor.config.compile_threads = min(4, max(1, os.cpu_count() or 2))
+            if hasattr(torch._inductor.config, "fx_graph_cache"):
+                torch._inductor.config.fx_graph_cache = True
         return torch.compile(model, mode=mode)
     except Exception:
         return model
@@ -335,6 +337,8 @@ def ensure_mlflow_ui_running(
         str(host),
         "--port",
         str(int(port)),
+        "--workers",
+        "1",
     ]
     cmd_str = " ".join(cmd)
 

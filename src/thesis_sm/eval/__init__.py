@@ -28,6 +28,7 @@ from thesis_sm.eval.gpu_accumulators import (
 from thesis_sm.eval.metrics import (
     compute_9km_consistency,
     compute_core_metrics,
+    compute_pixel_day_average_metrics,
     compute_porosity_violations,
     compute_psd1,
     compute_psd2,
@@ -47,6 +48,7 @@ __all__ = [
     "compute_9km_consistency",
     "compute_annual_hydro_regimes",
     "compute_core_metrics",
+    "compute_pixel_day_average_metrics",
     "compute_porosity_violations",
     "compute_psd1",
     "compute_psd2",

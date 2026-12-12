@@ -253,6 +253,16 @@ def _cmd_train_v2(args: argparse.Namespace) -> None:
         if exp_cfg.v2.extra_feature_channels and exp_cfg.v2.extra_feature_dir is None:
             exp_cfg.v2.extra_feature_dir = exp_cfg.data.downscale_dir / "extra_features" / "mrms_precip"
         exp_cfg.v2.in_channels = 25 + len(exp_cfg.v2.extra_feature_channels)
+    if args.film_mode is not None:
+        exp_cfg.v2.film_mode = str(args.film_mode)
+    if args.use_climate_prior is not None:
+        exp_cfg.v2.use_climate_prior = bool(args.use_climate_prior)
+    if args.porosity_head is not None:
+        exp_cfg.v2.porosity_head_mode = str(args.porosity_head)
+    if args.lambda_kge is not None:
+        exp_cfg.v2.lambda_kge = float(args.lambda_kge)
+    if args.tail_weight_alpha is not None:
+        exp_cfg.v2.tail_weight_alpha = float(args.tail_weight_alpha)
 
     run_v2_experiment(
         exp_cfg,
@@ -265,6 +275,23 @@ def _cmd_train_v2(args: argparse.Namespace) -> None:
         launch_mlflow_ui=not args.no_mlflow_ui,
         mlflow_port=args.mlflow_port,
         run_name_suffix=args.tag,
+    )
+
+
+def _cmd_train_v2_temporal_holdout(args: argparse.Namespace) -> None:
+    from thesis_sm.modeling.config import load_experiment_config
+    from thesis_sm.modeling.temporal_holdout import run_temporal_holdout
+
+    exp_cfg = load_experiment_config(args.config)
+    run_temporal_holdout(
+        exp_cfg,
+        smoke_test=args.smoke_test,
+        resume=args.resume,
+        overwrite=args.overwrite,
+        overwrite_preprocessing=args.overwrite_preprocessing,
+        show_progress=not args.no_progress,
+        launch_mlflow_ui=not args.no_mlflow_ui,
+        mlflow_port=args.mlflow_port,
     )
 
 
@@ -578,10 +605,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_v2.add_argument("--temporal-channels", type=int, default=None, help="Override TCN hidden channels")
     p_v2.add_argument("--extra-channels", nargs="+", default=None, help="Override extra sidecar channels")
+    p_v2.add_argument("--film-mode", choices=["pre_norm", "post_norm_dual"], default=None)
+    p_v2.add_argument("--use-climate-prior", type=int, choices=[0, 1], default=None)
+    p_v2.add_argument("--porosity-head", choices=["sigmoid", "linear_clamped", "temp_sigmoid"], default=None)
+    p_v2.add_argument("--lambda-kge", type=float, default=None)
+    p_v2.add_argument("--tail-weight-alpha", type=float, default=None)
     p_v2.add_argument("--no-progress", action="store_true")
     p_v2.add_argument("--no-mlflow-ui", action="store_true")
     p_v2.add_argument("--mlflow-port", type=int, default=5000)
     p_v2.set_defaults(func=_cmd_train_v2)
+
+    p_temporal = sub.add_parser(
+        "train-v2-temporal-holdout",
+        help="Train the locked EXP-00 v2 champion on 2015–2024 and test once on 2025",
+    )
+    add_cfg(p_temporal)
+    p_temporal.add_argument("--smoke-test", action="store_true")
+    p_temporal.add_argument("--resume", action="store_true")
+    p_temporal.add_argument("--overwrite", action="store_true")
+    p_temporal.add_argument("--overwrite-preprocessing", action="store_true")
+    p_temporal.add_argument("--no-progress", action="store_true")
+    p_temporal.add_argument("--no-mlflow-ui", action="store_true")
+    p_temporal.add_argument("--mlflow-port", type=int, default=5000)
+    p_temporal.set_defaults(func=_cmd_train_v2_temporal_holdout)
 
     p_p5 = sub.add_parser(
         "build-phase5-report",

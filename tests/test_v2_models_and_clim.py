@@ -72,6 +72,28 @@ class TestV2ModelsClimAndLosses(unittest.TestCase):
             self.assertTrue(np.isfinite(clim["mean"][:, valid_mask]).all())
             self.assertTrue(np.all(clim["std"][:, valid_mask] >= 1e-5))
 
+            selected_days = np.asarray([0, 2, 4], dtype=np.int64)
+            subset_path = build_pixel_climatology(
+                cdir,
+                ddir,
+                out_path=root / "pixel_clim_train.npz",
+                chunk_t=2,
+                log_path=root / "prog.log",
+                time_indices=selected_days,
+            )
+            subset = load_pixel_climatology(subset_path)
+            dyn_read = np.memmap(
+                cdir / "dynamic_base.dat",
+                dtype=np.float32,
+                mode="r",
+                shape=(t_len, len(dyn_names), h, w),
+            )
+            expected_mean = float(np.mean(dyn_read[selected_days, dyn_names.index("sm_surface"), 1, 1]))
+            del dyn_read
+            self.assertEqual(subset["n_days"], len(selected_days))
+            np.testing.assert_array_equal(subset["time_indices"], selected_days)
+            self.assertAlmostEqual(float(subset["mean"][0, 1, 1]), expected_mean, places=6)
+
     def test_local_unet_shapes_porosity_film_and_spca(self) -> None:
         m = build_model(
             "local_res_attn_unet",
@@ -669,6 +691,34 @@ class TestV2ModelsClimAndLosses(unittest.TestCase):
                 p2, mp2 = m_bin(x, theta_sat=sat, return_phys_and_mp=True)
             self.assertAlmostEqual(float((p1 - p2).abs().max().item()), 0.0, places=6)
             self.assertAlmostEqual(float((mp1 - mp2).abs().max().item()), 0.0, places=6)
+
+    def test_pixel_day_average_loss_cancels_opposing_profile_errors(self) -> None:
+        p_phys = torch.full((1, 1, 4, 4), 0.25)
+        p_slots = torch.tensor([0.30, 0.20]).view(1, 2, 1, 1).expand(-1, -1, 4, 4).clone()
+        y_slots = torch.tensor([0.20, 0.30]).view(1, 2, 1, 1).expand(-1, -1, 4, 4)
+        mask_slots = torch.zeros_like(y_slots, dtype=torch.bool)
+        mask_slots[:, :, 1, 1] = True
+        smap = torch.full((1, 1, 4, 4), 0.25)
+        land = torch.ones((1, 1, 4, 4), dtype=torch.bool)
+
+        per_profile = EndToEndDownscaleLoss(
+            lambda_anom=0.0, lambda_9km_corr=0.0, lambda_tv=0.0, pixel_day_average_slots=False
+        )
+        pixel_day = EndToEndDownscaleLoss(
+            lambda_anom=0.0, lambda_9km_corr=0.0, lambda_tv=0.0, pixel_day_average_slots=True
+        )
+        _, profile_parts = per_profile(
+            p_phys, p_phys, sm_surface=smap, sm_surface_z=smap, land_mask=land,
+            pred_slots=p_slots, y_slots=y_slots, mask_slots=mask_slots,
+        )
+        pixel_loss, pixel_parts = pixel_day(
+            p_phys, p_phys, sm_surface=smap, sm_surface_z=smap, land_mask=land,
+            pred_slots=p_slots, y_slots=y_slots, mask_slots=mask_slots,
+        )
+
+        self.assertGreater(float(profile_parts["loss_station"]), 0.0)
+        self.assertAlmostEqual(float(pixel_parts["loss_station"]), 0.0, places=7)
+        self.assertAlmostEqual(float(pixel_loss), 0.0, places=7)
 
 
 if __name__ == "__main__":

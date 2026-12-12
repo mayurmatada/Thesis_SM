@@ -145,6 +145,113 @@ class StaticFiLMModulator(nn.Module):
         return h * (1.0 + gamma) + beta
 
 
+class PostNormDualFiLM(nn.Module):
+    """Post-norm dual FiLM modulator with feature scaling, output amplitude scale, and mean offset."""
+
+    def __init__(
+        self,
+        static_channels: int,
+        feature_channels: int,
+        hidden_dim: int = 16,
+        noise_std: float = 0.15,
+        dropout: float = 0.30,
+        max_feat_scale: float = 0.25,
+        max_amp_scale: float = 0.30,
+        max_mean_offset: float = 0.25,
+    ) -> None:
+        super().__init__()
+        self.static_channels = int(static_channels)
+        self.feature_channels = int(feature_channels)
+        self.noise_std = float(noise_std)
+        self.dropout = nn.Dropout2d(p=float(dropout)) if dropout > 0.0 else nn.Identity()
+        self.max_feat_scale = float(max_feat_scale)
+        self.max_amp_scale = float(max_amp_scale)
+        self.max_mean_offset = float(max_mean_offset)
+
+        h_dim = int(hidden_dim)
+        self.stem = nn.Sequential(
+            nn.Conv2d(self.static_channels, h_dim, kernel_size=1),
+            PixelGroupNorm(4, h_dim),
+            nn.SiLU(),
+        )
+        self.feat_scale_head = nn.Conv2d(h_dim, self.feature_channels, kernel_size=1)
+        self.amp_scale_head = nn.Conv2d(h_dim, 1, kernel_size=1)
+        self.mean_offset_head = nn.Conv2d(h_dim, 1, kernel_size=1)
+        for head in (self.feat_scale_head, self.amp_scale_head, self.mean_offset_head):
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        x_static: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | float, torch.Tensor | float]:
+        if x_static is None:
+            return h, 1.0, 0.0
+        s = x_static.clamp(min=-4.0, max=4.0)
+        if self.training:
+            if self.noise_std > 0.0:
+                s = s + torch.randn_like(s) * self.noise_std
+            s = self.dropout(s)
+        z = self.stem(s)
+        feat_gamma = self.max_feat_scale * torch.tanh(self.feat_scale_head(z))
+        amp_scale = 1.0 + self.max_amp_scale * torch.tanh(self.amp_scale_head(z))
+        mean_offset = self.max_mean_offset * torch.tanh(self.mean_offset_head(z))
+        h_mod = h * (1.0 + feat_gamma)
+        return h_mod, amp_scale, mean_offset
+
+
+class LowRankClimateSoilPrior(nn.Module):
+    """Heavily regularized low-rank linear/pedotransfer prior for regional aridity & soil texture."""
+
+    def __init__(
+        self,
+        prior_channels: int = 5,
+        noise_std: float = 0.05,
+        max_offset: float = 0.50,
+    ) -> None:
+        super().__init__()
+        self.prior_channels = int(prior_channels)
+        self.noise_std = float(noise_std)
+        self.max_offset = float(max_offset)
+        self.linear = nn.Conv2d(self.prior_channels, 1, kernel_size=1, bias=True)
+        nn.init.zeros_(self.linear.weight)
+        nn.init.zeros_(self.linear.bias)
+
+    def forward(self, x_prior: torch.Tensor) -> torch.Tensor:
+        p = x_prior.clamp(min=-4.0, max=4.0)
+        if self.training and self.noise_std > 0.0:
+            p = p + torch.randn_like(p) * self.noise_std
+        raw = self.linear(p)
+        return self.max_offset * torch.tanh(raw / self.max_offset)
+
+
+def apply_porosity_head(
+    raw: torch.Tensor,
+    theta_sat: torch.Tensor | None = None,
+    mode: str = "sigmoid",
+    temperature: float = 1.5,
+) -> torch.Tensor:
+    """Map raw head logits to porosity-bounded volumetric soil moisture."""
+    m = str(mode).strip().lower()
+    raw_f = raw.float()
+    if m == "sigmoid":
+        prob = torch.sigmoid(raw_f)
+    elif m == "temp_sigmoid":
+        prob = torch.sigmoid(raw_f / max(float(temperature), 1e-3))
+    elif m == "linear_clamped":
+        u = 0.5 + raw_f / max(float(temperature), 1e-3)
+        eps = 0.002
+        beta = 25.0
+        u_lo = eps + F.softplus(beta * (u - eps)) / beta
+        prob = (1.0 - eps) - F.softplus(beta * ((1.0 - eps) - u_lo)) / beta
+    else:
+        raise ValueError(f"Unsupported porosity_head_mode {mode!r}; expected 'sigmoid', 'temp_sigmoid', or 'linear_clamped'")
+    if theta_sat is not None:
+        return theta_sat.float() * prob
+    return prob
+
+
 class SensorPhysicsAdapter(nn.Module):
     """2-parameter affine calibration adapter for matric-potential probes (CSI-229L / Campbell-229)."""
 
@@ -290,11 +397,25 @@ class LocalResAttnUNet(nn.Module):
         spca_mode: str = "binary",
         static_noise_std: float = 0.15,
         static_dropout: float = 0.30,
+        film_mode: str = "pre_norm",
+        use_climate_prior: bool = False,
+        prior_channels: int = 5,
+        prior_noise_std: float = 0.05,
+        porosity_head_mode: str = "sigmoid",
+        head_temperature: float = 1.5,
     ) -> None:
         super().__init__()
         ch = tuple(int(c) for c in channels)
         if len(ch) < 2 or len(ch) > 4:
             raise ValueError(f"LocalResAttnUNet expects 2..4 encoder levels, got {ch}")
+        fm = str(film_mode).strip().lower()
+        if fm not in ("pre_norm", "post_norm_dual"):
+            raise ValueError(f"film_mode must be 'pre_norm' or 'post_norm_dual', got {film_mode!r}")
+        pm = str(porosity_head_mode).strip().lower()
+        if pm not in ("sigmoid", "linear_clamped", "temp_sigmoid"):
+            raise ValueError(
+                f"porosity_head_mode must be 'sigmoid', 'linear_clamped', or 'temp_sigmoid', got {porosity_head_mode!r}"
+            )
         self.in_channels = int(in_channels)
         self.out_channels = int(out_channels)
         self.channels = ch
@@ -305,6 +426,12 @@ class LocalResAttnUNet(nn.Module):
         self.use_static_film = bool(use_static_film)
         self.use_spca = bool(use_spca)
         self.spca_mode = normalize_spca_mode(spca_mode)
+        self.film_mode = fm
+        self.use_climate_prior = bool(use_climate_prior)
+        self.prior_channels = int(prior_channels)
+        self.prior_noise_std = float(prior_noise_std)
+        self.porosity_head_mode = pm
+        self.head_temperature = float(head_temperature)
 
         self.in_proj = nn.Conv2d(self.in_channels, ch[0], kernel_size=1)
         enc_in = [ch[0]] + list(ch[:-1])
@@ -314,14 +441,29 @@ class LocalResAttnUNet(nn.Module):
         self.pool = nn.AvgPool2d(kernel_size=2, stride=2)
         self.bottleneck = LocalResBlock(ch[-1], ch[-1], norm_groups=norm_groups, dropout=decoder_dropout)
 
-        self.static_film = (
-            StaticFiLMModulator(
+        if not self.use_static_film:
+            self.static_film: StaticFiLMModulator | PostNormDualFiLM | None = None
+        elif self.film_mode == "pre_norm":
+            self.static_film = StaticFiLMModulator(
                 static_channels=self.static_channels,
                 feature_channels=ch[0],
                 noise_std=static_noise_std,
                 dropout=static_dropout,
             )
-            if self.use_static_film
+        else:
+            self.static_film = PostNormDualFiLM(
+                static_channels=self.static_channels,
+                feature_channels=ch[0],
+                noise_std=static_noise_std,
+                dropout=static_dropout,
+            )
+
+        self.climate_prior: LowRankClimateSoilPrior | None = (
+            LowRankClimateSoilPrior(
+                prior_channels=self.prior_channels,
+                noise_std=self.prior_noise_std,
+            )
+            if self.use_climate_prior
             else None
         )
 
@@ -375,6 +517,7 @@ class LocalResAttnUNet(nn.Module):
         x: torch.Tensor,
         theta_sat: torch.Tensor | None = None,
         x_static: torch.Tensor | None = None,
+        x_prior: torch.Tensor | None = None,
         return_phys_and_mp: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Predict porosity-bounded `theta_phys` (and optional `theta_mp` if `return_phys_and_mp`)."""
@@ -386,15 +529,27 @@ class LocalResAttnUNet(nn.Module):
         feat_pad = self._forward_features(x_pad)
         feat = unpad_tensor(feat_pad, orig_shape=orig_shape, pad_tuple=pad_tuple)
 
-        if self.static_film is not None and x_static is not None:
-            feat = self.static_film(feat, x_static)
-
-        logit = self.head_conv(F.silu(self.head_norm(feat)))
-        prob = torch.sigmoid(logit.float())
-        if theta_sat is not None:
-            theta_phys = theta_sat.float() * prob
+        if self.film_mode == "pre_norm":
+            if self.static_film is not None and x_static is not None:
+                feat = self.static_film(feat, x_static)
+            raw = self.head_conv(F.silu(self.head_norm(feat)))
         else:
-            theta_phys = prob
+            h = F.silu(self.head_norm(feat))
+            if self.static_film is not None and x_static is not None:
+                h_mod, amp_scale, mean_offset = self.static_film(h, x_static)
+                raw = self.head_conv(h_mod) * amp_scale + mean_offset
+            else:
+                raw = self.head_conv(h)
+
+        if self.climate_prior is not None and x_prior is not None:
+            raw = raw + self.climate_prior(x_prior)
+
+        theta_phys = apply_porosity_head(
+            raw,
+            theta_sat=theta_sat,
+            mode=self.porosity_head_mode,
+            temperature=self.head_temperature,
+        )
 
         if return_phys_and_mp:
             if isinstance(self.spca, SensorPhysicsAdapter):
