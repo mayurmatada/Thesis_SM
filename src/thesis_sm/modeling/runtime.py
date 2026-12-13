@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import math
 import os
 import random
 import shutil
@@ -11,7 +12,8 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -60,11 +62,147 @@ def get_device(device: str | torch.device | None = None) -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def amp_autocast(device: torch.device, enabled: bool = True) -> contextlib.AbstractContextManager[Any]:
-    """Return float16 CUDA autocast context when enabled on CUDA, else a no-op context."""
-    if enabled and device.type == "cuda":
-        return torch.amp.autocast("cuda", dtype=torch.float16, enabled=True)
+def _resolve_amp_dtype(dtype: str | torch.dtype) -> torch.dtype:
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    key = str(dtype).strip().lower()
+    if key in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if key in ("fp16", "float16"):
+        return torch.float16
+    if key in ("fp32", "float32"):
+        return torch.float32
+    if key == "auto":
+        if torch.cuda.is_available() and hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported():
+            return torch.bfloat16
+        return torch.float16
+    raise ValueError(f"Unsupported AMP dtype {dtype!r}")
+
+
+def amp_autocast(
+    device: torch.device,
+    enabled: bool = True,
+    dtype: str | torch.dtype = "fp16",
+) -> contextlib.AbstractContextManager[Any]:
+    """Return CUDA autocast context for `fp16` or `bf16` when enabled on CUDA, else a no-op context."""
+    resolved = _resolve_amp_dtype(dtype)
+    if enabled and device.type == "cuda" and resolved != torch.float32:
+        return torch.amp.autocast("cuda", dtype=resolved, enabled=True)
     return contextlib.nullcontext()
+
+
+@dataclass(frozen=True)
+class HardwareProfile:
+    """Hardware-adaptive batch, precision, RAM residency, and compile configuration."""
+
+    name: str
+    amp_dtype: str
+    use_amp: bool
+    use_grad_scaler: bool
+    ram_resident: bool
+    micro_batch_size: int
+    grad_accum_steps: int
+    eval_batch_size: int
+    loader_threads: int
+    use_compile: bool
+
+
+def detect_hardware_profile(
+    dataset_bytes: int = 0,
+    override: str = "auto",
+    avail_ram_gb: float | None = None,
+    cuda_available: bool | None = None,
+    vram_gb: float | None = None,
+    gpu_name: str | None = None,
+    bf16_supported: bool | None = None,
+) -> HardwareProfile:
+    """Detect or resolve the HardwareProfile for local 4GB/12GB or Colab T4/L4/A100/CPU."""
+    ram_gb = float(avail_ram_gb) if avail_ram_gb is not None else get_available_ram_gb()
+    ram_ok = (ram_gb * (1024.0 ** 3)) >= (2.2 * float(max(0, dataset_bytes)))
+    has_cuda = bool(torch.cuda.is_available()) if cuda_available is None else bool(cuda_available)
+
+    ov = str(override).strip().lower()
+    if ov == "auto":
+        if not has_cuda:
+            ov = "cpu"
+        else:
+            if vram_gb is None:
+                try:
+                    props = torch.cuda.get_device_properties(0)
+                    vram_gb = float(props.total_memory) / (1024.0 ** 3)
+                    gpu_name = gpu_name or str(props.name)
+                except Exception:
+                    vram_gb = 4.0
+            gname = (gpu_name or "").upper()
+            if vram_gb < 8.0:
+                ov = "rtx_4gb"
+            elif vram_gb < 15.0:
+                ov = "gpu_12gb"
+            elif "T4" in gname or vram_gb < 20.0:
+                ov = "colab_t4"
+            elif vram_gb < 30.0 or "L4" in gname:
+                ov = "colab_l4"
+            else:
+                ov = "colab_a100_g4"
+
+    if bf16_supported is None:
+        bf16_ok = bool(has_cuda and hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported())
+    else:
+        bf16_ok = bool(bf16_supported)
+
+    if ov == "cpu":
+        return HardwareProfile("cpu", "fp32", False, False, False, 8, 2, 8, 2, False)
+    if ov == "rtx_4gb":
+        return HardwareProfile("rtx_4gb", "fp16", True, True, False, 16, 1, 24, 4, True)
+    if ov == "gpu_12gb":
+        dt_str = "bf16" if bf16_ok else "fp16"
+        return HardwareProfile("gpu_12gb", dt_str, True, dt_str == "fp16", ram_ok, 32, 1, 64, 6, True)
+    if ov == "colab_t4":
+        return HardwareProfile("colab_t4", "fp16", True, True, ram_ok, 32, 1, 64, 4, True)
+    if ov == "colab_l4":
+        return HardwareProfile("colab_l4", "bf16", True, False, ram_ok, 64, 1, 128, 6, True)
+    if ov == "colab_a100_g4":
+        return HardwareProfile("colab_a100_g4", "bf16", True, False, ram_ok, 64, 1, 192, 8, True)
+    raise ValueError(
+        f"Unknown hardware_profile {override!r}; expected auto, cpu, rtx_4gb, gpu_12gb, colab_t4, colab_l4, or colab_a100_g4"
+    )
+
+
+def scale_lr_for_batch(base_lr: float, effective_batch_size: int, ref_batch_size: int = 16) -> float:
+    """Scale learning rate by sqrt(effective_batch_size / ref_batch_size)."""
+    return float(base_lr) * math.sqrt(max(1, int(effective_batch_size)) / max(1, int(ref_batch_size)))
+
+
+def sync_artifacts_to_drive(src_paths: Sequence[Path], drive_sync_dir: Path | None) -> list[Path]:
+    """Atomically sync artifact files/directories into `drive_sync_dir` (for Colab Drive backup)."""
+    if drive_sync_dir is None:
+        return []
+    dst_root = Path(drive_sync_dir)
+    dst_root.mkdir(parents=True, exist_ok=True)
+    synced: list[Path] = []
+
+    def _copy_file_atomic(src_f: Path, dst_f: Path) -> None:
+        dst_f.parent.mkdir(parents=True, exist_ok=True)
+        tmp_f = dst_f.with_name(f".{dst_f.name}.tmp")
+        shutil.copy2(src_f, tmp_f)
+        os.replace(tmp_f, dst_f)
+
+    for raw_src in src_paths:
+        src = Path(raw_src)
+        if not src.exists():
+            continue
+        if src.is_file():
+            dst = dst_root / src.name
+            _copy_file_atomic(src, dst)
+            synced.append(dst)
+        elif src.is_dir():
+            dst_dir = dst_root / src.name
+            for sub in src.rglob("*"):
+                if sub.is_file():
+                    rel = sub.relative_to(src)
+                    _copy_file_atomic(sub, dst_dir / rel)
+            synced.append(dst_dir)
+    return synced
 
 
 def peak_vram_gb(device: torch.device | None = None) -> float:

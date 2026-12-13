@@ -39,6 +39,7 @@ from thesis_sm.modeling.runtime import (
     amp_autocast,
     bootstrap_environment,
     build_adamw,
+    detect_hardware_profile,
     get_available_ram_gb,
     get_device,
     load_checkpoint,
@@ -46,7 +47,9 @@ from thesis_sm.modeling.runtime import (
     peak_vram_gb,
     save_checkpoint_atomic,
     save_on_interrupt,
+    scale_lr_for_batch,
     seed_everything,
+    sync_artifacts_to_drive,
     unwrap_model,
 )
 from thesis_sm.modeling.train_stage1 import _cpu_state_dict, _device_label, _format_duration
@@ -60,12 +63,127 @@ from thesis_sm.models import build_model
 from thesis_sm.models.local_unet import MultiGroupSensorAdapter, SensorPhysicsAdapter
 
 
-def build_v2_model(exp_cfg: ExperimentConfig, device: torch.device, in_channels: int | None = None) -> nn.Module:
-    """Instantiate `local_res_attn_unet`, `local_res_attn_unet_tcn`, or `hydro_st_net` from `exp_cfg.v2`."""
+def compute_error_decomposition(
+    df_preds: pd.DataFrame,
+    ref_df: pd.DataFrame | None = None,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Compute mandatory §5 between/within-station MSE split, pixel-cluster CI, and do-no-harm count."""
+    if df_preds.empty:
+        return {}
+    pred_col = "pred_cal" if "pred_cal" in df_preds.columns else "pred"
+    df = df_preds.copy()
+    if "sta" not in df.columns:
+        df["sta"] = df["network"].astype(str) + ":" + df["station_id"].astype(str)
+    e = (df[pred_col] - df["obs"]).to_numpy(dtype=np.float64)
+    fin = np.isfinite(e)
+    df = df[fin].reset_index(drop=True)
+    e = e[fin]
+    if e.size == 0:
+        return {}
+
+    sta_mean_err = df.assign(e=e).groupby("sta")["e"].transform("mean").to_numpy(dtype=np.float64)
+    e_within = e - sta_mean_err
+    total_ubmse = float(np.mean((e - np.mean(e)) ** 2))
+    within_ubmse = float(np.mean(e_within ** 2))
+    between_ubmse = max(0.0, total_ubmse - within_ubmse)
+
+    out: dict[str, Any] = {
+        "cal_ubrmse": float(np.sqrt(total_ubmse)),
+        "within_ubrmse": float(np.sqrt(within_ubmse)),
+        "between_std": float(np.sqrt(between_ubmse)),
+        "between_mse_share": float(between_ubmse / max(total_ubmse, 1e-12)),
+        "within_mse_share": float(within_ubmse / max(total_ubmse, 1e-12)),
+    }
+
+    if "smap" in df.columns:
+        st_mse = (
+            df.assign(eu=e ** 2, es=(df["smap"].to_numpy(np.float64) - df["obs"].to_numpy(np.float64)) ** 2)
+            .groupby("sta")[["eu", "es"]]
+            .mean()
+        )
+        out["do_no_harm_stations"] = int((st_mse["eu"] > st_mse["es"]).sum())
+        out["total_stations"] = int(len(st_mse))
+
+    if ref_df is not None and not ref_df.empty:
+        ref_col = "pred_cal" if "pred_cal" in ref_df.columns else "pred"
+        key_cols = ["time_idx", "network", "station_id"]
+        merged = df.merge(ref_df[key_cols + [ref_col]].rename(columns={ref_col: "ref_pred"}), on=key_cols, how="inner")
+        if not merged.empty:
+            e_new = (merged[pred_col] - merged["obs"]).to_numpy(np.float64)
+            e_ref = (merged["ref_pred"] - merged["obs"]).to_numpy(np.float64)
+            # SOILSCAPE counted as 1 cluster; other networks clustered by pixel (row_col)
+            clusters = np.where(
+                merged["network"].astype(str).str.upper() == "SOILSCAPE",
+                "SOILSCAPE_CLUSTER",
+                merged["row"].astype(str) + "_" + merged["col"].astype(str),
+            )
+            _, c_idx = np.unique(clusters, return_inverse=True)
+            n_c = int(c_idx.max()) + 1
+            n_new = np.bincount(c_idx, minlength=n_c)
+            s1_new, s2_new = np.bincount(c_idx, e_new, n_c), np.bincount(c_idx, e_new * e_new, n_c)
+            s1_ref, s2_ref = np.bincount(c_idx, e_ref, n_c), np.bincount(c_idx, e_ref * e_ref, n_c)
+            rng = np.random.default_rng(seed)
+            draws: list[float] = []
+            for _ in range(int(n_boot)):
+                w = np.bincount(rng.integers(0, n_c, n_c), minlength=n_c)
+                tot_n = max(1, int((w * n_new).sum()))
+                m_n = (w * s1_new).sum() / tot_n
+                m_r = (w * s1_ref).sum() / tot_n
+                ub_n = np.sqrt(max((w * s2_new).sum() / tot_n - m_n * m_n, 0.0))
+                ub_r = np.sqrt(max((w * s2_ref).sum() / tot_n - m_r * m_r, 0.0))
+                draws.append(float(ub_n - ub_r))
+            out["delta_ubrmse_ci95"] = [float(np.percentile(draws, 2.5)), float(np.percentile(draws, 97.5))]
+    return out
+
+
+def build_v2_model(
+    exp_cfg: ExperimentConfig,
+    device: torch.device,
+    in_channels: int | None = None,
+    dataset: PixelZTemporalDataset | None = None,
+) -> nn.Module:
+    """Instantiate `local_res_attn_unet`, `local_res_attn_unet_tcn`, `hydro_st_net`, or `mega_sm_net` from `exp_cfg.v2`."""
     v2 = exp_cfg.v2
     arch = str(v2.arch).strip()
     n_in = int(in_channels) if in_channels is not None else int(v2.in_channels)
-    if arch == "local_res_attn_unet":
+    n_static = int(getattr(dataset, "n_static_channels", 8)) if dataset is not None else (8 + len(v2.extra_static_channels))
+    if arch == "mega_sm_net":
+        mod_slices = getattr(dataset, "modality_slices", None) if dataset is not None else None
+        mod_names = getattr(dataset, "modality_channel_names", None) if dataset is not None else None
+        drop_probs = {
+            sc.modality_group: float(sc.modality_dropout_prob)
+            for sc in v2.extra_sidecars
+            if sc.modality_dropout_prob > 0.0
+        }
+        model = build_model(
+            arch,
+            in_channels=n_in,
+            base_channels=25,
+            out_channels=1,
+            channels=v2.unet_channels,
+            norm_groups=v2.norm_groups,
+            decoder_dropout=v2.spatial_dropout,
+            pad_multiple=v2.pad_multiple,
+            static_channels=n_static,
+            use_static_film=v2.use_static_film,
+            use_spca=v2.use_spca,
+            spca_mode=v2.spca_mode,
+            static_noise_std=v2.static_noise_std,
+            static_dropout=v2.static_dropout,
+            film_mode=v2.film_mode,
+            use_climate_prior=v2.use_climate_prior,
+            prior_channels=5,
+            prior_noise_std=v2.prior_noise_std,
+            porosity_head_mode=v2.porosity_head_mode,
+            head_temperature=v2.head_temperature,
+            modality_slices=mod_slices,
+            modality_channel_names=mod_names,
+            modality_dropout_probs=drop_probs or None,
+            default_modality_dropout=float(v2.modality_dropout_prob or 0.20),
+        )
+    elif arch == "local_res_attn_unet":
         model = build_model(
             arch,
             in_channels=n_in,
@@ -160,7 +278,7 @@ def build_v2_param_groups(model: nn.Module, exp_cfg: ExperimentConfig) -> list[d
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if "static_film" in name:
+        if "static_film" in name or "cdl" in name:
             if name.endswith(".bias") or "norm" in name or p.ndim < 2:
                 no_decay_film.append(p)
             else:
@@ -170,7 +288,7 @@ def build_v2_param_groups(model: nn.Module, exp_cfg: ExperimentConfig) -> list[d
                 no_decay_film.append(p)
             else:
                 decay_prior.append(p)
-        elif "spca" in name or name.endswith(".bias") or "norm" in name or p.ndim < 2:
+        elif "spca" in name or name.endswith(".gate") or name.endswith(".tau_param") or name.endswith(".bias") or "norm" in name or p.ndim < 2:
             no_decay_std.append(p)
         else:
             decay_std.append(p)
@@ -253,6 +371,7 @@ def compute_exact_v2_bias(
     | None = None,
     pad_eval_bs: int = 0,
     bias_slot_map: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+    amp_dtype: str = "fp16",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute exact epoch-start per-station-pixel residual bias across training days."""
     h, w = ds.grid_shape
@@ -299,7 +418,7 @@ def compute_exact_v2_bias(
                 raw_seq = torch.cat([raw_seq, raw_seq[:1].expand(pad_n, -1, -1, -1, -1)], dim=0)
                 day_idx_t = torch.cat([day_idx_t, day_idx_t[:1].expand(pad_n)], dim=0)
             gb = preproc.transform_full_grid_batch(raw_seq, day_idx=day_idx_t)
-            with amp_autocast(device, enabled=use_amp):
+            with amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
                 p_phys, p_mp = _model_forward_pair(
                     model,
                     gb["x_seq"],
@@ -368,6 +487,7 @@ def evaluate_v2_split(
     return_preds_df: bool = False,
     fast_eval: bool = False,
     pad_eval_bs: int = 0,
+    amp_dtype: str = "fp16",
 ) -> tuple[dict[str, Any], pd.DataFrame | None]:
     """Evaluate model (with EMA weights if provided) over `eval_days` and `eval_df`."""
     v2 = exp_cfg.v2
@@ -431,7 +551,7 @@ def evaluate_v2_split(
                         raw_seq = torch.cat([raw_seq, raw_seq[:1].expand(pad_n, -1, -1, -1, -1)], dim=0)
                         day_idx_t = torch.cat([day_idx_t, day_idx_t[:1].expand(pad_n)], dim=0)
                     gb = preproc.transform_full_grid_batch(raw_seq, day_idx=day_idx_t)
-                    with amp_autocast(device, enabled=use_amp):
+                    with amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
                         p_phys, p_mp = _model_forward_pair(
                             model,
                             gb["x_seq"],
@@ -564,6 +684,7 @@ def generate_v2_sanity_maps(
     device: torch.device,
     use_amp: bool,
     out_png: Path,
+    amp_dtype: str = "fp16",
 ) -> dict[str, Any]:
     """Render Dry/Median/Wet 1 km prediction + residual maps and quantify station bullseye jumps."""
     v2 = exp_cfg.v2
@@ -596,7 +717,7 @@ def generate_v2_sanity_maps(
             for label, t_val in picks:
                 for batch in ds.iter_full_grid_batches([t_val], batch_size=1):
                     gb = preproc.transform_full_grid_batch(batch["raw_seq"], day_idx=batch["day_idx"])
-                    with amp_autocast(device, enabled=use_amp):
+                    with amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
                         p_phys, _ = _model_forward_pair(
                             unwrap_model(model),
                             gb["x_seq"],
@@ -729,7 +850,47 @@ def train_v2_fold(
             return existing
 
     epochs = min(2, int(v2.epochs)) if smoke_test else int(v2.epochs)
-    effective_seq_len = 1 if v2.arch == "local_res_attn_unet" else int(v2.seq_len)
+    effective_seq_len = 1 if v2.arch in ("local_res_attn_unet", "mega_sm_net") else int(v2.seq_len)
+
+    # Estimate dataset bytes for RAM-residency decision
+    fp16_cache_path = exp_cfg.data.downscale_dir / "v2_raw_fp16.dat"
+    est_bytes = fp16_cache_path.stat().st_size if fp16_cache_path.exists() else 0
+    for sc_cfg in v2.extra_sidecars:
+        sc_dir = Path(sc_cfg.dir)
+        for cand_name in ("meta.json", "mrms_meta.json"):
+            if (sc_dir / cand_name).exists():
+                dat_n = json.loads((sc_dir / cand_name).read_text(encoding="utf-8")).get("dat_file", "")
+                if dat_n and (sc_dir / dat_n).exists():
+                    est_bytes += (sc_dir / dat_n).stat().st_size
+                break
+
+    hw_override = str(getattr(rt, "hardware_profile", "auto")).strip().lower()
+    if hw_override != "none":
+        hw_prof = detect_hardware_profile(dataset_bytes=est_bytes, override=hw_override)
+        resolved_ram_resident = hw_prof.ram_resident if rt.ram_resident is None else bool(rt.ram_resident)
+        resolved_amp_dtype = hw_prof.amp_dtype if rt.amp_dtype == "auto" else str(rt.amp_dtype)
+        use_amp = bool(rt.use_amp and hw_prof.use_amp and dev.type == "cuda")
+        use_grad_scaler = bool(use_amp and resolved_amp_dtype == "fp16")
+        eff_micro_bs = int(hw_prof.micro_batch_size) if hw_override != "auto" or rt.micro_batch_size == 16 else int(rt.micro_batch_size)
+        if hw_override == "auto" and hw_prof.name in ("colab_l4", "colab_t4", "colab_a100_g4", "gpu_12gb"):
+            eff_micro_bs = int(hw_prof.micro_batch_size)
+        eff_eval_bs = int(hw_prof.eval_batch_size) if hw_prof.name in ("colab_l4", "colab_t4", "colab_a100_g4", "gpu_12gb") else int(v2.eval_batch_size)
+        eff_accum = max(1, 16 // eff_micro_bs) if v2.keep_effective_batch_size else int(hw_prof.grad_accum_steps)
+        eff_compile = bool(rt.use_compile and hw_prof.use_compile and (not smoke_test) and dev.type == "cuda")
+        hw_name = hw_prof.name
+    else:
+        resolved_ram_resident = bool(rt.ram_resident) if rt.ram_resident is not None else False
+        resolved_amp_dtype = "fp16" if rt.amp_dtype == "auto" else str(rt.amp_dtype)
+        use_amp = bool(rt.use_amp and dev.type == "cuda")
+        use_grad_scaler = bool(use_amp and resolved_amp_dtype == "fp16")
+        eff_micro_bs = int(rt.micro_batch_size)
+        eff_eval_bs = int(v2.eval_batch_size)
+        eff_accum = int(rt.grad_accum_steps)
+        eff_compile = bool(rt.use_compile and (not smoke_test) and dev.type == "cuda")
+        hw_name = "custom"
+
+    eff_bs = eff_micro_bs * eff_accum
+    effective_lr = float(v2.lr) if v2.keep_effective_batch_size else scale_lr_for_batch(v2.lr, eff_bs, ref_batch_size=16)
 
     train_ds = PixelZTemporalDataset(
         compiled_dir=exp_cfg.data.compiled_dir,
@@ -744,6 +905,10 @@ def train_v2_fold(
         spca_mode=v2.spca_mode,
         extra_feature_dir=v2.extra_feature_dir,
         extra_feature_channels=v2.extra_feature_channels,
+        extra_sidecars=v2.extra_sidecars,
+        extra_static_path=v2.extra_static_path,
+        extra_static_channels=v2.extra_static_channels,
+        ram_resident=resolved_ram_resident,
         allowed_time_indices=train_time_indices,
         scalers_path=scalers_path,
         pixel_clim_path=pixel_clim_path,
@@ -761,6 +926,10 @@ def train_v2_fold(
         spca_mode=v2.spca_mode,
         extra_feature_dir=v2.extra_feature_dir,
         extra_feature_channels=v2.extra_feature_channels,
+        extra_sidecars=v2.extra_sidecars,
+        extra_static_path=v2.extra_static_path,
+        extra_static_channels=v2.extra_static_channels,
+        ram_resident=resolved_ram_resident,
         allowed_time_indices=eval_time_indices,
         scalers_path=scalers_path,
         pixel_clim_path=pixel_clim_path,
@@ -777,16 +946,21 @@ def train_v2_fold(
         eval_df = eval_df[eval_df["time_idx"].isin(set(eval_days.tolist()))].reset_index(drop=True)
 
     use_cl = bool(rt.use_channels_last and dev.type == "cuda" and effective_seq_len == 1)
-    use_compile = bool(rt.use_compile and (not smoke_test) and dev.type == "cuda")
-    pad_eval_bs = int(v2.eval_batch_size) if use_compile else 0
+    use_compile = eff_compile
+    pad_eval_bs = int(eff_eval_bs) if use_compile else 0
 
     max_train_days = 64 if smoke_test else None
     n_train_days = min(len(train_ds.active_days), max_train_days) if max_train_days else len(train_ds.active_days)
-    preproc_tr = PixelZGPUInputPreprocessor(train_ds, device=dev, channels_last=use_cl, use_amp=bool(rt.use_amp and dev.type == "cuda"))
-    preproc_ev = PixelZGPUInputPreprocessor(eval_ds, device=dev, channels_last=use_cl, use_amp=bool(rt.use_amp and dev.type == "cuda"))
+    preproc_tr = PixelZGPUInputPreprocessor(train_ds, device=dev, channels_last=use_cl, use_amp=use_amp)
+    preproc_ev = PixelZGPUInputPreprocessor(eval_ds, device=dev, channels_last=use_cl, use_amp=use_amp)
 
     is_multigroup = bool(v2.use_spca and v2.spca_mode != "binary")
-    model = build_v2_model(exp_cfg, device=dev, in_channels=train_ds.n_channels)
+    model = build_v2_model(
+        exp_cfg,
+        device=dev,
+        in_channels=train_ds.n_channels,
+        dataset=train_ds,
+    )
     if is_multigroup:
         spca_init = unwrap_model(model).spca
         assert isinstance(spca_init, MultiGroupSensorAdapter)
@@ -795,7 +969,11 @@ def train_v2_fold(
         model = model.to(memory_format=torch.channels_last)
     param_count = int(sum(p.numel() for p in model.parameters()))
     param_groups = build_v2_param_groups(model, exp_cfg)
-    optimizer = build_adamw(param_groups, lr=v2.lr, weight_decay=v2.weight_decay, device=dev)
+    if effective_lr != float(v2.lr) and float(v2.lr) > 0.0:
+        lr_mult = effective_lr / float(v2.lr)
+        for pg in param_groups:
+            pg["lr"] = float(pg["lr"]) * lr_mult
+    optimizer = build_adamw(param_groups, lr=effective_lr, weight_decay=v2.weight_decay, device=dev)
     ema = EMA(model, decay=v2.ema_decay)
 
     criterion = EndToEndDownscaleLoss(
@@ -821,17 +999,21 @@ def train_v2_fold(
         num_profiles=train_ds.num_profiles if is_multigroup else None,
     ).to(device=dev)
 
-    use_amp = bool(rt.use_amp and dev.type == "cuda")
-    scaler = torch.amp.GradScaler("cuda", enabled=True) if use_amp else torch.amp.GradScaler("cpu", enabled=False)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler) if use_grad_scaler else torch.amp.GradScaler("cpu", enabled=False)
 
-    est_mbs = max(1, n_train_days // max(1, v2.batch_size))
-    est_steps_ep = max(1, int(math.ceil(est_mbs / max(1, v2.grad_accum_steps))))
+    est_mbs = max(1, n_train_days // max(1, eff_micro_bs))
+    est_steps_ep = max(1, int(math.ceil(est_mbs / max(1, eff_accum))))
     total_steps = max(1, epochs * est_steps_ep)
     warmup_steps = int(v2.warmup_epochs) * est_steps_ep
 
     print("=" * 72, flush=True)
     print(f"EXP-00 v2 ({exp_cfg.name}) | arch={v2.arch} | mode={mode} | fold={fold} (eval_fold={eval_fold})", flush=True)
-    print(f"Device: {_device_label(dev)} | AMP={use_amp} | ch_last={use_cl} | compile={use_compile} | fp16_cache={train_ds.use_fp16_cache} | seq_len={effective_seq_len} | patch={v2.patch_size} | params={param_count:,}", flush=True)
+    print(
+        f"Device: {_device_label(dev)} | hw={hw_name} | AMP={use_amp}({resolved_amp_dtype}) | "
+        f"ram_resident={resolved_ram_resident} | bs={eff_micro_bs}x{eff_accum}={eff_bs} | lr={effective_lr:.2e} | "
+        f"ch_last={use_cl} | compile={use_compile} | fp16_cache={train_ds.use_fp16_cache} | params={param_count:,}",
+        flush=True,
+    )
     print(f"Static-FiLM={v2.use_static_film} ({v2.film_mode}) | SPCA={v2.use_spca} ({v2.spca_mode}) | l_9km_corr={v2.lambda_9km_corr} | l_mass_raw={v2.lambda_mass_raw}", flush=True)
     if (
         v2.film_mode != "pre_norm"
@@ -1144,7 +1326,7 @@ def train_v2_fold(
             target_mode = "slots" if is_multigroup else ("binary" if v2.use_spca else "single")
             epoch_stream = train_ds.iter_buffered_train_patch_batches(
                 epochs=range(start_epoch, epochs),
-                batch_size=v2.batch_size,
+                batch_size=eff_micro_bs,
                 max_days=max_train_days,
                 drop_last=True,
                 pin_memory=(dev.type == "cuda"),
@@ -1159,7 +1341,7 @@ def train_v2_fold(
                     ep_i,
                     train_ds.iter_train_patch_batches(
                         epoch=ep_i,
-                        batch_size=v2.batch_size,
+                        batch_size=eff_micro_bs,
                         max_days=max_train_days,
                         drop_last=not smoke_test,
                         pin_memory=(dev.type == "cuda"),
@@ -1208,6 +1390,7 @@ def train_v2_fold(
                         bias_maps=bias_maps,
                         pad_eval_bs=pad_eval_bs,
                         bias_slot_map=bias_slot_map,
+                        amp_dtype=resolved_amp_dtype,
                     )
                     if dev.type == "cuda" and effective_seq_len > 1:
                         torch.cuda.empty_cache()
@@ -1219,7 +1402,7 @@ def train_v2_fold(
 
                 model.train()
                 optimizer.zero_grad(set_to_none=True)
-                lr_now = compute_warmup_cosine_lr(global_step, total_steps, warmup_steps, v2.lr, v2.min_lr)
+                lr_now = compute_warmup_cosine_lr(global_step, total_steps, warmup_steps, effective_lr, v2.min_lr)
                 for pg in optimizer.param_groups:
                     pg["lr"] = lr_now * float(pg.get("lr_scale", 1.0))
 
@@ -1239,7 +1422,7 @@ def train_v2_fold(
 
                 xform_gen = torch.Generator(device=dev)
                 xform_gen.manual_seed(fold_seed + 40009 * epoch + 17)
-                grad_accum = max(1, int(v2.grad_accum_steps))
+                grad_accum = max(1, int(eff_accum))
                 rb_map = bias_tracker.get_bias_map(dev) if v2.lambda_anom > 0.0 else None
 
                 with tqdm(
@@ -1258,7 +1441,7 @@ def train_v2_fold(
                             station_dropout_prob=v2.station_dropout_prob,
                             generator=xform_gen,
                         )
-                        with amp_autocast(dev, enabled=use_amp):
+                        with amp_autocast(dev, enabled=use_amp, dtype=resolved_amp_dtype):
                             p_phys, p_mp = _model_forward_pair(
                                 model,
                                 gb["x_seq"],
@@ -1368,7 +1551,7 @@ def train_v2_fold(
                             if (global_step % 25 == 0) and (not bool(finite_ok.item())):
                                 raise RuntimeError(f"Non-finite v2 loss at epoch={epoch}, step={global_step}")
                             lr_now = compute_warmup_cosine_lr(
-                                global_step, total_steps, warmup_steps, v2.lr, v2.min_lr
+                                global_step, total_steps, warmup_steps, effective_lr, v2.min_lr
                             )
                             for pg in optimizer.param_groups:
                                 pg["lr"] = lr_now * float(pg.get("lr_scale", 1.0))
@@ -1471,6 +1654,7 @@ def train_v2_fold(
                         return_preds_df=False,
                         fast_eval=True,
                         pad_eval_bs=pad_eval_bs,
+                        amp_dtype=resolved_amp_dtype,
                     )
                     if dev.type == "cuda" and effective_seq_len > 1:
                         torch.cuda.empty_cache()
@@ -1654,6 +1838,7 @@ def train_v2_fold(
             return_preds_df=True,
             fast_eval=False,
             pad_eval_bs=pad_eval_bs,
+            amp_dtype=resolved_amp_dtype,
         )
         if dev.type == "cuda" and effective_seq_len > 1:
             torch.cuda.empty_cache()
@@ -1730,9 +1915,11 @@ def train_v2_fold(
             device=dev,
             use_amp=use_amp,
             out_png=odir / map_name,
+            amp_dtype=resolved_amp_dtype,
         )
         mlog.log_artifact(odir / map_name)
 
+        err_decomp = compute_error_decomposition(df_preds)
         total_wall = acc_wall + (time.monotonic() - run_t0)
         summary = {
             "completed": True,
@@ -1742,10 +1929,16 @@ def train_v2_fold(
             "eval_fold": int(eval_fold),
             "best_epoch": int(best_feasible_epoch if best_feasible_epoch >= 0 else cur_epoch),
             "param_count": param_count,
+            "hardware_profile": hw_name,
+            "amp_dtype": resolved_amp_dtype,
+            "ram_resident": resolved_ram_resident,
+            "effective_batch_size": eff_bs,
+            "effective_lr": effective_lr,
             "peak_vram_gb": float(peak_vram_gb(dev)),
             "wall_time_s": round(total_wall, 2),
             "preds_path": str(pred_path),
             "checkpoint": str(best_ckpt_path),
+            "error_decomposition": err_decomp,
             **map_info,
             "final_metrics": {
                 k: v
@@ -1762,6 +1955,8 @@ def train_v2_fold(
             summary["report_pixel_day_avg"] = final_m["report_pixel_day_avg"]
         _atomic_write_json(summary_path, summary)
         _atomic_write_json(odir / f"summary_{mode}_fold_{fold}{run_name_suffix}.json", summary)
+        if rt.drive_sync_dir is not None:
+            sync_artifacts_to_drive([cdir, odir, exp_cfg.data.mlflow_db], rt.drive_sync_dir)
         return summary
 
 

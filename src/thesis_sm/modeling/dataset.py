@@ -249,6 +249,7 @@ class DownscaleDataset:
             sc = self.fold_scalers[name]
             normed = (arr - float(sc["mean"])) / float(sc["std"])
             static_norm[out_i] = np.where(self.valid_land_mask & np.isfinite(normed), normed, 0.0).astype(np.float32)
+
         self.static_norm = static_norm
 
         self._dyn_stats = [
@@ -822,6 +823,10 @@ class PixelZTemporalDataset:
         spca_mode: str = "binary",
         extra_feature_dir: str | Path | None = None,
         extra_feature_channels: Sequence[str] = (),
+        extra_sidecars: Sequence[Any] = (),
+        extra_static_path: str | Path | None = None,
+        extra_static_channels: Sequence[str] = (),
+        ram_resident: bool = False,
         allowed_time_indices: Sequence[int] | None = None,
         scalers_path: str | Path | None = None,
         pixel_clim_path: str | Path | None = None,
@@ -896,6 +901,7 @@ class PixelZTemporalDataset:
             sc = self.fold_scalers[name]
             normed = (arr - float(sc["mean"])) / float(sc["std"])
             static_norm[out_i] = np.where(self.valid_land_mask & np.isfinite(normed), normed, 0.0).astype(np.float32)
+
         self.static_norm = static_norm
 
         clim_file = Path(pixel_clim_path) if pixel_clim_path is not None else default_pixel_clim_path(self.downscale_dir)
@@ -946,6 +952,7 @@ class PixelZTemporalDataset:
         self.channel_names: list[str] = [f"{c}_z" for c in PIXEL_Z_CHANNELS] + list(FORCING_CHANNELS)
         self.n_channels = len(self.channel_names)
 
+        self.ram_resident = bool(ram_resident)
         if self.use_fp16_cache:
             with fp16_meta_p.open("r", encoding="utf-8") as f:
                 fp16_meta = json.load(f)
@@ -963,12 +970,15 @@ class PixelZTemporalDataset:
             self.z_src_idx = [sp_pos[c] for c in PIXEL_Z_CHANNELS]
             self.frc_spatial_idx = [i for i, c in enumerate(FORCING_CHANNELS) if c not in ("sin_doy", "cos_doy")]
             self.frc_src_idx = [sp_pos[FORCING_CHANNELS[i]] for i in self.frc_spatial_idx]
-            self.raw_mm: np.memmap | None = np.memmap(
+            raw_mm_obj: np.memmap | np.ndarray = np.memmap(
                 fp16_dat,
                 dtype=np.float16,
                 mode="r",
                 shape=(self.n_days, self.n_raw, h, w),
             )
+            if self.ram_resident:
+                raw_mm_obj = np.asarray(raw_mm_obj, dtype=np.float16).copy()
+            self.raw_mm: np.memmap | np.ndarray | None = raw_mm_obj
             self.dyn_mm = None
             self.lst_mm = None
         else:
@@ -1027,70 +1037,153 @@ class PixelZTemporalDataset:
         self.n_base_raw = int(self.n_raw)
         self.extra_feature_dir = Path(extra_feature_dir) if extra_feature_dir is not None else None
         self.extra_feature_channels = tuple(str(c) for c in extra_feature_channels)
-        self.extra_mm: np.memmap | None = None
+        self.extra_mm: np.memmap | np.ndarray | None = None
         self.extra_sel_idx: list[int] = []
         self._extra_slice: slice | None = None
         self.extra_src_idx: list[int] = []
         self.extra_log1p_flags: list[bool] = []
         self.extra_means: list[float] = []
         self.extra_inv_stds: list[float] = []
+        self.extra_pz_means: list[np.ndarray | None] = []
+        self.extra_pz_inv_stds: list[np.ndarray | None] = []
         self.extra_meta: dict[str, Any] | None = None
+        self.sidecar_entries: list[dict[str, Any]] = []
+        self.modality_slices: dict[str, slice] = {"base": slice(0, len(self.channel_names))}
+        self.modality_channel_names: dict[str, tuple[str, ...]] = {"base": tuple(self.channel_names)}
         self._fg_cache_map: dict[int, int] | None = None
         self._fg_cache_buf: np.ndarray | None = None
         self._fg_pin_slots: dict[tuple[int, bool], list[dict[str, Any]]] = {}
 
-        if self.extra_feature_channels:
+        resolved_sidecars: list[dict[str, Any]] = []
+        if extra_sidecars:
+            for sc in extra_sidecars:
+                sc_dir = Path(sc["dir"] if isinstance(sc, dict) else sc.dir)
+                sc_ch = tuple(str(c) for c in (sc["channels"] if isinstance(sc, dict) else sc.channels))
+                sc_pz = tuple(str(c) for c in (sc.get("pixel_z_channels", ()) if isinstance(sc, dict) else sc.pixel_z_channels))
+                sc_grp = str(sc.get("modality_group", "extra") if isinstance(sc, dict) else sc.modality_group)
+                if sc_ch:
+                    resolved_sidecars.append(
+                        {"dir": sc_dir, "channels": sc_ch, "pixel_z_channels": sc_pz, "modality_group": sc_grp}
+                    )
+        elif self.extra_feature_channels:
             if self.extra_feature_dir is None:
                 raise ValueError("extra_feature_dir must be provided when extra_feature_channels is non-empty")
-            meta_cand = self.extra_feature_dir / "mrms_meta.json"
+            resolved_sidecars.append(
+                {
+                    "dir": self.extra_feature_dir,
+                    "channels": self.extra_feature_channels,
+                    "pixel_z_channels": (),
+                    "modality_group": "extra",
+                }
+            )
+
+        all_extra_ch: list[str] = []
+        for sc_idx, sc in enumerate(resolved_sidecars):
+            sc_dir = sc["dir"]
+            sc_ch = sc["channels"]
+            sc_pz_set = set(sc["pixel_z_channels"])
+            sc_grp = sc["modality_group"]
+
+            meta_cand = sc_dir / "mrms_meta.json"
             if not meta_cand.exists():
-                meta_cand = self.extra_feature_dir / "meta.json"
-            scalers_cand = self.extra_feature_dir / "mrms_scalers.json"
+                meta_cand = sc_dir / "meta.json"
+            scalers_cand = sc_dir / "mrms_scalers.json"
             if not scalers_cand.exists():
-                scalers_cand = self.extra_feature_dir / "scalers.json"
+                scalers_cand = sc_dir / "scalers.json"
             with meta_cand.open("r", encoding="utf-8") as f:
-                extra_meta = json.load(f)
+                sc_meta = json.load(f)
             with scalers_cand.open("r", encoding="utf-8") as f:
-                extra_scalers = json.load(f)
-            if int(extra_meta["n_days"]) != self.n_days or tuple(extra_meta["grid_shape"]) != self.grid_shape:
+                sc_scalers = json.load(f)
+            if int(sc_meta["n_days"]) != self.n_days or tuple(sc_meta["grid_shape"]) != self.grid_shape:
                 raise ValueError(
-                    f"Extra feature shape mismatch: got {(extra_meta['n_days'], extra_meta['grid_shape'])}, "
+                    f"Extra feature shape mismatch: got {(sc_meta['n_days'], sc_meta['grid_shape'])}, "
                     f"expected {(self.n_days, self.grid_shape)}"
                 )
-            if fold_key not in extra_scalers:
+            if fold_key not in sc_scalers:
                 raise KeyError(f"Missing {fold_key!r} in {scalers_cand}")
-            extra_all_names = list(extra_meta["channel_names"])
-            missing_ch = [c for c in self.extra_feature_channels if c not in extra_all_names]
+            sc_all_names = list(sc_meta["channel_names"])
+            missing_ch = [c for c in sc_ch if c not in sc_all_names]
             if missing_ch:
-                raise ValueError(f"Requested extra_feature_channels not found in {meta_cand}: {missing_ch}")
+                raise ValueError(f"Requested extra channels not found in {meta_cand}: {missing_ch}")
 
-            dat_name = str(extra_meta.get("dat_file", "mrms_precip_1km.dat"))
-            self.extra_meta = extra_meta
-            self.extra_sel_idx = [extra_all_names.index(c) for c in self.extra_feature_channels]
-            if self.extra_sel_idx and self.extra_sel_idx == list(
-                range(self.extra_sel_idx[0], self.extra_sel_idx[0] + len(self.extra_sel_idx))
-            ):
-                self._extra_slice = slice(self.extra_sel_idx[0], self.extra_sel_idx[0] + len(self.extra_sel_idx))
-            self.extra_mm = np.memmap(
-                self.extra_feature_dir / dat_name,
+            dat_name = str(sc_meta.get("dat_file", "mrms_precip_1km.dat"))
+            sc_sel_idx = [sc_all_names.index(c) for c in sc_ch]
+            sc_slice = (
+                slice(sc_sel_idx[0], sc_sel_idx[0] + len(sc_sel_idx))
+                if sc_sel_idx and sc_sel_idx == list(range(sc_sel_idx[0], sc_sel_idx[0] + len(sc_sel_idx)))
+                else None
+            )
+            sc_mm_obj: np.memmap | np.ndarray = np.memmap(
+                sc_dir / dat_name,
                 dtype=np.float16,
                 mode="r",
-                shape=(self.n_days, len(extra_all_names), h, w),
+                shape=(self.n_days, len(sc_all_names), h, w),
             )
-            extra_log1p_set = set(extra_meta.get("log1p_channels", []))
-            extra_fold_sc = extra_scalers[fold_key]
-            self.extra_log1p_flags = [c in extra_log1p_set for c in self.extra_feature_channels]
-            self.extra_means = [float(extra_fold_sc[c]["mean"]) for c in self.extra_feature_channels]
-            self.extra_inv_stds = [
-                1.0 / max(1e-6, float(extra_fold_sc[c]["std"])) for c in self.extra_feature_channels
-            ]
-            self.extra_src_idx = [self.n_base_raw + i for i in range(len(self.extra_feature_channels))]
-            self.n_raw = self.n_base_raw + len(self.extra_feature_channels)
-            self.raw_offsets = np.concatenate(
-                [self.raw_offsets, np.zeros(len(self.extra_feature_channels), dtype=np.float32)]
+            if self.ram_resident:
+                sc_mm_obj = np.asarray(sc_mm_obj, dtype=np.float16).copy()
+
+            pz_map: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            pz_path = sc_dir / "pixel_clim_stats.npz"
+            if sc_pz_set and pz_path.exists():
+                pz_npz = np.load(pz_path)
+                pz_names = [str(x) for x in pz_npz["channel_names"].tolist()]
+                for i_pz, cname_pz in enumerate(pz_names):
+                    pz_map[cname_pz] = (
+                        pz_npz["mean"][i_pz].astype(np.float32),
+                        1.0 / np.maximum(pz_npz["std"][i_pz].astype(np.float32), 1e-5),
+                    )
+
+            sc_log1p_set = set(sc_meta.get("log1p_channels", []))
+            sc_fold_sc = sc_scalers[fold_key]
+            raw_start = self.n_raw
+            raw_end = raw_start + len(sc_ch)
+            out_start = len(self.channel_names)
+            out_end = out_start + len(sc_ch)
+
+            self.sidecar_entries.append(
+                {
+                    "mm": sc_mm_obj,
+                    "sel_idx": sc_sel_idx,
+                    "slice": sc_slice,
+                    "raw_start": raw_start,
+                    "raw_end": raw_end,
+                    "meta": sc_meta,
+                }
             )
-            self.channel_names.extend(self.extra_feature_channels)
+            if sc_idx == 0:
+                self.extra_meta = sc_meta
+                self.extra_sel_idx = sc_sel_idx
+                self._extra_slice = sc_slice
+                self.extra_mm = sc_mm_obj
+
+            for c in sc_ch:
+                self.extra_log1p_flags.append(c in sc_log1p_set)
+                self.extra_means.append(float(sc_fold_sc[c]["mean"]))
+                self.extra_inv_stds.append(1.0 / max(1e-6, float(sc_fold_sc[c]["std"])))
+                if c in sc_pz_set and c in pz_map:
+                    self.extra_pz_means.append(pz_map[c][0])
+                    self.extra_pz_inv_stds.append(pz_map[c][1])
+                else:
+                    self.extra_pz_means.append(None)
+                    self.extra_pz_inv_stds.append(None)
+                all_extra_ch.append(c)
+
+            self.extra_src_idx.extend(range(raw_start, raw_end))
+            self.n_raw = raw_end
+            self.raw_offsets = np.concatenate([self.raw_offsets, np.zeros(len(sc_ch), dtype=np.float32)])
+            self.channel_names.extend(sc_ch)
             self.n_channels = len(self.channel_names)
+
+            if sc_grp in self.modality_slices:
+                prev_sl = self.modality_slices[sc_grp]
+                self.modality_slices[sc_grp] = slice(prev_sl.start, out_end)
+                self.modality_channel_names[sc_grp] = self.modality_channel_names[sc_grp] + sc_ch
+            else:
+                self.modality_slices[sc_grp] = slice(out_start, out_end)
+                self.modality_channel_names[sc_grp] = sc_ch
+
+        if all_extra_ch:
+            self.extra_feature_channels = tuple(all_extra_ch)
 
         # Build sparse per-day ground observation lookup from ground_station_obs.parquet
         obs_path = self.downscale_dir / "ground_station_obs.parquet"
@@ -1194,19 +1287,25 @@ class PixelZTemporalDataset:
             out_fp16 = np.empty((len(t_indices), self.n_raw, h, w), dtype=np.float16)
             if start_day >= 0 and end_day <= self.n_days:
                 out_fp16[:, :n_base] = self.raw_mm[start_day:end_day]
-                if self.extra_mm is not None:
-                    if self._extra_slice is not None:
-                        out_fp16[:, n_base:] = self.extra_mm[start_day:end_day, self._extra_slice]
+                for entry in self.sidecar_entries:
+                    mm_e = entry["mm"]
+                    r0_e, r1_e = entry["raw_start"], entry["raw_end"]
+                    sl_e = entry["slice"]
+                    if sl_e is not None:
+                        out_fp16[:, r0_e:r1_e] = mm_e[start_day:end_day, sl_e]
                     else:
-                        out_fp16[:, n_base:] = self.extra_mm[start_day:end_day][:, self.extra_sel_idx]
+                        out_fp16[:, r0_e:r1_e] = mm_e[start_day:end_day][:, entry["sel_idx"]]
             else:
                 for i, t in enumerate(t_indices):
                     out_fp16[i, :n_base] = self.raw_mm[t]
-                    if self.extra_mm is not None:
-                        if self._extra_slice is not None:
-                            out_fp16[i, n_base:] = self.extra_mm[t, self._extra_slice]
+                    for entry in self.sidecar_entries:
+                        mm_e = entry["mm"]
+                        r0_e, r1_e = entry["raw_start"], entry["raw_end"]
+                        sl_e = entry["slice"]
+                        if sl_e is not None:
+                            out_fp16[i, r0_e:r1_e] = mm_e[t, sl_e]
                         else:
-                            out_fp16[i, n_base:] = self.extra_mm[t, self.extra_sel_idx]
+                            out_fp16[i, r0_e:r1_e] = mm_e[t, entry["sel_idx"]]
             return out_fp16
 
         assert self.dyn_mm is not None and self.lst_mm is not None
@@ -1248,11 +1347,14 @@ class PixelZTemporalDataset:
                 return out_fp16
             clamped = np.clip(idx_arr, 0, self.n_days - 1)
             out_fp16[:, :n_base] = self.raw_mm[clamped]
-            if self.extra_mm is not None:
-                if self._extra_slice is not None:
-                    out_fp16[:, n_base:] = self.extra_mm[clamped, self._extra_slice]
+            for entry in self.sidecar_entries:
+                mm_e = entry["mm"]
+                r0_e, r1_e = entry["raw_start"], entry["raw_end"]
+                sl_e = entry["slice"]
+                if sl_e is not None:
+                    out_fp16[:, r0_e:r1_e] = mm_e[clamped, sl_e]
                 else:
-                    out_fp16[:, n_base:] = self.extra_mm[clamped][:, self.extra_sel_idx]
+                    out_fp16[:, r0_e:r1_e] = mm_e[clamped][:, entry["sel_idx"]]
             return out_fp16
 
         assert self.dyn_mm is not None and self.lst_mm is not None
@@ -1734,22 +1836,28 @@ class PixelZTemporalDataset:
                             if cap_slot is not None:
                                 capture_buf[cap_slot, :n_base] = day_grid
                     del base_slab
-                    _madvise_memmap_range(self.raw_mm, d0, d1, getattr(mmap, "MADV_DONTNEED", 4))
-                    if self.extra_mm is not None:
-                        extra_slab = np.asarray(self.extra_mm[d0:d1], dtype=np.float16)
+                    if isinstance(self.raw_mm, np.memmap):
+                        _madvise_memmap_range(self.raw_mm, d0, d1, getattr(mmap, "MADV_DONTNEED", 4))
+                    for entry in self.sidecar_entries:
+                        mm_e = entry["mm"]
+                        r0_e, r1_e = entry["raw_start"], entry["raw_end"]
+                        sl_e = entry["slice"]
+                        sel_e = entry["sel_idx"]
+                        extra_slab = np.asarray(mm_e[d0:d1], dtype=np.float16)
                         for t in chunk_days_present:
                             e_grid = extra_slab[t - d0]
-                            e_sel = e_grid[extra_sl] if extra_sl is not None else e_grid[sel_idx]
+                            e_sel = e_grid[sl_e] if sl_e is not None else e_grid[sel_e]
                             targets = day_to_targets.get(t)
                             if targets is not None:
                                 for ep_local, item_idx, r0, c0 in targets:
-                                    per_ep_patches[ep_local][item_idx, n_base:] = e_sel[:, r0 : r0 + p, c0 : c0 + p]
+                                    per_ep_patches[ep_local][item_idx, r0_e:r1_e] = e_sel[:, r0 : r0 + p, c0 : c0 + p]
                             if do_capture and capture_days_map is not None and capture_buf is not None:
                                 cap_slot = capture_days_map.get(t)
                                 if cap_slot is not None:
-                                    capture_buf[cap_slot, n_base:] = e_sel
+                                    capture_buf[cap_slot, r0_e:r1_e] = e_sel
                         del extra_slab
-                        _madvise_memmap_range(self.extra_mm, d0, d1, getattr(mmap, "MADV_DONTNEED", 4))
+                        if isinstance(mm_e, np.memmap):
+                            _madvise_memmap_range(mm_e, d0, d1, getattr(mmap, "MADV_DONTNEED", 4))
                 else:
                     slab = self._read_selected_days(chunk_days_present)
                     for idx_d, t in enumerate(chunk_days_present):
@@ -2219,14 +2327,52 @@ class PixelZGPUInputPreprocessor:
             self.extra_log1p_mask = torch.tensor(ds.extra_log1p_flags, dtype=torch.bool, device=self.device).view(1, -1, 1, 1, 1)
             self.extra_mean = torch.tensor(ds.extra_means, dtype=torch.float32, device=self.device).view(1, -1, 1, 1, 1)
             self.extra_inv_std = torch.tensor(ds.extra_inv_stds, dtype=torch.float32, device=self.device).view(1, -1, 1, 1, 1)
+            pz_m_list = getattr(ds, "extra_pz_means", [])
+            pz_i_list = getattr(ds, "extra_pz_inv_stds", [])
+            self.has_extra_pz = any(m is not None for m in pz_m_list)
+            if self.has_extra_pz:
+                pz_m_full = np.stack(
+                    [
+                        m if m is not None else np.full((h, w), ds.extra_means[i], dtype=np.float32)
+                        for i, m in enumerate(pz_m_list)
+                    ],
+                    axis=0,
+                )
+                pz_i_full = np.stack(
+                    [
+                        inv_s if inv_s is not None else np.full((h, w), ds.extra_inv_stds[i], dtype=np.float32)
+                        for i, inv_s in enumerate(pz_i_list)
+                    ],
+                    axis=0,
+                )
+                self.extra_pz_mean = torch.from_numpy(pz_m_full).unsqueeze(0).to(self.device)  # (1, E, H, W)
+                self.extra_pz_inv_std = torch.from_numpy(pz_i_full).unsqueeze(0).to(self.device)
+            else:
+                self.extra_pz_mean = None
+                self.extra_pz_inv_std = None
 
-    def _normalize_extra(self, raw_cl: torch.Tensor, land_5d: torch.Tensor) -> torch.Tensor | None:
+    def _normalize_extra(
+        self,
+        raw_cl: torch.Tensor,
+        land_5d: torch.Tensor,
+        rr: torch.Tensor | None = None,
+        cc: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
         if self.n_extra == 0:
             return None
         e_raw = raw_cl.index_select(1, self.extra_src_idx)
         e_fin = torch.isfinite(e_raw)
         e_pos = torch.where(self.extra_log1p_mask, torch.log1p(torch.clamp(e_raw, min=0.0)), e_raw)
-        e_norm = (e_pos - self.extra_mean) * self.extra_inv_std
+        if self.has_extra_pz and self.extra_pz_mean is not None and self.extra_pz_inv_std is not None:
+            if rr is not None and cc is not None:
+                em = self.extra_pz_mean[0, :, rr, cc].permute(1, 0, 2, 3).unsqueeze(2)
+                ei = self.extra_pz_inv_std[0, :, rr, cc].permute(1, 0, 2, 3).unsqueeze(2)
+            else:
+                em = self.extra_pz_mean.unsqueeze(2)
+                ei = self.extra_pz_inv_std.unsqueeze(2)
+            e_norm = (e_pos - em) * ei
+        else:
+            e_norm = (e_pos - self.extra_mean) * self.extra_inv_std
         return torch.where(land_5d & e_fin & torch.isfinite(e_norm), e_norm, self._zero)
 
     def _compute_doy_norm(
@@ -2304,7 +2450,7 @@ class PixelZGPUInputPreprocessor:
         else:
             f_norm = f_norm_sp
 
-        e_norm = self._normalize_extra(raw_cl, land_5d)
+        e_norm = self._normalize_extra(raw_cl, land_5d, rr=rr, cc=cc)
         x_seq = torch.cat([z_norm, f_norm, e_norm], dim=1) if e_norm is not None else torch.cat([z_norm, f_norm], dim=1)  # (B, C, L, P, P)
 
         sm_raw_t = raw_cl[:, self.smap_raw_pos : self.smap_raw_pos + 1, -1, :, :]

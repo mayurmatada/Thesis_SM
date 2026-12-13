@@ -255,6 +255,28 @@ class Stage2UNetConfig:
 
 
 @dataclass
+class ExtraSidecarConfig:
+    """Configuration for one extra multi-modal sidecar group."""
+
+    name: str
+    dir: Path
+    channels: tuple[str, ...] = ()
+    pixel_z_channels: tuple[str, ...] = ()
+    modality_group: str = "extra"
+    modality_dropout_prob: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.name = str(self.name)
+        self.dir = Path(self.dir)
+        self.channels = tuple(str(c) for c in self.channels)
+        self.pixel_z_channels = tuple(str(c) for c in self.pixel_z_channels)
+        self.modality_group = str(self.modality_group).strip() or "extra"
+        self.modality_dropout_prob = float(self.modality_dropout_prob)
+        if not (0.0 <= self.modality_dropout_prob < 1.0):
+            raise ValueError(f"modality_dropout_prob must be in [0, 1), got {self.modality_dropout_prob}")
+
+
+@dataclass
 class V2TrainConfig:
     """End-to-end training & architecture config for EXP-00 v2 (LocalResAttnUNet / HydroSTNet)."""
 
@@ -323,6 +345,11 @@ class V2TrainConfig:
     save_every_steps: int = 200
     extra_feature_dir: Path | None = None
     extra_feature_channels: tuple[str, ...] = ()
+    extra_sidecars: tuple[ExtraSidecarConfig, ...] = ()
+    extra_static_path: Path | None = None
+    extra_static_channels: tuple[str, ...] = ()
+    keep_effective_batch_size: bool = False
+    modality_dropout_prob: float = 0.0
     eval_every_epochs: int | None = None
     inner_eval_stride: int | None = None
 
@@ -354,6 +381,21 @@ class V2TrainConfig:
         self.extra_feature_channels = tuple(str(c) for c in self.extra_feature_channels)
         if self.extra_feature_channels and self.extra_feature_dir is None:
             raise ValueError("extra_feature_dir must be set when extra_feature_channels is non-empty")
+        normalized_sidecars: list[ExtraSidecarConfig] = []
+        for sc in self.extra_sidecars:
+            if isinstance(sc, ExtraSidecarConfig):
+                normalized_sidecars.append(sc)
+            elif isinstance(sc, dict):
+                normalized_sidecars.append(ExtraSidecarConfig(**sc))
+            else:
+                raise TypeError(f"Unsupported extra_sidecars entry type: {type(sc).__name__}")
+        self.extra_sidecars = tuple(normalized_sidecars)
+        self.extra_static_path = Path(self.extra_static_path) if self.extra_static_path is not None else None
+        self.extra_static_channels = tuple(str(c) for c in self.extra_static_channels)
+        self.keep_effective_batch_size = bool(self.keep_effective_batch_size)
+        self.modality_dropout_prob = float(self.modality_dropout_prob)
+        if not (0.0 <= self.modality_dropout_prob < 1.0):
+            raise ValueError(f"modality_dropout_prob must be in [0, 1), got {self.modality_dropout_prob}")
         if self.seq_len < 1 or self.patch_size < 16 or self.slab_days < self.seq_len:
             raise ValueError("Invalid seq_len / patch_size / slab_days in V2TrainConfig")
         if self.epochs < 1 or self.lr <= 0.0:
@@ -402,9 +444,18 @@ class RuntimeConfig:
     full_grid_cache_ram_gb: float = 2.0
     mlflow_experiment: str = "Thesis_SM_Step4B"
     progress_log_path: Path = Path("/tmp/thesis_sm_progress.log")
+    hardware_profile: str = "auto"
+    ram_resident: bool | None = None
+    amp_dtype: str = "auto"
+    drive_sync_dir: Path | None = None
 
     def __post_init__(self) -> None:
         self.progress_log_path = Path(self.progress_log_path)
+        self.hardware_profile = str(self.hardware_profile).strip().lower()
+        self.amp_dtype = str(self.amp_dtype).strip().lower()
+        self.drive_sync_dir = Path(self.drive_sync_dir) if self.drive_sync_dir is not None else None
+        if self.ram_resident is not None:
+            self.ram_resident = bool(self.ram_resident)
         self.micro_batch_size = int(self.micro_batch_size)
         self.grad_accum_steps = int(self.grad_accum_steps)
         self.patch_buffer_ram_gb = float(self.patch_buffer_ram_gb)
