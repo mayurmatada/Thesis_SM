@@ -2,6 +2,7 @@ Data/*
 Checkpoints/*
 Outputs/*
 mlruns/*
+Plans/*
 step4b_handoff.md
 .venv/
 __pycache__/
@@ -12,4 +13,3 @@ drive_token.json
 credentials.json
 AGENTS.md
 .agents/
-
