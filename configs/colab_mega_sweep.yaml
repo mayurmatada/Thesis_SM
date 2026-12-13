@@ -1,0 +1,196 @@
+# Colab L4 Mega-Model Experiment Queue (Two-Stage Fold 0+1 Screening -> Full 5-Fold CV)
+
+base_config: configs/exp00_v2_local_unet.yaml
+leaderboard_path: Outputs/Step4B/colab_mega_leaderboard.md
+
+champion_fold_ubrmse:
+  0: 0.06829
+  1: 0.06829
+  2: 0.06829
+  3: 0.06829
+  4: 0.06829
+
+experiments:
+  - id: M0_parity
+    description: "Locked EXP-00 v2 champion Fold 0+1 parity & L4 speed check"
+    screen_only: true
+    v2:
+      arch: local_res_attn_unet
+      unet_channels: [32, 64]
+      use_static_film: true
+      use_spca: true
+      spca_mode: sensor_family
+
+  - id: M1_mega_all
+    description: "Full MegaSMNet [48, 96] with G0 MRMS + G1 passing statics + G2 CDL + G3 SWIR/Fluxes + G4 S1 SAR"
+    always_run_full: true
+    v2:
+      arch: mega_sm_net
+      unet_channels: [48, 96]
+      spatial_dropout: 0.15
+      use_static_film: true
+      use_spca: true
+      spca_mode: sensor_family
+      extra_sidecars:
+        - name: mrms_precip
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/mrms_precip
+          channels: [mrms_prcp_6h, mrms_prcp_24h, mrms_prcp_72h, mrms_valid_6h, mrms_valid_24h, mrms_valid_72h]
+          modality_group: mrms_precip
+          modality_dropout_prob: 0.15
+        - name: cdl_nlcd
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/cdl_nlcd
+          channels: [frac_winter_wheat, frac_row_crops, frac_pasture, frac_forest, frac_wetland, frac_urban_imperv]
+          modality_group: cdl_crop
+          modality_dropout_prob: 0.15
+        - name: swir_flux
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/swir_flux
+          channels: [optram_str, ndmi, nmdi, swir_valid, sm_rootzone, sm_profile, smap_et_flux, soil_temp_l1, lh_flux, sh_flux, smap_lai, era5_swvl1, era5_swvl2, era5_wind10m, era5_et]
+          pixel_z_channels: [optram_str, ndmi, nmdi, sm_rootzone, sm_profile, smap_et_flux, soil_temp_l1, lh_flux, sh_flux, smap_lai, era5_swvl1, era5_swvl2, era5_wind10m, era5_et]
+          modality_group: swir_flux
+          modality_dropout_prob: 0.20
+        - name: s1_sar
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/s1_sar
+          channels: [s1_vv_anom, s1_vh_anom, s1_vh_vv_rvi, s1_days_since, s1_valid_today]
+          modality_group: s1_sar
+          modality_dropout_prob: 0.20
+
+  - id: M2_no_sar
+    description: "Leave-one-group-out ablation: drop G4 S1 SAR"
+    v2:
+      arch: mega_sm_net
+      unet_channels: [48, 96]
+      spatial_dropout: 0.15
+      use_static_film: true
+      use_spca: true
+      spca_mode: sensor_family
+      extra_sidecars:
+        - name: mrms_precip
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/mrms_precip
+          channels: [mrms_prcp_6h, mrms_prcp_24h, mrms_prcp_72h, mrms_valid_6h, mrms_valid_24h, mrms_valid_72h]
+          modality_group: mrms_precip
+        - name: cdl_nlcd
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/cdl_nlcd
+          channels: [frac_winter_wheat, frac_row_crops, frac_pasture, frac_forest, frac_wetland, frac_urban_imperv]
+          modality_group: cdl_crop
+        - name: swir_flux
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/swir_flux
+          channels: [optram_str, ndmi, nmdi, swir_valid, sm_rootzone, sm_profile, smap_et_flux, soil_temp_l1, lh_flux, sh_flux, smap_lai, era5_swvl1, era5_swvl2, era5_wind10m, era5_et]
+          pixel_z_channels: [optram_str, ndmi, nmdi, sm_rootzone, sm_profile, smap_et_flux, soil_temp_l1, lh_flux, sh_flux, smap_lai, era5_swvl1, era5_swvl2, era5_wind10m, era5_et]
+          modality_group: swir_flux
+
+  - id: M3_no_swir_cdl
+    description: "Leave-one-group-out ablation: drop G2 CDL and G3 SWIR"
+    v2:
+      arch: mega_sm_net
+      unet_channels: [48, 96]
+      spatial_dropout: 0.15
+      use_static_film: true
+      use_spca: true
+      spca_mode: sensor_family
+      extra_sidecars:
+        - name: mrms_precip
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/mrms_precip
+          channels: [mrms_prcp_6h, mrms_prcp_24h, mrms_prcp_72h, mrms_valid_6h, mrms_valid_24h, mrms_valid_72h]
+          modality_group: mrms_precip
+        - name: s1_sar
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/s1_sar
+          channels: [s1_vv_anom, s1_vh_anom, s1_vh_vv_rvi, s1_days_since, s1_valid_today]
+          modality_group: s1_sar
+
+  - id: M4_no_fluxes
+    description: "Leave-one-group-out ablation: keep SWIR optical only, drop SMAP/ERA5 fluxes"
+    v2:
+      arch: mega_sm_net
+      unet_channels: [48, 96]
+      spatial_dropout: 0.15
+      use_static_film: true
+      use_spca: true
+      spca_mode: sensor_family
+      extra_sidecars:
+        - name: mrms_precip
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/mrms_precip
+          channels: [mrms_prcp_6h, mrms_prcp_24h, mrms_prcp_72h, mrms_valid_6h, mrms_valid_24h, mrms_valid_72h]
+          modality_group: mrms_precip
+        - name: swir_only
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/swir_flux
+          channels: [optram_str, ndmi, nmdi, swir_valid]
+          pixel_z_channels: [optram_str, ndmi, nmdi]
+          modality_group: swir_flux
+        - name: s1_sar
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/s1_sar
+          channels: [s1_vv_anom, s1_vh_anom, s1_vh_vv_rvi, s1_days_since, s1_valid_today]
+          modality_group: s1_sar
+
+  - id: M5_no_mrms
+    description: "Leave-one-group-out ablation: drop G0 MRMS"
+    v2:
+      arch: mega_sm_net
+      unet_channels: [48, 96]
+      spatial_dropout: 0.15
+      use_static_film: true
+      use_spca: true
+      spca_mode: sensor_family
+      extra_sidecars:
+        - name: swir_flux
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/swir_flux
+          channels: [optram_str, ndmi, nmdi, swir_valid, sm_rootzone, sm_profile, smap_et_flux, soil_temp_l1, lh_flux, sh_flux, smap_lai, era5_swvl1, era5_swvl2, era5_wind10m, era5_et]
+          pixel_z_channels: [optram_str, ndmi, nmdi, sm_rootzone, sm_profile, smap_et_flux, soil_temp_l1, lh_flux, sh_flux, smap_lai, era5_swvl1, era5_swvl2, era5_wind10m, era5_et]
+          modality_group: swir_flux
+        - name: s1_sar
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/s1_sar
+          channels: [s1_vv_anom, s1_vh_anom, s1_vh_vv_rvi, s1_days_since, s1_valid_today]
+          modality_group: s1_sar
+
+  - id: M6_no_extra_statics
+    description: "Leave-one-group-out ablation: drop G1 extra statics"
+    v2:
+      arch: mega_sm_net
+      unet_channels: [48, 96]
+      spatial_dropout: 0.15
+      use_static_film: true
+      use_spca: true
+      spca_mode: sensor_family
+      extra_static_path: null
+      extra_static_channels: []
+      extra_sidecars:
+        - name: mrms_precip
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/mrms_precip
+          channels: [mrms_prcp_6h, mrms_prcp_24h, mrms_prcp_72h, mrms_valid_6h, mrms_valid_24h, mrms_valid_72h]
+          modality_group: mrms_precip
+        - name: swir_flux
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/swir_flux
+          channels: [optram_str, ndmi, nmdi, swir_valid, sm_rootzone, sm_profile, smap_et_flux, soil_temp_l1, lh_flux, sh_flux, smap_lai, era5_swvl1, era5_swvl2, era5_wind10m, era5_et]
+          pixel_z_channels: [optram_str, ndmi, nmdi, sm_rootzone, sm_profile, smap_et_flux, soil_temp_l1, lh_flux, sh_flux, smap_lai, era5_swvl1, era5_swvl2, era5_wind10m, era5_et]
+          modality_group: swir_flux
+        - name: s1_sar
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/s1_sar
+          channels: [s1_vv_anom, s1_vh_anom, s1_vh_vv_rvi, s1_days_since, s1_valid_today]
+          modality_group: s1_sar
+
+  - id: M7_pruned_wide
+    description: "Wide [64, 128] MegaSMNet with full modality stack"
+    v2:
+      arch: mega_sm_net
+      unet_channels: [64, 128]
+      spatial_dropout: 0.15
+      use_static_film: true
+      use_spca: true
+      spca_mode: sensor_family
+      extra_sidecars:
+        - name: mrms_precip
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/mrms_precip
+          channels: [mrms_prcp_6h, mrms_prcp_24h, mrms_prcp_72h, mrms_valid_6h, mrms_valid_24h, mrms_valid_72h]
+          modality_group: mrms_precip
+        - name: cdl_nlcd
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/cdl_nlcd
+          channels: [frac_winter_wheat, frac_row_crops, frac_pasture, frac_forest, frac_wetland, frac_urban_imperv]
+          modality_group: cdl_crop
+        - name: swir_flux
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/swir_flux
+          channels: [optram_str, ndmi, nmdi, swir_valid, sm_rootzone, sm_profile, smap_et_flux, soil_temp_l1, lh_flux, sh_flux, smap_lai, era5_swvl1, era5_swvl2, era5_wind10m, era5_et]
+          pixel_z_channels: [optram_str, ndmi, nmdi, sm_rootzone, sm_profile, smap_et_flux, soil_temp_l1, lh_flux, sh_flux, smap_lai, era5_swvl1, era5_swvl2, era5_wind10m, era5_et]
+          modality_group: swir_flux
+        - name: s1_sar
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/s1_sar
+          channels: [s1_vv_anom, s1_vh_anom, s1_vh_vv_rvi, s1_days_since, s1_valid_today]
+          modality_group: s1_sar

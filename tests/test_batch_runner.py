@@ -1,0 +1,129 @@
+"""Unit tests for Phase 4 batch_runner (Fold 0+1 gate, always_run_full, resume, Drive sync)."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import yaml
+
+from thesis_sm.modeling.batch_runner import passes_screen_gate, run_batch_queue
+
+
+class TestBatchRunner(unittest.TestCase):
+    def test_screen_gate_and_always_run_full_and_drive_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            drive_dir = tdir / "drive_sync"
+            out_root = tdir / "Outputs"
+            ckpt_root = tdir / "Checkpoints"
+            lb_path = tdir / "leaderboard.md"
+
+            sweep_cfg = {
+                "base_config": "configs/exp00_v2_local_unet.yaml",
+                "leaderboard_path": str(lb_path),
+                "champion_fold_ubrmse": {0: 0.068, 1: 0.068, 2: 0.068, 3: 0.068, 4: 0.068},
+                "experiments": [
+                    {
+                        "id": "exp_fail_pruned",
+                        "outputs_root": str(out_root),
+                        "checkpoints_root": str(ckpt_root),
+                        "v2": {"arch": "local_res_attn_unet"},
+                    },
+                    {
+                        "id": "exp_fail_always_full",
+                        "always_run_full": True,
+                        "outputs_root": str(out_root),
+                        "checkpoints_root": str(ckpt_root),
+                        "v2": {"arch": "mega_sm_net"},
+                    },
+                    {
+                        "id": "exp_pass_full",
+                        "outputs_root": str(out_root),
+                        "checkpoints_root": str(ckpt_root),
+                        "v2": {"arch": "mega_sm_net"},
+                    },
+                ],
+            }
+            sweep_path = tdir / "sweep.yaml"
+            sweep_path.write_text(yaml.safe_dump(sweep_cfg), encoding="utf-8")
+
+            calls: list[tuple[str, int, bool]] = []
+
+            def fake_fold_runner(exp_cfg: Any, fold: int, mode: str, smoke_test: bool, resume: bool, overwrite: bool, enable_mlflow: bool) -> dict[str, Any]:
+                calls.append((exp_cfg.name, fold, resume))
+                pdir = exp_cfg.data.outputs_dir
+                pdir.mkdir(parents=True, exist_ok=True)
+                ub = 0.065 if exp_cfg.name == "exp_pass_full" else 0.072
+                df = pd.DataFrame(
+                    [
+                        {
+                            "time_idx": 0,
+                            "fold": fold,
+                            "network": "Mesonet",
+                            "station_id": "M1",
+                            "row": fold,
+                            "col": 1,
+                            "obs": 0.25,
+                            "pred_cal": 0.25 + ub,
+                            "smap": 0.25 + 0.08,
+                        },
+                        {
+                            "time_idx": 1,
+                            "fold": fold,
+                            "network": "Mesonet",
+                            "station_id": "M1",
+                            "row": fold,
+                            "col": 1,
+                            "obs": 0.25,
+                            "pred_cal": 0.25 - ub,
+                            "smap": 0.25 - 0.08,
+                        },
+                    ]
+                )
+                pp = pdir / f"preds_fold_{fold}.parquet"
+                df.to_parquet(pp, index=False)
+                return {
+                    "completed": True,
+                    "fold": fold,
+                    "preds_path": str(pp),
+                    "final_metrics": {"cal_ubrmse": ub, "cal_bias": 0.0, "r2_9km": 0.80},
+                }
+
+            rows = run_batch_queue(
+                sweep_path,
+                hardware="cpu",
+                drive_sync_dir=drive_dir,
+                enable_mlflow=False,
+                fold_runner=fake_fold_runner,
+            )
+
+            status_map = {r["id"]: r["status"] for r in rows}
+            self.assertEqual(status_map["exp_fail_pruned"], "pruned_at_screen")
+            self.assertEqual(status_map["exp_fail_always_full"], "full_5fold")
+            self.assertEqual(status_map["exp_pass_full"], "full_5fold")
+
+            # exp_fail_pruned only ran folds 0, 1; others ran 0..4
+            pruned_folds = [f for eid, f, _ in calls if eid == "exp_fail_pruned"]
+            full_folds = [f for eid, f, _ in calls if eid == "exp_pass_full"]
+            self.assertEqual(pruned_folds, [0, 1])
+            self.assertEqual(full_folds, [0, 1, 2, 3, 4])
+            self.assertTrue(all(res for _, _, res in calls))
+
+            # Leaderboard & Drive sync
+            self.assertTrue(lb_path.exists())
+            self.assertTrue((drive_dir / "leaderboard.md").exists())
+            lb_text = lb_path.read_text(encoding="utf-8")
+            self.assertIn("exp_pass_full", lb_text)
+            self.assertIn("within_ubRMSE", lb_text)
+
+    def test_passes_screen_gate_logic(self) -> None:
+        self.assertTrue(passes_screen_gate({"final_metrics": {"cal_ubrmse": 0.065}}, {"final_metrics": {"cal_ubrmse": 0.066}}))
+        self.assertFalse(passes_screen_gate({"final_metrics": {"cal_ubrmse": 0.065}}, {"final_metrics": {"cal_ubrmse": 0.070}}))
+
+
+if __name__ == "__main__":
+    unittest.main()

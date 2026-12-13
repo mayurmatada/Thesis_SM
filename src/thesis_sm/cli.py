@@ -263,6 +263,10 @@ def _cmd_train_v2(args: argparse.Namespace) -> None:
         exp_cfg.v2.lambda_kge = float(args.lambda_kge)
     if args.tail_weight_alpha is not None:
         exp_cfg.v2.tail_weight_alpha = float(args.tail_weight_alpha)
+    if getattr(args, "hardware", None) is not None:
+        exp_cfg.runtime.hardware_profile = str(args.hardware)
+    if getattr(args, "drive_sync_dir", None) is not None:
+        exp_cfg.runtime.drive_sync_dir = Path(args.drive_sync_dir)
 
     run_v2_experiment(
         exp_cfg,
@@ -388,6 +392,72 @@ def _cmd_build_exp02_report(args: argparse.Namespace) -> None:
         out_dir=args.out_dir,
     )
     print(f"EXP-02 report complete ({len(rep['variants'])} variants) -> {args.out_dir or args.exp02_dir}", flush=True)
+
+
+def _cmd_build_extra_sidecars(args: argparse.Namespace) -> None:
+    from thesis_sm.config import load_config
+    from thesis_sm.data.extra_sidecars import build_all_extra_sidecars
+
+    cfg = load_config(args.config)
+    built = build_all_extra_sidecars(cfg, groups=args.groups, overwrite=args.overwrite)
+    print(f"Built extra sidecars: { {k: str(v) for k, v in built.items()} }", flush=True)
+
+
+def _cmd_static_gate(args: argparse.Namespace) -> None:
+    import json
+    import numpy as np
+    from thesis_sm.eval.static_observability_gate import run_static_observability_gate
+
+    rasters: dict[str, np.ndarray] = {}
+    npy_path = Path(args.static_npy)
+    if npy_path.exists():
+        arr = np.load(npy_path)
+        meta = json.loads((npy_path.parent / "meta.json").read_text(encoding="utf-8"))
+        for i, cname in enumerate(meta["channel_names"]):
+            rasters[str(cname)] = arr[i]
+    rep = run_static_observability_gate(
+        preds_dir=args.preds_dir,
+        candidate_rasters=rasters,
+        out_path=args.out,
+        fdr_alpha=args.fdr_alpha,
+    )
+    print(f"EXP-06-0 static gate passing ({len(rep['passing_channels'])}): {rep['passing_channels']}", flush=True)
+
+
+def _cmd_pack_colab_bundle(args: argparse.Namespace) -> None:
+    from thesis_sm.config import load_config
+    from thesis_sm.data.extra_sidecars import pack_colab_bundle
+
+    cfg = load_config(args.config)
+    out = pack_colab_bundle(cfg, output_path=args.output, rclone_dest=args.rclone_dest)
+    print(f"Packed Colab bundle -> {out}", flush=True)
+
+
+def _cmd_train_exp05a_hybrid(args: argparse.Namespace) -> None:
+    from thesis_sm.modeling.exp05a_anomaly_lgbm import run_exp05a_anomaly_hybrid
+
+    rep = run_exp05a_anomaly_hybrid(
+        preds_dir=args.preds_dir,
+        out_dir=args.out_dir,
+        n_jobs=args.n_jobs,
+    )
+    print(
+        f"EXP-05A hybrid ubRMSE={rep['hybrid_ubrmse']:.5f} (delta={rep['delta_ubrmse']:+.5f}, CI95={rep['delta_ubrmse_ci95']})",
+        flush=True,
+    )
+
+
+def _cmd_batch_run(args: argparse.Namespace) -> None:
+    from thesis_sm.modeling.batch_runner import run_batch_queue
+
+    rows = run_batch_queue(
+        sweep_yaml=args.config,
+        hardware=args.hardware,
+        drive_sync_dir=args.drive_sync_dir,
+        enable_mlflow=not args.no_mlflow_ui,
+        smoke_test=args.smoke_test,
+    )
+    print(f"Batch queue complete ({len(rows)} experiments)", flush=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -610,6 +680,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_v2.add_argument("--porosity-head", choices=["sigmoid", "linear_clamped", "temp_sigmoid"], default=None)
     p_v2.add_argument("--lambda-kge", type=float, default=None)
     p_v2.add_argument("--tail-weight-alpha", type=float, default=None)
+    p_v2.add_argument(
+        "--hardware",
+        choices=["auto", "rtx_4gb", "gpu_12gb", "colab_t4", "colab_l4", "colab_a100_g4", "cpu", "none"],
+        default=None,
+        help="Override hardware auto-detection profile",
+    )
+    p_v2.add_argument("--drive-sync-dir", type=Path, default=None, help="Optional Google Drive sync directory")
     p_v2.add_argument("--no-progress", action="store_true")
     p_v2.add_argument("--no-mlflow-ui", action="store_true")
     p_v2.add_argument("--mlflow-port", type=int, default=5000)
@@ -694,6 +771,58 @@ def build_parser() -> argparse.ArgumentParser:
     p_e02.add_argument("--exp02-dir", type=Path, default=Path("Outputs/Step4B/exp02"))
     p_e02.add_argument("--out-dir", type=Path, default=None)
     p_e02.set_defaults(func=_cmd_build_exp02_report)
+
+    p_ex_sc = sub.add_parser(
+        "build-extra-sidecars",
+        help="Build zero-overwrite extra feature sidecars (G1..G4) under Compiled/downscale/extra_features/",
+    )
+    add_cfg(p_ex_sc)
+    p_ex_sc.add_argument("--groups", nargs="+", choices=["G1", "G2", "G3", "G4"], default=None)
+    p_ex_sc.add_argument("--overwrite", action="store_true")
+    p_ex_sc.set_defaults(func=_cmd_build_extra_sidecars)
+
+    p_sg = sub.add_parser(
+        "static-gate",
+        help="Run EXP-06-0 static observability gate (ExtraTrees + Spearman BH-FDR)",
+    )
+    p_sg.add_argument("--preds-dir", type=Path, default=Path("Outputs/Step4B/exp00_v2/local_unet/cv5_film_spca_sfam"))
+    p_sg.add_argument("--static-npy", type=Path, default=Path("Data/Oklahoma/Compiled/downscale/extra_features/static_hydro_subsurface/static_hydro_subsurface.npy"))
+    p_sg.add_argument("--out", type=Path, default=Path("Outputs/Step4B/diagnostics/exp06_0_static_gate.json"))
+    p_sg.add_argument("--fdr-alpha", type=float, default=0.05)
+    p_sg.set_defaults(func=_cmd_static_gate)
+
+    p_pack = sub.add_parser(
+        "pack-colab-bundle",
+        help="Pack downscale/, static_1km.npy, spatial_folds.npy, and extra_features/ into colab_bundle.tar.zst",
+    )
+    add_cfg(p_pack)
+    p_pack.add_argument("--output", type=Path, default=Path("Data/Oklahoma/colab_bundle.tar.zst"))
+    p_pack.add_argument("--rclone-dest", type=str, default=None)
+    p_pack.set_defaults(func=_cmd_pack_colab_bundle)
+
+    p_e05a = sub.add_parser(
+        "train-exp05a-hybrid",
+        help="Train 5-fold EXP-05A decomposed anomaly LightGBM hybrid",
+    )
+    p_e05a.add_argument("--preds-dir", type=Path, default=Path("Outputs/Step4B/exp00_v2/local_unet/cv5_film_spca_sfam"))
+    p_e05a.add_argument("--out-dir", type=Path, default=Path("Outputs/Step4B/exp05a"))
+    p_e05a.add_argument("--n-jobs", type=int, default=4)
+    p_e05a.set_defaults(func=_cmd_train_exp05a_hybrid)
+
+    p_br = sub.add_parser(
+        "batch-run",
+        help="Run Colab/local Mega-Model sweep queue with Fold 0+1 gate, resume, and Drive sync",
+    )
+    p_br.add_argument("--config", type=Path, default=Path("configs/colab_mega_sweep.yaml"))
+    p_br.add_argument(
+        "--hardware",
+        choices=["auto", "rtx_4gb", "gpu_12gb", "colab_t4", "colab_l4", "colab_a100_g4", "cpu", "none"],
+        default="auto",
+    )
+    p_br.add_argument("--drive-sync-dir", type=Path, default=None)
+    p_br.add_argument("--smoke-test", action="store_true")
+    p_br.add_argument("--no-mlflow-ui", action="store_true")
+    p_br.set_defaults(func=_cmd_batch_run)
 
     return parser
 
