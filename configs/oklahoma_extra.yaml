@@ -1,0 +1,36 @@
+# Northern Oklahoma extra multi-modal dataset configuration (zero-overwrite sidecars)
+
+region:
+  name: Oklahoma
+  task_prefix: OK
+  bbox: [-98.8, 35.8, -95.7, 37.3]
+  crs: "EPSG:32614"
+  resolution_m: 1000.0
+  grid_shape: [167, 278]
+  unet_pad_multiple: 16
+
+time:
+  start_date: "2015-03-31"
+  end_date: "2025-12-31"
+  target_utc_time: "13:30"
+  overpass_window_utc: ["12:00", "15:00"]
+  ismn_match_policy: window_mean
+  nearest_max_offset_min: 90
+
+gee:
+  project_id: thesis-downscale
+  drive_folder: Oklahoma_Satellite_Raw
+  rclone_remote: gdrive
+  max_pixels: 1e13
+
+datasets:
+  enabled:
+    - MERIT_Hydro
+    - POLARIS_Extra
+    - USDA_CDL
+    - NLCD
+    - MODIS_MCD43A4_SWIR
+    - SMAP_L4_Fluxes
+    - ERA5_Land_Fluxes
+    - Sentinel1_SAR
+  extra_sources: []

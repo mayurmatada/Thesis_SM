@@ -214,6 +214,135 @@ def export_all(
                 file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}",
                 scale=src.scale,
             )
+        elif src.name == "MERIT_Hydro":
+            handle_task(
+                lambda: ee.Image("MERIT/Hydro/v1_0_1").select(["hnd", "upa"]).toFloat(),
+                description=f"{prefix}_{src.task_stem}",
+                file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}",
+                scale=src.scale,
+            )
+        elif src.name == "POLARIS_Extra":
+            def _build_polaris_extra() -> Any:
+                band_specs = [
+                    ("om", "0_5"),
+                    ("theta_s", "0_5"),
+                    ("theta_r", "0_5"),
+                    ("alpha", "0_5"),
+                    ("n", "0_5"),
+                    ("clay", "5_15"),
+                    ("clay", "15_30"),
+                ]
+                bands = []
+                for var, depth in band_specs:
+                    col = (
+                        ee.ImageCollection(f"projects/sat-io/open-datasets/polaris/{var}_mean")
+                        .filterBounds(roi)
+                        .filter(ee.Filter.stringContains("system:index", depth))
+                    )
+                    bands.append(col.mosaic().select(["b1"], [f"{var}_{depth}"]))
+                return ee.Image.cat(bands).toFloat()
+
+            handle_task(
+                _build_polaris_extra,
+                description=f"{prefix}_{src.task_stem}",
+                file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}",
+                scale=src.scale,
+            )
+        elif src.name == "NLCD":
+            def _build_nlcd() -> Any:
+                img = (
+                    ee.ImageCollection("USGS/NLCD_RELEASES/2021_REL/NLCD")
+                    .filterBounds(roi)
+                    .mosaic()
+                    .select(["impervious", "landcover"])
+                )
+                return img.reduceResolution(reducer=ee.Reducer.mean(), maxPixels=2048).toFloat()
+
+            handle_task(
+                _build_nlcd,
+                description=f"{prefix}_{src.task_stem}",
+                file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}",
+                scale=src.scale,
+            )
+        elif src.name == "USDA_CDL":
+            for yr in cfg.time.years():
+                s_date, e_date = cfg.time.year_window(yr)
+                if dry_run:
+                    handle_task(
+                        None,
+                        description=f"{prefix}_{src.task_stem}_{yr}",
+                        file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}_{yr}",
+                        scale=src.scale,
+                    )
+                else:
+                    def _build_cdl(y: int = yr, sd: str = s_date, ed: str = e_date) -> Any:
+                        cdl_yr = min(max(y, 2015), 2024)
+                        col = ee.ImageCollection("USDA/NASS/CDL").filterDate(f"{cdl_yr}-01-01", f"{cdl_yr + 1}-01-01")
+                        lc = col.first().select("cropland")
+                        masks = [
+                            lc.eq(24).rename("frac_winter_wheat"),
+                            lc.remap([1, 2, 4, 5, 21, 26], [1, 1, 1, 1, 1, 1], 0).rename("frac_row_crops"),
+                            lc.remap([36, 37, 176], [1, 1, 1], 0).rename("frac_pasture"),
+                            lc.remap([63, 141, 142, 143], [1, 1, 1, 1], 0).rename("frac_forest"),
+                            lc.remap([87, 190, 195], [1, 1, 1], 0).rename("frac_wetland"),
+                            lc.remap([121, 122, 123, 124], [1, 1, 1, 1], 0).rename("frac_urban_imperv"),
+                        ]
+                        return (
+                            ee.Image.cat(masks)
+                            .toFloat()
+                            .reduceResolution(reducer=ee.Reducer.mean(), maxPixels=2048)
+                        )
+
+                    handle_task(
+                        _build_cdl,
+                        description=f"{prefix}_{src.task_stem}_{yr}",
+                        file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}_{yr}",
+                        scale=src.scale,
+                    )
+        elif src.name == "Sentinel1_SAR":
+            for yr in cfg.time.years():
+                s_date, e_date = cfg.time.year_window(yr)
+                manifest_csv = cfg.manifest_dir / f"{src.name}_{yr}.csv"
+                if dry_run:
+                    handle_task(
+                        None,
+                        description=f"{prefix}_{src.task_stem}_{yr}",
+                        file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}_{yr}",
+                        scale=src.scale,
+                    )
+                else:
+                    def _to_1km_db(img: Any, pass_suffix: str) -> Any:
+                        vv_lin = ee.Image(10).pow(img.select("VV").divide(10.0))
+                        vh_lin = ee.Image(10).pow(img.select("VH").divide(10.0))
+                        lin_1km = ee.Image.cat([vv_lin, vh_lin]).reduceResolution(
+                            reducer=ee.Reducer.mean(), maxPixels=2048
+                        )
+                        vv_db = lin_1km.select(0).max(1e-6).log10().multiply(10.0).rename(f"VV_{pass_suffix}")
+                        vh_db = lin_1km.select(1).max(1e-6).log10().multiply(10.0).rename(f"VH_{pass_suffix}")
+                        return ee.Image.cat([vv_db, vh_db]).toFloat()
+
+                    s1_base = (
+                        ee.ImageCollection("COPERNICUS/S1_GRD")
+                        .filterBounds(roi)
+                        .filterDate(s_date, e_date)
+                        .filter(ee.Filter.eq("instrumentMode", "IW"))
+                        .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
+                        .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
+                    )
+                    s1_asc = s1_base.filter(ee.Filter.eq("orbitProperties_pass", "ASCENDING")).map(
+                        lambda im: _to_1km_db(im, "asc").copyProperties(im, ["system:time_start"])
+                    )
+                    s1_desc = s1_base.filter(ee.Filter.eq("orbitProperties_pass", "DESCENDING")).map(
+                        lambda im: _to_1km_db(im, "desc").copyProperties(im, ["system:time_start"])
+                    )
+                    s1_merged = s1_asc.merge(s1_desc)
+                    handle_task(
+                        lambda c=s1_merged: c.toBands().toFloat(),
+                        description=f"{prefix}_{src.task_stem}_{yr}",
+                        file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}_{yr}",
+                        scale=src.scale,
+                        manifest_args=(s1_merged, manifest_csv, ["VV", "VH"]),
+                    )
         elif src.kind == "static":
             def _build_static(s: SatelliteSource = src) -> Any:
                 col = ee.ImageCollection(s.gee_collection).filterBounds(roi).select(list(s.bands))
