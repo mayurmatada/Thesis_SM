@@ -448,12 +448,17 @@ class RuntimeConfig:
     ram_resident: bool | None = None
     amp_dtype: str = "auto"
     drive_sync_dir: Path | None = None
+    tensorboard_dir: Path | None = None
+    force_compile: bool | None = None
 
     def __post_init__(self) -> None:
         self.progress_log_path = Path(self.progress_log_path)
         self.hardware_profile = str(self.hardware_profile).strip().lower()
         self.amp_dtype = str(self.amp_dtype).strip().lower()
         self.drive_sync_dir = Path(self.drive_sync_dir) if self.drive_sync_dir is not None else None
+        self.tensorboard_dir = Path(self.tensorboard_dir) if self.tensorboard_dir is not None else None
+        if self.force_compile is not None:
+            self.force_compile = bool(self.force_compile)
         if self.ram_resident is not None:
             self.ram_resident = bool(self.ram_resident)
         self.micro_batch_size = int(self.micro_batch_size)

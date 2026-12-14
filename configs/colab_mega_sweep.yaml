@@ -2,6 +2,14 @@
 
 base_config: configs/exp00_v2_local_unet.yaml
 leaderboard_path: Outputs/Step4B/colab_mega_leaderboard.md
+tensorboard_dir: Outputs/Step4B/tensorboard
+
+# Adaptive L4 epoch budget: bs=64 has 4x fewer steps/epoch than bs=16 (53 vs 213),
+# so 40 epochs (~2,120 steps) gives MegaSMNet modality gates + cosine decay room to converge
+# while taking ~45-60s/fold on L4 with 0s compile overhead.
+default_v2:
+  epochs: 40
+  warmup_epochs: 3
 
 champion_fold_ubrmse:
   0: 0.07619

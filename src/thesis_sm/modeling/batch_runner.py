@@ -86,6 +86,8 @@ def _apply_experiment_overrides(base_cfg: ExperimentConfig, exp_spec: dict[str, 
     for k, v in rt_ov.items():
         if k == "drive_sync_dir":
             cfg.runtime.drive_sync_dir = Path(v) if v is not None else None
+        elif k == "tensorboard_dir":
+            cfg.runtime.tensorboard_dir = Path(v) if v is not None else None
         elif hasattr(cfg.runtime, k):
             setattr(cfg.runtime, k, v)
     return cfg
@@ -145,6 +147,9 @@ def run_batch_queue(
     enable_mlflow: bool = False,
     smoke_test: bool = False,
     fold_runner: Callable[..., dict[str, Any]] = train_v2_fold,
+    tensorboard_dir: str | Path | None = None,
+    disable_tensorboard: bool = False,
+    force_compile: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Execute a YAML sweep queue with Fold 0+1 screening, resume, and post-fold Drive sync."""
     sweep_path = Path(sweep_yaml)
@@ -154,13 +159,38 @@ def run_batch_queue(
     champ_ub = {int(k): float(v) for k, v in (raw.get("champion_fold_ubrmse") or DEFAULT_CHAMPION_FOLD_UBRMSE).items()}
     leaderboard_path = Path(raw.get("leaderboard_path", "Outputs/Step4B/colab_mega_leaderboard.md"))
     sync_root = Path(drive_sync_dir) if drive_sync_dir is not None else None
+    default_v2 = dict(raw.get("default_v2") or {})
+    default_rt = dict(raw.get("default_runtime") or {})
+    if disable_tensorboard:
+        resolved_tb_dir: Path | None = None
+    elif tensorboard_dir is not None:
+        resolved_tb_dir = Path(tensorboard_dir)
+    elif raw.get("tensorboard_dir"):
+        resolved_tb_dir = Path(raw["tensorboard_dir"])
+    else:
+        resolved_tb_dir = None
 
     results: list[dict[str, Any]] = []
     for exp_spec in raw.get("experiments", []):
-        exp_cfg = _apply_experiment_overrides(base_cfg, exp_spec)
+        merged_spec = dict(exp_spec)
+        if default_v2:
+            merged_v2 = dict(default_v2)
+            merged_v2.update(exp_spec.get("v2") or {})
+            merged_spec["v2"] = merged_v2
+        if default_rt:
+            merged_rt = dict(default_rt)
+            merged_rt.update(exp_spec.get("runtime") or {})
+            merged_spec["runtime"] = merged_rt
+        exp_cfg = _apply_experiment_overrides(base_cfg, merged_spec)
         exp_cfg.runtime.hardware_profile = hardware
         if sync_root is not None:
             exp_cfg.runtime.drive_sync_dir = sync_root
+        if disable_tensorboard:
+            exp_cfg.runtime.tensorboard_dir = None
+        elif resolved_tb_dir is not None and exp_cfg.runtime.tensorboard_dir is None:
+            exp_cfg.runtime.tensorboard_dir = resolved_tb_dir
+        if force_compile is not None:
+            exp_cfg.runtime.force_compile = bool(force_compile)
         always_full = bool(exp_spec.get("always_run_full", False))
         screen_only = bool(exp_spec.get("screen_only", False))
 

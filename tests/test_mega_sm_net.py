@@ -147,11 +147,18 @@ class TestMegaSMNetAndRuntime(unittest.TestCase):
         self.assertFalse(p_l4.use_grad_scaler)
         self.assertTrue(p_l4.ram_resident)
         self.assertEqual(p_l4.micro_batch_size, 64)
+        self.assertFalse(p_l4.use_compile)
+        self.assertEqual(p_l4.save_last_every_epochs, 5)
+        self.assertEqual(p_l4.patch_buffer_epochs_ram, 2)
 
         p_a100 = detect_hardware_profile(dataset_bytes=12 * gb, override="auto", avail_ram_gb=80.0, cuda_available=True, vram_gb=40.0, gpu_name="NVIDIA A100")
         self.assertEqual(p_a100.name, "colab_a100_g4")
+        self.assertFalse(p_a100.use_compile)
 
+        from thesis_sm.modeling.runtime import scale_ema_decay_for_batch
         self.assertAlmostEqual(scale_lr_for_batch(1e-3, 64, 16), 2e-3, places=7)
+        self.assertAlmostEqual(scale_ema_decay_for_batch(0.995, 16, 16), 0.995, places=7)
+        self.assertAlmostEqual(scale_ema_decay_for_batch(0.995, 64, 16), 0.995 ** 4, places=7)
 
     def test_step0_zero_init_parity_and_modality_dropout(self) -> None:
         torch.manual_seed(0)
@@ -300,6 +307,76 @@ class TestMegaSMNetAndRuntime(unittest.TestCase):
             self.assertTrue(np.allclose(ds_tr.static_norm[8:], 1.0))
             self.assertIs(ds_ev.raw_mm, ds_tr.raw_mm)
             self.assertIs(ds_ev.sidecar_entries[0]["mm"], ds_tr.sidecar_entries[0]["mm"])
+
+            # Cross-fold process-level shared RAM cache (no shared_ram_source passed)
+            ds_fold1 = PixelZTemporalDataset(
+                compiled_dir=cdir,
+                downscale_dir=ddir,
+                val_fold=1,
+                allowed_folds=(0,),
+                seq_len=1,
+                patch_size=16,
+                extra_sidecars=(sc_cfg,),
+                ram_resident=True,
+            )
+            self.assertIs(ds_fold1.raw_mm, ds_tr.raw_mm)
+            self.assertIs(ds_fold1.sidecar_entries[0]["mm"], ds_tr.sidecar_entries[0]["mm"])
+            self.assertFalse(ds_tr.raw_mm.flags.writeable)
+
+            # Async vs sync buffered patch staging equivalence with max_epochs_per_block=2
+            sync_batches = [
+                (ep, [b["raw_seq"].clone() for b in it])
+                for ep, it in ds_tr.iter_buffered_train_patch_batches(
+                    epochs=[0, 1, 2], batch_size=2, drop_last=True, max_epochs_per_block=2, async_batch_prep=False
+                )
+            ]
+            async_batches = [
+                (ep, [b["raw_seq"].clone() for b in it])
+                for ep, it in ds_tr.iter_buffered_train_patch_batches(
+                    epochs=[0, 1, 2], batch_size=2, drop_last=True, max_epochs_per_block=2, async_batch_prep=True
+                )
+            ]
+            self.assertEqual(len(sync_batches), len(async_batches))
+            for (ep_s, bs_s), (ep_a, bs_a) in zip(sync_batches, async_batches):
+                self.assertEqual(ep_s, ep_a)
+                self.assertEqual(len(bs_s), len(bs_a))
+                for ts, ta in zip(bs_s, bs_a):
+                    torch.testing.assert_close(ts, ta)
+
+            from thesis_sm.modeling.dataset import clear_shared_ram_cache
+            clear_shared_ram_cache()
+
+    def test_tensorboard_logger_and_drive_sync(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from thesis_sm.modeling.runtime import TensorBoardRunLogger, sync_fold_to_drive
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            tb_dir = tdir / "tb" / "M1" / "cv5_fold0"
+            fake_writer = MagicMock()
+
+            fake_tb_mod = MagicMock()
+            fake_tb_mod.SummaryWriter.return_value = fake_writer
+            with patch.dict("sys.modules", {"torch.utils.tensorboard": fake_tb_mod}):
+                with TensorBoardRunLogger(tb_dir, enabled=True, flush_secs=5) as tblog:
+                    self.assertTrue(tblog.active)
+                    tblog.log_metrics({"train/loss": 0.01, "nan_m": float("nan")}, step=1, flush=True)
+                    tblog.log_text("run/config", "test", step=0)
+                    (tb_dir / "events.out.tfevents.1").write_bytes(b"ev")
+
+            fake_writer.add_scalar.assert_called_once_with("train/loss", 0.01, global_step=1)
+            fake_writer.add_text.assert_called_once_with("run/config", "test", global_step=0)
+            self.assertGreaterEqual(fake_writer.flush.call_count, 2)
+            fake_writer.close.assert_called_once()
+
+            # Sync includes tensorboard dir
+            cdir = tdir / "cdir" / "fold_0"
+            odir = tdir / "odir" / "cv5"
+            cdir.mkdir(parents=True)
+            odir.mkdir(parents=True)
+            drive_dir = tdir / "drive"
+            sync_fold_to_drive("M1", cdir, odir, None, drive_dir, tensorboard_run_dir=tb_dir)
+            self.assertTrue((drive_dir / "tensorboard" / "M1" / "cv5_fold0" / "events.out.tfevents.1").exists())
 
 
 if __name__ == "__main__":

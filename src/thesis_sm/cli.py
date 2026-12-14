@@ -278,6 +278,10 @@ def _cmd_train_v2(args: argparse.Namespace) -> None:
         exp_cfg.runtime.hardware_profile = str(args.hardware)
     if getattr(args, "drive_sync_dir", None) is not None:
         exp_cfg.runtime.drive_sync_dir = Path(args.drive_sync_dir)
+    if getattr(args, "tensorboard_dir", None) is not None:
+        exp_cfg.runtime.tensorboard_dir = Path(args.tensorboard_dir)
+    if getattr(args, "compile_override", None) is not None:
+        exp_cfg.runtime.force_compile = bool(args.compile_override)
 
     run_v2_experiment(
         exp_cfg,
@@ -485,6 +489,9 @@ def _cmd_batch_run(args: argparse.Namespace) -> None:
         drive_sync_dir=args.drive_sync_dir,
         enable_mlflow=not args.no_mlflow_ui,
         smoke_test=args.smoke_test,
+        tensorboard_dir=None if args.no_tensorboard else args.tensorboard_dir,
+        disable_tensorboard=bool(args.no_tensorboard),
+        force_compile=args.compile_override,
     )
     print(f"Batch queue complete ({len(rows)} experiments)", flush=True)
 
@@ -718,6 +725,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override hardware auto-detection profile",
     )
     p_v2.add_argument("--drive-sync-dir", type=Path, default=None, help="Optional Google Drive sync directory")
+    p_v2.add_argument("--tensorboard-dir", type=Path, default=None, help="Optional TensorBoard root log directory")
+    p_v2.add_argument(
+        "--compile",
+        dest="compile_override",
+        action="store_true",
+        default=None,
+        help="Force-enable torch.compile regardless of hardware profile",
+    )
+    p_v2.add_argument(
+        "--no-compile",
+        dest="compile_override",
+        action="store_false",
+        help="Force-disable torch.compile regardless of hardware profile",
+    )
     p_v2.add_argument("--no-progress", action="store_true")
     p_v2.add_argument("--no-mlflow-ui", action="store_true")
     p_v2.add_argument("--mlflow-port", type=int, default=5000)
@@ -860,6 +881,26 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
     )
     p_br.add_argument("--drive-sync-dir", type=Path, default=None)
+    p_br.add_argument(
+        "--tensorboard-dir",
+        type=Path,
+        default=None,
+        help="TensorBoard root logdir (defaults to sweep YAML `tensorboard_dir` if set)",
+    )
+    p_br.add_argument("--no-tensorboard", action="store_true", help="Disable TensorBoard event logging")
+    p_br.add_argument(
+        "--compile",
+        dest="compile_override",
+        action="store_true",
+        default=None,
+        help="Force-enable torch.compile regardless of hardware profile",
+    )
+    p_br.add_argument(
+        "--no-compile",
+        dest="compile_override",
+        action="store_false",
+        help="Force-disable torch.compile regardless of hardware profile",
+    )
     p_br.add_argument("--smoke-test", action="store_true")
     p_br.add_argument("--no-mlflow-ui", action="store_true")
     p_br.set_defaults(func=_cmd_batch_run)

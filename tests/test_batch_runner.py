@@ -170,6 +170,57 @@ class TestBatchRunner(unittest.TestCase):
             )
             self.assertEqual(exp_cfg.v2.extra_static_channels, ("hand_1km", "om_0_5"))
 
+    def test_default_v2_tensorboard_and_compile_override_in_batch_queue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            sweep_cfg = {
+                "base_config": "configs/exp00_v2_local_unet.yaml",
+                "leaderboard_path": str(tdir / "lb.md"),
+                "tensorboard_dir": str(tdir / "tb_yaml"),
+                "default_v2": {"epochs": 40, "warmup_epochs": 3},
+                "experiments": [
+                    {
+                        "id": "e_default",
+                        "screen_only": True,
+                        "outputs_root": str(tdir / "out"),
+                        "checkpoints_root": str(tdir / "ckpt"),
+                        "v2": {"arch": "local_res_attn_unet"},
+                    },
+                    {
+                        "id": "e_override",
+                        "screen_only": True,
+                        "outputs_root": str(tdir / "out"),
+                        "checkpoints_root": str(tdir / "ckpt"),
+                        "v2": {"arch": "mega_sm_net", "epochs": 30},
+                    },
+                ],
+            }
+            sp = tdir / "sweep.yaml"
+            sp.write_text(yaml.safe_dump(sweep_cfg), encoding="utf-8")
+
+            seen: list[tuple[str, int, int, Path | None, bool | None]] = []
+
+            def fake_runner(exp_cfg: Any, fold: int, **kwargs: Any) -> dict[str, Any]:
+                if fold == 0:
+                    seen.append(
+                        (
+                            exp_cfg.name,
+                            exp_cfg.v2.epochs,
+                            exp_cfg.v2.warmup_epochs,
+                            exp_cfg.runtime.tensorboard_dir,
+                            exp_cfg.runtime.force_compile,
+                        )
+                    )
+                return {"completed": True, "fold": fold, "final_metrics": {"cal_ubrmse": 0.065}}
+
+            run_batch_queue(sp, hardware="cpu", fold_runner=fake_runner, force_compile=False)
+            self.assertEqual(seen[0], ("e_default", 40, 3, tdir / "tb_yaml", False))
+            self.assertEqual(seen[1], ("e_override", 30, 3, tdir / "tb_yaml", False))
+
+            seen.clear()
+            run_batch_queue(sp, hardware="cpu", fold_runner=fake_runner, disable_tensorboard=True)
+            self.assertIsNone(seen[0][3])
+
 
 if __name__ == "__main__":
     unittest.main()

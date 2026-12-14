@@ -30,6 +30,8 @@ def bootstrap_environment() -> None:
     if not triton_writable:
         os.environ.setdefault("TRITON_CACHE_DIR", "/tmp/thesis_sm_triton_cache")
         os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/tmp/thesis_sm_inductor_cache")
+    else:
+        os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/tmp/thesis_sm_inductor_cache")
 
 
 bootstrap_environment()
@@ -47,6 +49,10 @@ def seed_everything(seed: int, deterministic: bool = False) -> None:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
         torch.set_float32_matmul_precision("high")
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = not deterministic
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.allow_tf32 = not deterministic
         if deterministic:
             torch.backends.cudnn.deterministic = True
             torch.backends.cudnn.benchmark = False
@@ -105,6 +111,8 @@ class HardwareProfile:
     eval_batch_size: int
     loader_threads: int
     use_compile: bool
+    save_last_every_epochs: int = 1
+    patch_buffer_epochs_ram: int = 2
 
 
 def detect_hardware_profile(
@@ -151,18 +159,20 @@ def detect_hardware_profile(
         bf16_ok = bool(bf16_supported)
 
     if ov == "cpu":
-        return HardwareProfile("cpu", "fp32", False, False, False, 8, 2, 8, 2, False)
+        return HardwareProfile("cpu", "fp32", False, False, False, 8, 2, 8, 2, False, 1, 2)
     if ov == "rtx_4gb":
-        return HardwareProfile("rtx_4gb", "fp16", True, True, False, 16, 1, 24, 4, True)
+        return HardwareProfile("rtx_4gb", "fp16", True, True, False, 16, 1, 24, 4, True, 1, 2)
     if ov == "gpu_12gb":
         dt_str = "bf16" if bf16_ok else "fp16"
-        return HardwareProfile("gpu_12gb", dt_str, True, dt_str == "fp16", ram_ok, 32, 1, 64, 6, True)
+        return HardwareProfile("gpu_12gb", dt_str, True, dt_str == "fp16", ram_ok, 32, 1, 64, 6, True, 2, 2)
     if ov == "colab_t4":
-        return HardwareProfile("colab_t4", "fp16", True, True, ram_ok, 32, 1, 64, 4, True)
+        return HardwareProfile("colab_t4", "fp16", True, True, ram_ok, 32, 1, 64, 4, True, 2, 2)
     if ov == "colab_l4":
-        return HardwareProfile("colab_l4", "bf16", True, False, ram_ok, 64, 1, 128, 6, True)
+        # Eager bf16 + channels_last + TF32 + cuDNN benchmark avoids ~140s/arch Inductor warmup
+        # on 280K-1.2M U-Nets while running ~1-1.5s/epoch.
+        return HardwareProfile("colab_l4", "bf16", True, False, ram_ok, 64, 1, 128, 8, False, 5, 2)
     if ov == "colab_a100_g4":
-        return HardwareProfile("colab_a100_g4", "bf16", True, False, ram_ok, 64, 1, 192, 8, True)
+        return HardwareProfile("colab_a100_g4", "bf16", True, False, ram_ok, 64, 1, 192, 8, False, 5, 2)
     raise ValueError(
         f"Unknown hardware_profile {override!r}; expected auto, cpu, rtx_4gb, gpu_12gb, colab_t4, colab_l4, or colab_a100_g4"
     )
@@ -171,6 +181,16 @@ def detect_hardware_profile(
 def scale_lr_for_batch(base_lr: float, effective_batch_size: int, ref_batch_size: int = 16) -> float:
     """Scale learning rate by sqrt(effective_batch_size / ref_batch_size)."""
     return float(base_lr) * math.sqrt(max(1, int(effective_batch_size)) / max(1, int(ref_batch_size)))
+
+
+def scale_ema_decay_for_batch(base_decay: float, effective_batch_size: int, ref_batch_size: int = 16) -> float:
+    """Scale EMA decay to preserve per-epoch half-life across batch sizes: `base_decay ** (bs / ref_bs)`."""
+    d = float(base_decay)
+    if d <= 0.0:
+        return 0.0
+    ratio = max(1, int(effective_batch_size)) / max(1, int(ref_batch_size))
+    scaled = d ** ratio
+    return float(min(0.9999, max(0.0, scaled)))
 
 
 def sync_artifacts_to_drive(src_paths: Sequence[Path], drive_sync_dir: Path | None) -> list[Path]:
@@ -211,8 +231,9 @@ def sync_fold_to_drive(
     odir: Path,
     mlflow_db: Path | None,
     drive_sync_dir: Path | None,
+    tensorboard_run_dir: Path | None = None,
 ) -> list[Path]:
-    """Sync fold checkpoints and outputs into namespaced `drive_sync_dir/{Checkpoints,Outputs}/<exp_name>/`."""
+    """Sync fold checkpoints, outputs, MLflow DB, and TensorBoard events into `drive_sync_dir`."""
     if drive_sync_dir is None:
         return []
     dst_root = Path(drive_sync_dir)
@@ -221,6 +242,8 @@ def sync_fold_to_drive(
     synced.extend(sync_artifacts_to_drive([odir], dst_root / "Outputs" / exp_name))
     if mlflow_db is not None:
         synced.extend(sync_artifacts_to_drive([mlflow_db], dst_root))
+    if tensorboard_run_dir is not None and Path(tensorboard_run_dir).exists():
+        synced.extend(sync_artifacts_to_drive([tensorboard_run_dir], dst_root / "tensorboard" / exp_name))
     return synced
 
 
@@ -321,8 +344,9 @@ def maybe_compile_model(
         if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
             torch._dynamo.config.suppress_errors = True
         if hasattr(torch, "_inductor") and hasattr(torch._inductor, "config"):
-            # Cap Inductor compile workers so low-RAM / WSL2 hosts don't OOM during first-batch warmup
-            torch._inductor.config.compile_threads = min(4, max(1, os.cpu_count() or 2))
+            # Scale Inductor compile threads adaptively with host RAM (cap at 4 on low-RAM WSL2 hosts)
+            max_thr = 12 if get_available_ram_gb() >= 16.0 else 4
+            torch._inductor.config.compile_threads = min(max_thr, max(1, os.cpu_count() or 2))
             if hasattr(torch._inductor.config, "fx_graph_cache"):
                 torch._inductor.config.fx_graph_cache = True
         return torch.compile(model, mode=mode)
@@ -701,6 +725,103 @@ class MLflowRunLogger:
         if not self.enabled or self._mlflow is None:
             return
         self._mlflow.log_artifact(str(path), artifact_path=artifact_path)
+
+
+class TensorBoardRunLogger:
+    """Context-managed TensorBoard logger with immediate epoch flushing for live Colab/VS Code viewing."""
+
+    def __init__(
+        self,
+        log_dir: str | Path | None,
+        enabled: bool = True,
+        flush_secs: int = 5,
+    ) -> None:
+        self.log_dir = Path(log_dir) if log_dir is not None else None
+        self.enabled = bool(enabled and self.log_dir is not None)
+        self.flush_secs = max(1, int(flush_secs))
+        self._writer: Any = None
+        self.active: bool = False
+
+    def __enter__(self) -> "TensorBoardRunLogger":
+        if not self.enabled or self.log_dir is None:
+            return self
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            self._writer = SummaryWriter(log_dir=str(self.log_dir), flush_secs=self.flush_secs)
+            self.active = True
+        except Exception as exc:
+            print(f"[TensorBoard] Disabled ({type(exc).__name__}: {exc})", flush=True)
+            self._writer = None
+            self.active = False
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: BaseException | None, exc_tb: Any) -> bool:
+        if self._writer is not None:
+            try:
+                self._writer.flush()
+                self._writer.close()
+            finally:
+                self._writer = None
+                self.active = False
+        return False
+
+    def log_metrics(self, metrics: dict[str, float], step: int | None = None, flush: bool = True) -> None:
+        if not self.active or self._writer is None:
+            return
+        wrote = False
+        for k, v in metrics.items():
+            if v is None:
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(fv):
+                self._writer.add_scalar(str(k), fv, global_step=step)
+                wrote = True
+        if wrote and flush:
+            self._writer.flush()
+
+    def log_text(self, tag: str, text: str, step: int = 0) -> None:
+        if not self.active or self._writer is None:
+            return
+        self._writer.add_text(str(tag), str(text), global_step=step)
+        self._writer.flush()
+
+    def log_image_file(self, tag: str, image_path: str | Path, step: int = 0) -> None:
+        if not self.active or self._writer is None:
+            return
+        p = Path(image_path)
+        if not p.exists():
+            return
+        try:
+            from PIL import Image
+
+            with Image.open(p) as im:
+                arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            self._writer.add_image(str(tag), arr, global_step=step, dataformats="HWC")
+            self._writer.flush()
+        except Exception:
+            pass
+
+    def log_hparams(self, hparams: dict[str, Any], metrics: dict[str, float]) -> None:
+        if not self.active or self._writer is None:
+            return
+        clean_hp: dict[str, Any] = {}
+        for k, v in _flatten_dict(hparams).items():
+            if isinstance(v, (bool, int, float, str)):
+                clean_hp[str(k)] = v
+            elif v is not None:
+                clean_hp[str(k)] = str(v)[:200]
+        clean_m = {f"hparam/{k}": float(v) for k, v in metrics.items() if v is not None and np.isfinite(float(v))}
+        if clean_m:
+            try:
+                self._writer.add_hparams(clean_hp, clean_m)
+                self._writer.flush()
+            except Exception:
+                pass
 
 
 class FileProgressLogger:

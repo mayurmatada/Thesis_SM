@@ -26,11 +26,49 @@ from thesis_sm.modeling.pixel_climatology import (
     load_pixel_climatology,
 )
 from thesis_sm.modeling.pixelz_lgbm import FORCING_CHANNELS, FORCING_LOG1P_SET
+from thesis_sm.modeling.runtime import get_available_ram_gb
 from thesis_sm.modeling.sensor_groups import (
     build_profile_table,
     encode_obs_profiles,
     normalize_spca_mode,
 )
+
+_SHARED_RAM_LOCK = threading.Lock()
+_SHARED_RAM_CACHE: dict[tuple[str, tuple[int, ...], str, int, int], np.ndarray] = {}
+
+
+def clear_shared_ram_cache() -> None:
+    """Release all process-level shared read-only RAM arrays."""
+    with _SHARED_RAM_LOCK:
+        _SHARED_RAM_CACHE.clear()
+    gc.collect()
+
+
+def load_ram_resident_memmap(
+    path: Path,
+    shape: tuple[int, ...],
+    dtype: Any = np.float16,
+    min_headroom_gb: float = 4.0,
+) -> np.ndarray | np.memmap:
+    """Load a read-only `.dat` array into process-shared RAM once, falling back to memmap if RAM is tight."""
+    resolved = path.resolve()
+    st = resolved.stat()
+    dt = np.dtype(dtype)
+    key = (str(resolved), tuple(int(s) for s in shape), dt.str, int(st.st_mtime_ns), int(st.st_size))
+    with _SHARED_RAM_LOCK:
+        cached = _SHARED_RAM_CACHE.get(key)
+        if cached is not None:
+            return cached
+        need_gb = float(st.st_size) / (1024.0 ** 3)
+        avail_gb = get_available_ram_gb()
+        if avail_gb - need_gb < float(min_headroom_gb):
+            return np.memmap(resolved, dtype=dt, mode="r", shape=shape)
+        mm = np.memmap(resolved, dtype=dt, mode="r", shape=shape)
+        arr = np.asarray(mm, dtype=dt).copy()
+        del mm
+        arr.flags.writeable = False
+        _SHARED_RAM_CACHE[key] = arr
+        return arr
 
 
 def _madvise_memmap_range(mm: np.memmap | None, d0: int, d1: int, advice: int) -> None:
@@ -996,6 +1034,12 @@ class PixelZTemporalDataset:
             self.frc_src_idx = [sp_pos[FORCING_CHANNELS[i]] for i in self.frc_spatial_idx]
             if shared_ram_source is not None and shared_ram_source.use_fp16_cache and shared_ram_source.raw_mm is not None:
                 raw_mm_obj: np.memmap | np.ndarray = shared_ram_source.raw_mm
+            elif self.ram_resident:
+                raw_mm_obj = load_ram_resident_memmap(
+                    fp16_dat,
+                    shape=(self.n_days, self.n_raw, h, w),
+                    dtype=np.float16,
+                )
             else:
                 raw_mm_obj = np.memmap(
                     fp16_dat,
@@ -1003,8 +1047,6 @@ class PixelZTemporalDataset:
                     mode="r",
                     shape=(self.n_days, self.n_raw, h, w),
                 )
-                if self.ram_resident:
-                    raw_mm_obj = np.asarray(raw_mm_obj, dtype=np.float16).copy()
             self.raw_mm: np.memmap | np.ndarray | None = raw_mm_obj
             self.dyn_mm = None
             self.lst_mm = None
@@ -1149,6 +1191,12 @@ class PixelZTemporalDataset:
                         break
             if reused_mm is not None:
                 sc_mm_obj: np.memmap | np.ndarray = reused_mm
+            elif self.ram_resident:
+                sc_mm_obj = load_ram_resident_memmap(
+                    sc_dir / dat_name,
+                    shape=(self.n_days, len(sc_all_names), h, w),
+                    dtype=np.float16,
+                )
             else:
                 sc_mm_obj = np.memmap(
                     sc_dir / dat_name,
@@ -1156,8 +1204,6 @@ class PixelZTemporalDataset:
                     mode="r",
                     shape=(self.n_days, len(sc_all_names), h, w),
                 )
-                if self.ram_resident:
-                    sc_mm_obj = np.asarray(sc_mm_obj, dtype=np.float16).copy()
 
             pz_map: dict[str, tuple[np.ndarray, np.ndarray]] = {}
             pz_path = sc_dir / "pixel_clim_stats.npz"
@@ -1930,6 +1976,8 @@ class PixelZTemporalDataset:
         capture_days_map: dict[int, int] | None = None,
         capture_buf: np.ndarray | None = None,
         target_mode: str = "all",
+        max_epochs_per_block: int | None = None,
+        async_batch_prep: bool = True,
     ) -> Iterator[tuple[int, Iterator[dict[str, torch.Tensor]]]]:
         """Yield `(epoch, batch_iterator)` buffering multiple epochs per sequential disk sweep under `max_ram_gb`."""
         t_mode = str(target_mode).strip().lower()
@@ -1950,11 +1998,13 @@ class PixelZTemporalDataset:
         elem_bytes = 2 if self.use_fp16_cache else 4
         bytes_per_epoch = max(1, n_est * self.n_raw * p * p * elem_bytes)
         k_block = max(1, min(len(ep_list), int((float(max_ram_gb) * (1024**3)) // bytes_per_epoch)))
+        if max_epochs_per_block is not None and int(max_epochs_per_block) >= 1:
+            k_block = max(1, min(k_block, int(max_epochs_per_block)))
         prefetch_trigger_rem = max(1, k_block // 2)
 
         use_pin = bool(pin_memory and torch.cuda.is_available())
         raw_dtype = torch.float16 if self.use_fp16_cache else torch.float32
-        n_slots = 3
+        n_slots = 4 if async_batch_prep else 3
         slots: list[dict[str, Any]] = []
         for _ in range(n_slots):
             raw_t = torch.empty((bs, 1, self.n_raw, p, p), dtype=raw_dtype, pin_memory=use_pin)
@@ -2054,6 +2104,81 @@ class PixelZTemporalDataset:
                     holder = [patches]
                     del patches
 
+                    def _fill_slot_batch(
+                        sl: dict[str, Any],
+                        _patches: np.ndarray,
+                        _t_arr: np.ndarray,
+                        _r0_arr: np.ndarray,
+                        _c0_arr: np.ndarray,
+                        b0: int,
+                        cur_b: int,
+                    ) -> dict[str, torch.Tensor]:
+                        if sl["event"] is not None:
+                            sl["event"].synchronize()
+                        sl["raw_np"][:cur_b, 0] = _patches[b0 : b0 + cur_b]
+                        sl["day_idx_np"][:cur_b] = _t_arr[b0 : b0 + cur_b]
+                        sl["r0_np"][:cur_b] = _r0_arr[b0 : b0 + cur_b]
+                        sl["c0_np"][:cur_b] = _c0_arr[b0 : b0 + cur_b]
+                        if need_all or need_bin:
+                            sl["y_all_np"][:cur_b].fill(0.0)
+                            sl["mask_all_np"][:cur_b].fill(False)
+                            sl["y_diel_np"][:cur_b].fill(0.0)
+                            sl["mask_diel_np"][:cur_b].fill(False)
+                            sl["y_mat_np"][:cur_b].fill(0.0)
+                            sl["mask_mat_np"][:cur_b].fill(False)
+                        if need_slots:
+                            sl["y_slots_np"][:cur_b].fill(0.0)
+                            sl["mask_slots_np"][:cur_b].fill(False)
+                            sl["prof_slots_np"][:cur_b].fill(0)
+                        for i in range(cur_b):
+                            ti = int(_t_arr[b0 + i])
+                            r0i = int(_r0_arr[b0 + i])
+                            c0i = int(_c0_arr[b0 + i])
+                            if need_all or need_bin:
+                                self._fill_day_targets_inplace(
+                                    ti,
+                                    r0i,
+                                    c0i,
+                                    p,
+                                    p,
+                                    sl["y_all_np"][i],
+                                    sl["mask_all_np"][i],
+                                    sl["y_diel_np"][i],
+                                    sl["mask_diel_np"][i],
+                                    sl["y_mat_np"][i],
+                                    sl["mask_mat_np"][i],
+                                )
+                            if need_slots:
+                                self._fill_day_slot_targets_inplace(
+                                    ti,
+                                    r0i,
+                                    c0i,
+                                    p,
+                                    p,
+                                    sl["y_slots_np"][i],
+                                    sl["mask_slots_np"][i],
+                                    sl["prof_slots_np"][i],
+                                )
+                        out_b: dict[str, torch.Tensor] = {
+                            "day_idx": sl["day_idx"][:cur_b],
+                            "r0": sl["r0"][:cur_b],
+                            "c0": sl["c0"][:cur_b],
+                            "raw_seq": sl["raw"][:cur_b],
+                        }
+                        if need_all:
+                            out_b["y_all"] = sl["y_all"][:cur_b]
+                            out_b["mask_all"] = sl["mask_all"][:cur_b]
+                        if need_bin:
+                            out_b["y_diel"] = sl["y_diel"][:cur_b]
+                            out_b["mask_diel"] = sl["mask_diel"][:cur_b]
+                            out_b["y_mat"] = sl["y_mat"][:cur_b]
+                            out_b["mask_mat"] = sl["mask_mat"][:cur_b]
+                        if need_slots:
+                            out_b["y_slots"] = sl["y_slots"][:cur_b]
+                            out_b["mask_slots"] = sl["mask_slots"][:cur_b]
+                            out_b["prof_slots"] = sl["prof_slots"][:cur_b]
+                        return out_b
+
                     def _ep_iter(
                         _holder: list[np.ndarray] = holder,
                         _t_arr: np.ndarray = t_arr,
@@ -2062,84 +2187,73 @@ class PixelZTemporalDataset:
                     ) -> Iterator[dict[str, torch.Tensor]]:
                         _patches = _holder[0]
                         n_total = len(_t_arr)
-                        slot_i = 0
+                        use_async = bool(async_batch_prep and (n_total // bs) >= 4)
+                        if not use_async:
+                            slot_i = 0
+                            try:
+                                for b0 in range(0, n_total, bs):
+                                    cur_b = min(bs, n_total - b0)
+                                    if drop_last and cur_b < bs:
+                                        continue
+                                    sl = slots[slot_i]
+                                    slot_i = (slot_i + 1) % n_slots
+                                    out_b = _fill_slot_batch(sl, _patches, _t_arr, _r0_arr, _c0_arr, b0, cur_b)
+                                    try:
+                                        yield out_b
+                                    finally:
+                                        if sl["event"] is not None:
+                                            sl["event"].record()
+                            finally:
+                                _holder.clear()
+                            return
+
+                        free_q: queue.Queue[int | None] = queue.Queue()
+                        for s_idx in range(n_slots):
+                            free_q.put(s_idx)
+                        ready_q: queue.Queue[tuple[int, dict[str, torch.Tensor]] | tuple[str, Any]] = queue.Queue()
+                        stop_evt = threading.Event()
+
+                        def _prep_worker() -> None:
+                            try:
+                                for b0 in range(0, n_total, bs):
+                                    if stop_evt.is_set():
+                                        break
+                                    cur_b = min(bs, n_total - b0)
+                                    if drop_last and cur_b < bs:
+                                        continue
+                                    slot_i_w = free_q.get()
+                                    if slot_i_w is None or stop_evt.is_set():
+                                        break
+                                    out_b_w = _fill_slot_batch(
+                                        slots[slot_i_w], _patches, _t_arr, _r0_arr, _c0_arr, b0, cur_b
+                                    )
+                                    ready_q.put((slot_i_w, out_b_w))
+                                ready_q.put(("__DONE__", None))
+                            except BaseException as exc:
+                                ready_q.put(("__ERR__", exc))
+
+                        worker = threading.Thread(target=_prep_worker, daemon=True)
+                        worker.start()
                         try:
-                            for b0 in range(0, n_total, bs):
-                                cur_b = min(bs, n_total - b0)
-                                if drop_last and cur_b < bs:
-                                    continue
-                                sl = slots[slot_i]
-                                slot_i = (slot_i + 1) % n_slots
-                                if sl["event"] is not None:
-                                    sl["event"].synchronize()
-                                sl["raw_np"][:cur_b, 0] = _patches[b0 : b0 + cur_b]
-                                sl["day_idx_np"][:cur_b] = _t_arr[b0 : b0 + cur_b]
-                                sl["r0_np"][:cur_b] = _r0_arr[b0 : b0 + cur_b]
-                                sl["c0_np"][:cur_b] = _c0_arr[b0 : b0 + cur_b]
-                                if need_all or need_bin:
-                                    sl["y_all_np"][:cur_b].fill(0.0)
-                                    sl["mask_all_np"][:cur_b].fill(False)
-                                    sl["y_diel_np"][:cur_b].fill(0.0)
-                                    sl["mask_diel_np"][:cur_b].fill(False)
-                                    sl["y_mat_np"][:cur_b].fill(0.0)
-                                    sl["mask_mat_np"][:cur_b].fill(False)
-                                if need_slots:
-                                    sl["y_slots_np"][:cur_b].fill(0.0)
-                                    sl["mask_slots_np"][:cur_b].fill(False)
-                                    sl["prof_slots_np"][:cur_b].fill(0)
-                                for i in range(cur_b):
-                                    ti = int(_t_arr[b0 + i])
-                                    r0i = int(_r0_arr[b0 + i])
-                                    c0i = int(_c0_arr[b0 + i])
-                                    if need_all or need_bin:
-                                        self._fill_day_targets_inplace(
-                                            ti,
-                                            r0i,
-                                            c0i,
-                                            p,
-                                            p,
-                                            sl["y_all_np"][i],
-                                            sl["mask_all_np"][i],
-                                            sl["y_diel_np"][i],
-                                            sl["mask_diel_np"][i],
-                                            sl["y_mat_np"][i],
-                                            sl["mask_mat_np"][i],
-                                        )
-                                    if need_slots:
-                                        self._fill_day_slot_targets_inplace(
-                                            ti,
-                                            r0i,
-                                            c0i,
-                                            p,
-                                            p,
-                                            sl["y_slots_np"][i],
-                                            sl["mask_slots_np"][i],
-                                            sl["prof_slots_np"][i],
-                                        )
+                            while True:
+                                item = ready_q.get()
+                                tag = item[0]
+                                if tag == "__DONE__":
+                                    break
+                                if tag == "__ERR__":
+                                    raise item[1]
+                                slot_i_c = int(tag)
+                                sl_c = slots[slot_i_c]
                                 try:
-                                    out_b: dict[str, torch.Tensor] = {
-                                        "day_idx": sl["day_idx"][:cur_b],
-                                        "r0": sl["r0"][:cur_b],
-                                        "c0": sl["c0"][:cur_b],
-                                        "raw_seq": sl["raw"][:cur_b],
-                                    }
-                                    if need_all:
-                                        out_b["y_all"] = sl["y_all"][:cur_b]
-                                        out_b["mask_all"] = sl["mask_all"][:cur_b]
-                                    if need_bin:
-                                        out_b["y_diel"] = sl["y_diel"][:cur_b]
-                                        out_b["mask_diel"] = sl["mask_diel"][:cur_b]
-                                        out_b["y_mat"] = sl["y_mat"][:cur_b]
-                                        out_b["mask_mat"] = sl["mask_mat"][:cur_b]
-                                    if need_slots:
-                                        out_b["y_slots"] = sl["y_slots"][:cur_b]
-                                        out_b["mask_slots"] = sl["mask_slots"][:cur_b]
-                                        out_b["prof_slots"] = sl["prof_slots"][:cur_b]
-                                    yield out_b
+                                    yield item[1]
                                 finally:
-                                    if sl["event"] is not None:
-                                        sl["event"].record()
+                                    if sl_c["event"] is not None:
+                                        sl_c["event"].record()
+                                    free_q.put(slot_i_c)
                         finally:
+                            stop_evt.set()
+                            free_q.put(None)
+                            worker.join(timeout=5.0)
                             _holder.clear()
 
                     yield ep_idx, _ep_iter()
