@@ -1,0 +1,172 @@
+# Colab L4 Pruned Dynamic-Only Sweep (Targets M4/M6 within_ubRMSE gain without between_std spatial bloat)
+#
+# Motivation from colab_mega_leaderboard.md:
+# - M4_no_fluxes cut within_ubRMSE to 0.05004 (-0.00192 vs M0_parity 0.05196),
+#   and M6_no_extra_statics was the best MegaSMNet overall (0.06723).
+# - Dropping MRMS (M5: 0.07027) or S1 SAR (M2: 0.06982) hurt, confirming both carry real signal.
+# - Extra statics, coarse SMAP/ERA5 fluxes, CDL, and wider [48,96]/[64,128] backbones inflated
+#   between_std from 0.04113 (M0) to 0.04454-0.05255.
+#
+# This queue drops extra_statics, SMAP/ERA5 fluxes, and CDL, and tests [32,64] + stronger
+# spatial/station regularization with the winning dynamic stack (MRMS + S1 SAR + optional SWIR optical).
+
+base_config: configs/exp00_v2_local_unet.yaml
+leaderboard_path: Outputs/Step4B/colab_pruned_leaderboard.md
+tensorboard_dir: Outputs/Step4B/tensorboard
+
+default_v2:
+  epochs: 40
+  warmup_epochs: 3
+
+champion_fold_ubrmse:
+  0: 0.07619
+  1: 0.05874
+  2: 0.06731
+  3: 0.06884
+  4: 0.06963
+
+experiments:
+  - id: P1_mega32_mrms_sar_swir
+    description: "Pruned MegaSMNet [32, 64]: MRMS + S1 SAR + SWIR optical only (no extra statics, fluxes, or CDL)"
+    v2:
+      arch: mega_sm_net
+      unet_channels: [32, 64]
+      spatial_dropout: 0.15
+      use_static_film: true
+      use_spca: true
+      spca_mode: sensor_family
+      extra_static_path: null
+      extra_static_channels: []
+      extra_sidecars:
+        - name: mrms_precip
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/mrms_precip
+          channels: [mrms_prcp_6h, mrms_prcp_24h, mrms_prcp_72h, mrms_valid_6h, mrms_valid_24h, mrms_valid_72h]
+          modality_group: mrms_precip
+          modality_dropout_prob: 0.15
+        - name: swir_only
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/swir_flux
+          channels: [optram_str, ndmi, nmdi, swir_valid]
+          pixel_z_channels: [optram_str, ndmi, nmdi]
+          modality_group: swir_flux
+          modality_dropout_prob: 0.20
+        - name: s1_sar
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/s1_sar
+          channels: [s1_vv_anom, s1_vh_anom, s1_vh_vv_rvi, s1_days_since, s1_valid_today]
+          modality_group: s1_sar
+          modality_dropout_prob: 0.20
+
+  - id: P2_mega32_mrms_sar
+    description: "Pruned MegaSMNet [32, 64]: MRMS + S1 SAR only (pure cloud-free dynamic stack)"
+    v2:
+      arch: mega_sm_net
+      unet_channels: [32, 64]
+      spatial_dropout: 0.15
+      use_static_film: true
+      use_spca: true
+      spca_mode: sensor_family
+      extra_static_path: null
+      extra_static_channels: []
+      extra_sidecars:
+        - name: mrms_precip
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/mrms_precip
+          channels: [mrms_prcp_6h, mrms_prcp_24h, mrms_prcp_72h, mrms_valid_6h, mrms_valid_24h, mrms_valid_72h]
+          modality_group: mrms_precip
+          modality_dropout_prob: 0.15
+        - name: s1_sar
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/s1_sar
+          channels: [s1_vv_anom, s1_vh_anom, s1_vh_vv_rvi, s1_days_since, s1_valid_today]
+          modality_group: s1_sar
+          modality_dropout_prob: 0.20
+
+  - id: P3_unet32_mrms_sar_swir
+    description: "Champion LocalResAttnUNet [32, 64] with MRMS + S1 SAR + SWIR optical directly concatenated"
+    v2:
+      arch: local_res_attn_unet
+      unet_channels: [32, 64]
+      spatial_dropout: 0.15
+      use_static_film: true
+      use_spca: true
+      spca_mode: sensor_family
+      extra_static_path: null
+      extra_static_channels: []
+      extra_sidecars:
+        - name: mrms_precip
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/mrms_precip
+          channels: [mrms_prcp_6h, mrms_prcp_24h, mrms_prcp_72h, mrms_valid_6h, mrms_valid_24h, mrms_valid_72h]
+          modality_group: mrms_precip
+          modality_dropout_prob: 0.15
+        - name: swir_only
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/swir_flux
+          channels: [optram_str, ndmi, nmdi, swir_valid]
+          pixel_z_channels: [optram_str, ndmi, nmdi]
+          modality_group: swir_flux
+          modality_dropout_prob: 0.20
+        - name: s1_sar
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/s1_sar
+          channels: [s1_vv_anom, s1_vh_anom, s1_vh_vv_rvi, s1_days_since, s1_valid_today]
+          modality_group: s1_sar
+          modality_dropout_prob: 0.20
+
+  - id: P4_mega32_mrms_sar_swir_reg
+    description: "Pruned MegaSMNet [32, 64] + stronger spatial/station regularization to suppress between_std"
+    v2:
+      arch: mega_sm_net
+      unet_channels: [32, 64]
+      spatial_dropout: 0.20
+      station_dropout_prob: 0.30
+      static_dropout: 0.40
+      weight_decay: 0.005
+      use_static_film: true
+      use_spca: true
+      spca_mode: sensor_family
+      extra_static_path: null
+      extra_static_channels: []
+      extra_sidecars:
+        - name: mrms_precip
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/mrms_precip
+          channels: [mrms_prcp_6h, mrms_prcp_24h, mrms_prcp_72h, mrms_valid_6h, mrms_valid_24h, mrms_valid_72h]
+          modality_group: mrms_precip
+          modality_dropout_prob: 0.15
+        - name: swir_only
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/swir_flux
+          channels: [optram_str, ndmi, nmdi, swir_valid]
+          pixel_z_channels: [optram_str, ndmi, nmdi]
+          modality_group: swir_flux
+          modality_dropout_prob: 0.20
+        - name: s1_sar
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/s1_sar
+          channels: [s1_vv_anom, s1_vh_anom, s1_vh_vv_rvi, s1_days_since, s1_valid_today]
+          modality_group: s1_sar
+          modality_dropout_prob: 0.20
+
+  - id: P5_mega48_mrms_sar_swir_reg
+    description: "Pruned MegaSMNet [48, 96] + stronger regularization (tests capacity once extra statics/fluxes are removed)"
+    v2:
+      arch: mega_sm_net
+      unet_channels: [48, 96]
+      spatial_dropout: 0.20
+      station_dropout_prob: 0.30
+      static_dropout: 0.40
+      weight_decay: 0.005
+      use_static_film: true
+      use_spca: true
+      spca_mode: sensor_family
+      extra_static_path: null
+      extra_static_channels: []
+      extra_sidecars:
+        - name: mrms_precip
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/mrms_precip
+          channels: [mrms_prcp_6h, mrms_prcp_24h, mrms_prcp_72h, mrms_valid_6h, mrms_valid_24h, mrms_valid_72h]
+          modality_group: mrms_precip
+          modality_dropout_prob: 0.15
+        - name: swir_only
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/swir_flux
+          channels: [optram_str, ndmi, nmdi, swir_valid]
+          pixel_z_channels: [optram_str, ndmi, nmdi]
+          modality_group: swir_flux
+          modality_dropout_prob: 0.20
+        - name: s1_sar
+          dir: Data/Oklahoma/Compiled/downscale/extra_features/s1_sar
+          channels: [s1_vv_anom, s1_vh_anom, s1_vh_vv_rvi, s1_days_since, s1_valid_today]
+          modality_group: s1_sar
+          modality_dropout_prob: 0.20
