@@ -13,3 +13,4 @@ drive_token.json
 credentials.json
 AGENTS.md
 .agents/
+tensorboard/*
