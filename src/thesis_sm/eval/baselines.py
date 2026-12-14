@@ -205,22 +205,50 @@ def load_enriched_ground_obs(compiled_dir: str | Path, downscale_dir: str | Path
     rows = df["row"].to_numpy(dtype=np.int64)
     cols = df["col"].to_numpy(dtype=np.int64)
 
-    dyn_mm = np.memmap(
-        cdir / "dynamic_base.dat",
-        dtype=np.float32,
-        mode="r",
-        shape=(n_days, len(dyn_names), h, w),
-    )
-    try:
-        smap_vals = np.asarray(dyn_mm[t_idx, sm_idx, rows, cols], dtype=np.float32)
-        if "prcp" in dyn_names and "daymet_prcp" not in df.columns:
-            df["daymet_prcp"] = np.asarray(dyn_mm[t_idx, dyn_names.index("prcp"), rows, cols], dtype=np.float32)
-        if "days_since_rain" in dyn_names and "days_since_rain" not in df.columns:
-            df["days_since_rain"] = np.asarray(
-                dyn_mm[t_idx, dyn_names.index("days_since_rain"), rows, cols], dtype=np.float32
-            )
-    finally:
-        del dyn_mm
+    fp16_dat = ddir / "v2_raw_fp16.dat"
+    fp16_meta_p = ddir / "v2_raw_fp16_meta.json"
+    if fp16_dat.exists() and fp16_meta_p.exists() and fp16_dat.stat().st_size > 0:
+        with fp16_meta_p.open("r", encoding="utf-8") as f:
+            fp16_meta = json.load(f)
+        sp_names = list(fp16_meta["spatial_channels"])
+        sp_offsets = [float(x) for x in fp16_meta.get("offsets", [0.0] * len(sp_names))]
+        fp16_mm = np.memmap(
+            fp16_dat,
+            dtype=np.float16,
+            mode="r",
+            shape=(n_days, len(sp_names), h, w),
+        )
+        try:
+            sm_i = sp_names.index("sm_surface")
+            smap_vals = np.asarray(fp16_mm[t_idx, sm_i, rows, cols], dtype=np.float32) + sp_offsets[sm_i]
+            if "prcp" in sp_names and "daymet_prcp" not in df.columns:
+                p_i = sp_names.index("prcp")
+                df["daymet_prcp"] = np.asarray(fp16_mm[t_idx, p_i, rows, cols], dtype=np.float32) + sp_offsets[p_i]
+            if "days_since_rain" in sp_names and "days_since_rain" not in df.columns:
+                dsr_i = sp_names.index("days_since_rain")
+                df["days_since_rain"] = np.asarray(fp16_mm[t_idx, dsr_i, rows, cols], dtype=np.float32) + sp_offsets[dsr_i]
+            if "lst_imputed_mask" in sp_names and "lst_imputed_mask" not in df.columns:
+                imp_i = sp_names.index("lst_imputed_mask")
+                df["lst_imputed_mask"] = np.asarray(fp16_mm[t_idx, imp_i, rows, cols], dtype=np.float32) + sp_offsets[imp_i]
+        finally:
+            del fp16_mm
+    else:
+        dyn_mm = np.memmap(
+            cdir / "dynamic_base.dat",
+            dtype=np.float32,
+            mode="r",
+            shape=(n_days, len(dyn_names), h, w),
+        )
+        try:
+            smap_vals = np.asarray(dyn_mm[t_idx, sm_idx, rows, cols], dtype=np.float32)
+            if "prcp" in dyn_names and "daymet_prcp" not in df.columns:
+                df["daymet_prcp"] = np.asarray(dyn_mm[t_idx, dyn_names.index("prcp"), rows, cols], dtype=np.float32)
+            if "days_since_rain" in dyn_names and "days_since_rain" not in df.columns:
+                df["days_since_rain"] = np.asarray(
+                    dyn_mm[t_idx, dyn_names.index("days_since_rain"), rows, cols], dtype=np.float32
+                )
+        finally:
+            del dyn_mm
 
     if not np.isfinite(smap_vals).all():
         n_bad = int((~np.isfinite(smap_vals)).sum())
