@@ -5,7 +5,10 @@ from __future__ import annotations
 import math
 import re
 import shlex
+import zipfile
 from collections import Counter
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -201,25 +204,98 @@ def compute_modal_cadence(path: Path) -> pd.Timedelta | None:
     return pd.Timedelta(seconds=int(modal_sec))
 
 
-def compile_ismn_to_parquet(
-    cfg: PipelineConfig,
+def extract_ismn_zips(raw_dir: Path) -> int:
+    """Safely unpack `.zip` archives under ``raw_dir`` with idempotent `.extracted` markers."""
+    if not raw_dir.exists():
+        return 0
+
+    extracted = 0
+    for zip_path in sorted(raw_dir.rglob("*.zip")):
+        marker = zip_path.with_name(f"{zip_path.name}.extracted")
+        if marker.exists():
+            continue
+
+        target_dir = zip_path.parent
+        target_root = target_dir.resolve()
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for member in zf.infolist():
+                member_path = (target_dir / member.filename).resolve()
+                if not member_path.is_relative_to(target_root):
+                    raise ValueError(f"Unsafe zip entry {member.filename!r} in {zip_path}")
+            zf.extractall(target_dir)
+
+        marker.write_text("ok\n", encoding="utf-8")
+        extracted += 1
+    return extracted
+
+
+def _matches_ismn_filter(
+    path: Path,
+    allowed_vars: set[str] | None,
+    max_depth_to_m: float | None,
+) -> bool:
+    """Pre-filter ISMN `.stm` files by variable code and probe depth before reading."""
+    if allowed_vars is None and max_depth_to_m is None:
+        return True
+
+    match = VARIABLE_PATTERN.search(path.name)
+    if match is None:
+        if allowed_vars is not None:
+            return False
+        return parse_ismn_header(path)["depth_to_m"] <= max_depth_to_m  # type: ignore[operator]
+
+    var_code = match.group(1)
+    depth_to = float(match.group(3))
+    if allowed_vars is not None and var_code not in allowed_vars:
+        return False
+    if max_depth_to_m is not None and depth_to > max_depth_to_m:
+        return False
+    return True
+
+
+def _summarize_and_cadence(path: Path) -> tuple[dict[str, Any], pd.Timedelta | None]:
+    """Compute file summary and modal cadence for a single `.stm` file."""
+    return summarize_stm_file(path), compute_modal_cadence(path)
+
+
+def compile_ismn_directory(
+    ismn_dir: Path,
+    out_path: Path,
+    *,
+    dataset_label: str = "Shared",
+    variables: Sequence[str] | None = ("sm", "ts"),
+    max_depth_to_m: float | None = 0.15,
+    workers: int = 4,
     overwrite: bool = False,
     chunk_size: int = 100_000,
 ) -> Path:
-    """Scan all `.stm` files under cfg.ismn_raw_dir and write ISMN_ground_data.parquet."""
-    out_path = cfg.ismn_parquet
+    """Scan `.stm` files under ``ismn_dir`` (optionally surface-filtered in parallel) and write ZSTD Parquet."""
     if not overwrite and out_path.exists() and out_path.stat().st_size > 0:
         print(f"[SKIP] {out_path} already exists.")
         return out_path
 
-    ismn_dir = cfg.ismn_raw_dir
-    stm_files = sorted(ismn_dir.rglob("*.stm")) if ismn_dir.exists() else []
-    if not stm_files:
+    all_stm_files = sorted(ismn_dir.rglob("*.stm")) if ismn_dir.exists() else []
+    if not all_stm_files:
         raise FileNotFoundError(f"No ISMN .stm files found under {ismn_dir}")
 
-    inventory_rows = [summarize_stm_file(p) for p in stm_files]
+    allowed_vars = {v.lower() for v in variables} if variables is not None else None
+    stm_files = [p for p in all_stm_files if _matches_ismn_filter(p, allowed_vars, max_depth_to_m)]
+    if not stm_files:
+        raise FileNotFoundError(
+            f"No matching ISMN .stm files found under {ismn_dir} "
+            f"(variables={variables}, max_depth_to_m={max_depth_to_m})"
+        )
+
+    max_workers = max(1, int(workers))
+    if max_workers == 1 or len(stm_files) == 1:
+        results = [_summarize_and_cadence(p) for p in stm_files]
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            results = list(pool.map(_summarize_and_cadence, stm_files))
+
+    inventory_rows = [r[0] for r in results]
     inventory = pd.DataFrame(inventory_rows)
-    cadence_by_path = {str(p): compute_modal_cadence(p) for p in stm_files}
+    cadence_by_path = {str(p): r[1] for p, r in zip(stm_files, results)}
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_name(out_path.name + ".tmp")
@@ -251,7 +327,7 @@ def compile_ismn_to_parquet(
             ("estimated_missing_records", pa.int32()),
         ],
         metadata={
-            b"dataset": f"{cfg.region.name} ISMN ground observations".encode("utf-8"),
+            b"dataset": f"{dataset_label} ISMN ground observations".encode("utf-8"),
             b"timezone": b"UTC",
         },
     )
@@ -362,3 +438,21 @@ def compile_ismn_to_parquet(
     tmp_path.replace(out_path)
     print(f"Saved {written_records:,} ISMN observations -> {out_path}")
     return out_path
+
+
+def compile_ismn_to_parquet(
+    cfg: PipelineConfig,
+    overwrite: bool = False,
+    chunk_size: int = 100_000,
+) -> Path:
+    """Scan all `.stm` files under cfg.ismn_raw_dir and write ISMN_ground_data.parquet."""
+    return compile_ismn_directory(
+        ismn_dir=cfg.ismn_raw_dir,
+        out_path=cfg.ismn_parquet,
+        dataset_label=cfg.region.name,
+        variables=None,
+        max_depth_to_m=None,
+        workers=1,
+        overwrite=overwrite,
+        chunk_size=chunk_size,
+    )

@@ -146,6 +146,29 @@ class TestPipelineConfigAndYaml(unittest.TestCase):
             self.assertEqual(GEEConfig(project_id=None).resolved_project_id(), "env-proj")
             self.assertEqual(GEEConfig(project_id="explicit-proj").resolved_project_id(), "explicit-proj")
 
+    def test_gee_phase3c_config_fields_and_validation(self) -> None:
+        default_gee = GEEConfig()
+        self.assertEqual(default_gee.polaris_scale_m, 30)
+        self.assertFalse(default_gee.jrc_pre_reduce)
+        self.assertEqual(default_gee.jrc_reduce_scale_m, 250)
+        self.assertEqual(default_gee.reuse_raw_dirs, [])
+
+        custom_gee = GEEConfig(
+            polaris_scale_m=90,
+            jrc_pre_reduce=True,
+            jrc_reduce_scale_m=500,
+            reuse_raw_dirs=[Path("Data/Oklahoma/Raw_Satellite")],
+        )
+        self.assertEqual(custom_gee.polaris_scale_m, 90)
+        self.assertTrue(custom_gee.jrc_pre_reduce)
+        self.assertEqual(custom_gee.jrc_reduce_scale_m, 500)
+        self.assertEqual(custom_gee.reuse_raw_dirs, [Path("Data/Oklahoma/Raw_Satellite")])
+
+        with self.assertRaises(ValidationError):
+            GEEConfig(polaris_scale_m=0)
+        with self.assertRaises(ValidationError):
+            GEEConfig(jrc_reduce_scale_m=-10)
+
     def test_path_properties_and_overrides(self) -> None:
         cfg = PipelineConfig.model_validate(
             {
@@ -248,6 +271,51 @@ class TestRegistry(unittest.TestCase):
             self.assertGreater(src.scale, 0)
             self.assertTrue(len(src.bands) > 0)
             self.assertTrue(len(src.output_vars) > 0)
+
+    def test_merged_all_sources_and_s1_float_registry(self) -> None:
+        self.assertEqual(BUILTIN_SOURCES["Sentinel1_SAR"].gee_collection, "COPERNICUS/S1_GRD_FLOAT")
+        for key in ("MODIS_MCD43A4_ALL", "SMAP_L4_ALL", "ERA5_Land_ALL"):
+            self.assertIn(key, BUILTIN_SOURCES)
+            self.assertTrue(BUILTIN_SOURCES[key].compile_into_base)
+
+        self.assertEqual(len(BUILTIN_SOURCES["MODIS_MCD43A4_ALL"].bands), 10)
+        self.assertEqual(len(BUILTIN_SOURCES["SMAP_L4_ALL"].bands), 8)
+        self.assertEqual(len(BUILTIN_SOURCES["ERA5_Land_ALL"].bands), 7)
+
+        cfg_all = self._base_cfg(enabled=["SMAP_L4_ALL", "ERA5_Land_ALL", "MODIS_MCD43A4_ALL"])
+        var_names = [s[2] for s in get_dynamic_compile_specs(cfg_all)]
+        self.assertEqual(
+            var_names,
+            [
+                "sm_surface",
+                "dSMAP_1d",
+                "NDVI",
+                "EVI",
+                "NDVI_smooth",
+                "EVI_smooth",
+                "skin_temperature",
+                "snow_cover",
+            ],
+        )
+
+    def test_ground_ismn_parquet_override(self) -> None:
+        default_cfg = PipelineConfig(
+            region=RegionConfig(name="TestReg", bbox=(-98.0, 36.0, -97.0, 37.0)),
+            time=TimeConfig(start_date="2020-01-01", end_date="2020-01-02"),
+        )
+        self.assertEqual(
+            default_cfg.ismn_parquet,
+            default_cfg.ground_dir / "ISMN_ground_data.parquet",
+        )
+
+        custom_path = Path("Data/Shared/Ground_SM/ISMN_ground_data.parquet")
+        override_cfg = PipelineConfig(
+            region=RegionConfig(name="TestReg", bbox=(-98.0, 36.0, -97.0, 37.0)),
+            time=TimeConfig(start_date="2020-01-01", end_date="2020-01-02"),
+            ground={"ismn_parquet": custom_path, "ismn_raw_dir": Path("Data/Shared/Ground_SM/ISMN")},
+        )
+        self.assertEqual(override_cfg.ismn_parquet, custom_path)
+        self.assertEqual(override_cfg.resolved_ismn_raw_dir(), Path("Data/Shared/Ground_SM/ISMN"))
 
 
 if __name__ == "__main__":

@@ -59,10 +59,14 @@ def index_geotiff_bands(
     if manifest_csv is not None and manifest_csv.exists() and manifest_csv.stat().st_size > 0:
         df = pd.read_csv(manifest_csv)
         name_to_idx = {name: i + 1 for i, name in enumerate(band_names)}
+        expected_set = set(expected_bands) if expected_bands else None
         rows = []
         for row_idx, row in df.iterrows():
+            band_name = str(row["band"])
             b_idx = name_to_idx.get(row["stacked_band_name"], row_idx + 1)
-            rows.append({"band_idx": int(b_idx), "date": str(row["date"]), "var": str(row["band"])})
+            if expected_set is not None and band_name not in expected_set:
+                continue
+            rows.append({"band_idx": int(b_idx), "date": str(row["date"]), "var": band_name})
         return pd.DataFrame(rows)
 
     sorted_bands = sorted(expected_bands, key=len, reverse=True)

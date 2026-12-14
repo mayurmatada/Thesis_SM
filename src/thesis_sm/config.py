@@ -227,6 +227,17 @@ class GEEConfig(BaseModel):
     drive_folder: str | None = None
     rclone_remote: str | None = None
     max_pixels: float = 1e13
+    polaris_scale_m: int = 30
+    jrc_pre_reduce: bool = False
+    jrc_reduce_scale_m: int = 250
+    reuse_raw_dirs: list[Path] = Field(default_factory=list)
+
+    @field_validator("polaris_scale_m", "jrc_reduce_scale_m")
+    @classmethod
+    def _validate_positive_scale(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError(f"GEE export scale must be > 0, got {v}")
+        return v
 
     def resolved_project_id(self) -> str | None:
         return self.project_id or os.environ.get("GEE_PROJECT_ID")
@@ -279,6 +290,7 @@ class GroundConfig(BaseModel):
     """ISMN ground observation rules and optional holdout sources."""
 
     ismn_raw_dir: Path | None = None
+    ismn_parquet: Path | None = None
     primary_networks: Literal["auto"] | list[str] = "auto"
     cosmos_networks: list[str] = Field(default_factory=lambda: ["COSMOS"])
     excluded_networks: list[str] = Field(default_factory=list)
@@ -379,7 +391,10 @@ class PipelineConfig(BaseModel):
 
     @property
     def ismn_parquet(self) -> Path:
-        return self.ground_dir / "ISMN_ground_data.parquet"
+        return self.ground.ismn_parquet or (self.ground_dir / "ISMN_ground_data.parquet")
+
+    def resolved_ismn_raw_dir(self) -> Path:
+        return self.ismn_raw_dir
 
     @property
     def total_ground_parquet(self) -> Path:

@@ -5,17 +5,21 @@ from __future__ import annotations
 import datetime as dt
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import polars as pl
 
+from thesis_sm.cli import build_parser
 from thesis_sm.config import ExtraGroundHoldoutConfig, PipelineConfig
 from thesis_sm.data.ground_compile import compile_total_ground
 from thesis_sm.data.ground_ismn import (
+    compile_ismn_directory,
     compile_ismn_to_parquet,
     compute_modal_cadence,
+    extract_ismn_zips,
     parse_ismn_header,
     summarize_stm_file,
 )
@@ -117,6 +121,100 @@ class TestGroundISMN(unittest.TestCase):
             self.assertEqual(df["gap_before"].tolist(), [False, False, False, True])
             self.assertEqual(df["estimated_missing_records"].tolist(), [0, 0, 0, 3])
             self.assertAlmostEqual(float(df["expected_interval_seconds"].iloc[0]), 3600.0)
+
+    def test_extract_ismn_zips_idempotent_and_zipslip_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_dir = Path(tmp) / "ISMN"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            zip_path = raw_dir / "txson_part.zip"
+            stm_rel = "TxSON/S1/TxSON_TxSON_S1_sm_0.05_0.05_Probe_2020.stm"
+            stm_body = "TxSON TxSON S1 30.30 -98.70 400.0 0.05 0.05 Probe\n2020/01/01 12:00 0.25 G M\n"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr(stm_rel, stm_body)
+
+            self.assertEqual(extract_ismn_zips(raw_dir), 1)
+            self.assertTrue((raw_dir / stm_rel).exists())
+            self.assertTrue((raw_dir / "txson_part.zip.extracted").exists())
+            # Second call is idempotent
+            self.assertEqual(extract_ismn_zips(raw_dir), 0)
+
+            # Unsafe path traversal archive must fail
+            evil_zip = raw_dir / "evil.zip"
+            with zipfile.ZipFile(evil_zip, "w") as zf:
+                zf.writestr("../escape.stm", "bad")
+            with self.assertRaises(ValueError):
+                extract_ismn_zips(raw_dir)
+
+    def test_compile_ismn_directory_surface_filter_and_backward_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = PipelineConfig.model_validate(
+                {
+                    "data_root": str(Path(tmp) / "Data"),
+                    "region": {"name": "SharedTest", "bbox": [-99.0, 30.0, -97.0, 37.0]},
+                    "time": {"start_date": "2020-01-01", "end_date": "2020-01-02"},
+                }
+            )
+            raw_dir = cfg.ismn_raw_dir
+            (raw_dir / "TxSON" / "S1").mkdir(parents=True, exist_ok=True)
+            files = {
+                "TxSON_TxSON_S1_sm_0.05_0.05_Probe_2020.stm": "TxSON TxSON S1 30.3 -98.7 400.0 0.05 0.05 Probe\n2020/01/01 12:00 0.20 G M\n",
+                "TxSON_TxSON_S1_ts_0.05_0.10_Probe_2020.stm": "TxSON TxSON S1 30.3 -98.7 400.0 0.05 0.10 Probe\n2020/01/01 12:00 18.5 G M\n",
+                "TxSON_TxSON_S1_sm_0.50_0.50_Probe_2020.stm": "TxSON TxSON S1 30.3 -98.7 400.0 0.50 0.50 Probe\n2020/01/01 12:00 0.35 G M\n",
+                "TxSON_TxSON_S1_p_0.00_0.00_Gauge_2020.stm": "TxSON TxSON S1 30.3 -98.7 400.0 0.00 0.00 Gauge\n2020/01/01 12:00 0.00 G M\n",
+            }
+            for name, content in files.items():
+                (raw_dir / "TxSON" / "S1" / name).write_text(content, encoding="utf-8")
+
+            surface_out = Path(tmp) / "shared_surface.parquet"
+            compile_ismn_directory(
+                raw_dir,
+                surface_out,
+                dataset_label="Shared",
+                variables=("sm", "ts"),
+                max_depth_to_m=0.15,
+                workers=2,
+                overwrite=True,
+            )
+            df_surf = pd.read_parquet(surface_out)
+            self.assertEqual(len(df_surf), 2)
+            self.assertEqual(set(df_surf["variable_code"].tolist()), {"sm", "ts"})
+            self.assertTrue((df_surf["depth_to_m"] <= 0.15).all())
+
+            # Backward compatibility: compile_ismn_to_parquet keeps all variables & depths
+            full_out = compile_ismn_to_parquet(cfg, overwrite=True)
+            df_full = pd.read_parquet(full_out)
+            self.assertEqual(len(df_full), 4)
+            self.assertEqual(set(df_full["variable_code"].tolist()), {"sm", "ts", "p"})
+
+            # CLI standalone mode (--raw-dir --out --surface-only --extract-zips)
+            cli_raw = Path(tmp) / "CLI_ISMN"
+            cli_raw.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(cli_raw / "bundle.zip", "w") as zf:
+                for name, content in files.items():
+                    zf.writestr(f"TxSON/S1/{name}", content)
+            cli_out = Path(tmp) / "cli_out.parquet"
+            parser = build_parser()
+            args = parser.parse_args(
+                [
+                    "compile-ismn",
+                    "--raw-dir",
+                    str(cli_raw),
+                    "--out",
+                    str(cli_out),
+                    "--surface-only",
+                    "--extract-zips",
+                    "--workers",
+                    "2",
+                ]
+            )
+            args.func(args)
+            df_cli = pd.read_parquet(cli_out)
+            self.assertEqual(len(df_cli), 2)
+            self.assertEqual(set(df_cli["variable_code"].tolist()), {"sm", "ts"})
+
+            bad_args = parser.parse_args(["compile-ismn"])
+            with self.assertRaises(ValueError):
+                bad_args.func(bad_args)
 
 
 class TestGroundMesonet(unittest.TestCase):
