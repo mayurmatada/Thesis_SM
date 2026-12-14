@@ -209,6 +209,107 @@ class TestGeeExport(unittest.TestCase):
             manifest_text = legacy_manifest.read_text(encoding="utf-8")
             self.assertIn("BRDF_Albedo_Band_Mandatory_Quality_Band1", manifest_text)
 
+    def test_extra_builders_preserve_projection_and_high_max_pixels(self) -> None:
+        reduce_calls: list[dict[str, object]] = []
+        image_ctor_args: list[object] = []
+
+        class _TrackingImage:
+            def select(self, *args):
+                return self
+
+            def eq(self, *args):
+                return self
+
+            def remap(self, *args):
+                return self
+
+            def rename(self, *args):
+                return self
+
+            def multiply(self, *args):
+                return self
+
+            def exp(self):
+                return self
+
+            def max(self, *args):
+                return self
+
+            def log10(self):
+                return self
+
+            def toFloat(self):
+                return self
+
+            def clip(self, roi):
+                return self
+
+            def copyProperties(self, *args):
+                return self
+
+            def reduceResolution(self, **kwargs):
+                reduce_calls.append(kwargs)
+                return self
+
+        class _TrackingCollection(_FakeEECollection):
+            def first(self):
+                return _TrackingImage()
+
+            def map(self, fn):
+                fn(_TrackingImage())
+                return self
+
+            def merge(self, other):
+                return self
+
+            def toBands(self):
+                return _TrackingImage()
+
+        class _ImageAPI:
+            def __call__(self, arg):
+                image_ctor_args.append(arg)
+                return _TrackingImage()
+
+            @staticmethod
+            def cat(bands):
+                return _TrackingImage()
+
+        ts_20240601 = int(pd.Timestamp("2024-06-01", tz="UTC").value // 10**6)
+        fake_ee = SimpleNamespace(
+            Geometry=SimpleNamespace(Rectangle=lambda b: b),
+            ImageCollection=lambda name: _TrackingCollection(["img1"], [ts_20240601]),
+            Image=_ImageAPI(),
+            Reducer=SimpleNamespace(mean=lambda: "mean", mode=lambda: "mode"),
+            Filter=SimpleNamespace(
+                eq=lambda k, v: (k, v),
+                listContains=lambda k, v: (k, v),
+                calendarRange=lambda a, b, u: (a, b, u),
+                stringContains=lambda k, v: (k, v),
+            ),
+            batch=SimpleNamespace(
+                Task=SimpleNamespace(list=lambda: []),
+                Export=SimpleNamespace(image=SimpleNamespace(toDrive=lambda **kw: MagicMock())),
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(
+                Path(tmp),
+                start="2024-06-01",
+                end="2024-06-05",
+                enabled=["NLCD", "USDA_CDL", "Sentinel1_SAR"],
+            )
+            with patch("thesis_sm.data.gee_export.init_gee", return_value=fake_ee), redirect_stdout(io.StringIO()):
+                planned = export_all(cfg, dry_run=False)
+
+        self.assertEqual([p["status"] for p in planned], ["submitted", "submitted", "submitted"])
+        self.assertIn("USGS/NLCD_RELEASES/2021_REL/NLCD/2021", image_ctor_args)
+        self.assertNotIn(10, image_ctor_args)
+        self.assertGreaterEqual(len(reduce_calls), 4)
+        for call in reduce_calls:
+            self.assertEqual(call.get("maxPixels"), 16384)
+            self.assertTrue(call.get("bestEffort"))
+
     def test_save_collection_manifest_skips_when_existing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             csv_path = Path(tmp) / "m.csv"
@@ -227,10 +328,14 @@ class TestCLI(unittest.TestCase):
     def test_parser_subcommands_and_flags(self) -> None:
         parser = build_parser()
 
-        args_exp = parser.parse_args(["export-gee", "--config", "c.yaml", "--dry-run", "--datasets", "SMAP_L4", "POLARIS"])
+        args_exp = parser.parse_args(["export-gee", "--config", "c.yaml", "--dry-run", "--reauth", "--datasets", "SMAP_L4", "POLARIS"])
         self.assertEqual(args_exp.command, "export-gee")
         self.assertTrue(args_exp.dry_run)
+        self.assertTrue(args_exp.reauth)
         self.assertEqual(args_exp.datasets, ["SMAP_L4", "POLARIS"])
+
+        args_st = parser.parse_args(["status-gee", "--config", "c.yaml", "--reauth"])
+        self.assertTrue(args_st.reauth)
 
         args_ver = parser.parse_args(["verify", "--config", "c.yaml", "--check-4b"])
         self.assertEqual(args_ver.command, "verify")

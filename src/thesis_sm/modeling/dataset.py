@@ -830,6 +830,7 @@ class PixelZTemporalDataset:
         allowed_time_indices: Sequence[int] | None = None,
         scalers_path: str | Path | None = None,
         pixel_clim_path: str | Path | None = None,
+        shared_ram_source: "PixelZTemporalDataset | None" = None,
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -903,6 +904,29 @@ class PixelZTemporalDataset:
             static_norm[out_i] = np.where(self.valid_land_mask & np.isfinite(normed), normed, 0.0).astype(np.float32)
 
         self.static_norm = static_norm
+        if extra_static_path is not None and extra_static_channels:
+            est_p = Path(extra_static_path)
+            if est_p.is_dir():
+                est_p = est_p / "static_hydro_subsurface.npy"
+            est_arr = np.load(est_p).astype(np.float32)
+            est_meta = json.loads((est_p.parent / "meta.json").read_text(encoding="utf-8"))
+            est_scalers = json.loads((est_p.parent / "scalers.json").read_text(encoding="utf-8"))[fold_key]
+            if tuple(est_arr.shape[1:]) != (h, w):
+                raise ValueError(
+                    f"Extra static shape mismatch: got {est_arr.shape[1:]}, expected {(h, w)}"
+                )
+            est_names = list(est_meta["channel_names"])
+            extra_static_norm = np.zeros((len(extra_static_channels), h, w), dtype=np.float32)
+            for out_ei, cname_e in enumerate(extra_static_channels):
+                c_idx_e = est_names.index(str(cname_e))
+                sc_e = est_scalers[str(cname_e)]
+                normed_e = (est_arr[c_idx_e] - float(sc_e["mean"])) / max(1e-6, float(sc_e["std"]))
+                extra_static_norm[out_ei] = np.where(
+                    self.valid_land_mask & np.isfinite(normed_e), normed_e, 0.0
+                ).astype(np.float32)
+            self.static_norm = np.concatenate([self.static_norm, extra_static_norm], axis=0)
+            self.static_channels = list(self.static_channels) + [str(c) for c in extra_static_channels]
+        self.n_static_channels = int(self.static_norm.shape[0])
 
         clim_file = Path(pixel_clim_path) if pixel_clim_path is not None else default_pixel_clim_path(self.downscale_dir)
         clim = load_pixel_climatology(clim_file)
@@ -970,14 +994,17 @@ class PixelZTemporalDataset:
             self.z_src_idx = [sp_pos[c] for c in PIXEL_Z_CHANNELS]
             self.frc_spatial_idx = [i for i, c in enumerate(FORCING_CHANNELS) if c not in ("sin_doy", "cos_doy")]
             self.frc_src_idx = [sp_pos[FORCING_CHANNELS[i]] for i in self.frc_spatial_idx]
-            raw_mm_obj: np.memmap | np.ndarray = np.memmap(
-                fp16_dat,
-                dtype=np.float16,
-                mode="r",
-                shape=(self.n_days, self.n_raw, h, w),
-            )
-            if self.ram_resident:
-                raw_mm_obj = np.asarray(raw_mm_obj, dtype=np.float16).copy()
+            if shared_ram_source is not None and shared_ram_source.use_fp16_cache and shared_ram_source.raw_mm is not None:
+                raw_mm_obj: np.memmap | np.ndarray = shared_ram_source.raw_mm
+            else:
+                raw_mm_obj = np.memmap(
+                    fp16_dat,
+                    dtype=np.float16,
+                    mode="r",
+                    shape=(self.n_days, self.n_raw, h, w),
+                )
+                if self.ram_resident:
+                    raw_mm_obj = np.asarray(raw_mm_obj, dtype=np.float16).copy()
             self.raw_mm: np.memmap | np.ndarray | None = raw_mm_obj
             self.dyn_mm = None
             self.lst_mm = None
@@ -1113,14 +1140,24 @@ class PixelZTemporalDataset:
                 if sc_sel_idx and sc_sel_idx == list(range(sc_sel_idx[0], sc_sel_idx[0] + len(sc_sel_idx)))
                 else None
             )
-            sc_mm_obj: np.memmap | np.ndarray = np.memmap(
-                sc_dir / dat_name,
-                dtype=np.float16,
-                mode="r",
-                shape=(self.n_days, len(sc_all_names), h, w),
-            )
-            if self.ram_resident:
-                sc_mm_obj = np.asarray(sc_mm_obj, dtype=np.float16).copy()
+            src_key = (str(sc_dir.resolve()), dat_name)
+            reused_mm: np.memmap | np.ndarray | None = None
+            if shared_ram_source is not None:
+                for prev_e in getattr(shared_ram_source, "sidecar_entries", []):
+                    if prev_e.get("source_key") == src_key:
+                        reused_mm = prev_e["mm"]
+                        break
+            if reused_mm is not None:
+                sc_mm_obj: np.memmap | np.ndarray = reused_mm
+            else:
+                sc_mm_obj = np.memmap(
+                    sc_dir / dat_name,
+                    dtype=np.float16,
+                    mode="r",
+                    shape=(self.n_days, len(sc_all_names), h, w),
+                )
+                if self.ram_resident:
+                    sc_mm_obj = np.asarray(sc_mm_obj, dtype=np.float16).copy()
 
             pz_map: dict[str, tuple[np.ndarray, np.ndarray]] = {}
             pz_path = sc_dir / "pixel_clim_stats.npz"
@@ -1143,6 +1180,7 @@ class PixelZTemporalDataset:
             self.sidecar_entries.append(
                 {
                     "mm": sc_mm_obj,
+                    "source_key": src_key,
                     "sel_idx": sc_sel_idx,
                     "slice": sc_slice,
                     "raw_start": raw_start,

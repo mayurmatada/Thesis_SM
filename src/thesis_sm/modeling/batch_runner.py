@@ -48,8 +48,11 @@ def _apply_experiment_overrides(base_cfg: ExperimentConfig, exp_spec: dict[str, 
     cfg.data.checkpoints_dir = ckpt_root / exp_id
 
     v2_ov = exp_spec.get("v2", {}) or {}
+    gate_path_val = v2_ov.get("extra_static_gate_path")
     for k, v in v2_ov.items():
-        if k == "extra_sidecars":
+        if k == "extra_static_gate_path":
+            continue
+        elif k == "extra_sidecars":
             cfg.v2.extra_sidecars = tuple(
                 sc if isinstance(sc, ExtraSidecarConfig) else ExtraSidecarConfig(**sc)
                 for sc in v
@@ -62,6 +65,22 @@ def _apply_experiment_overrides(base_cfg: ExperimentConfig, exp_spec: dict[str, 
             cfg.v2.unet_channels = tuple(int(c) for c in v)
         elif hasattr(cfg.v2, k):
             setattr(cfg.v2, k, v)
+
+    if cfg.v2.extra_static_path is not None and (not cfg.v2.extra_static_channels) and gate_path_val:
+        est_p = Path(cfg.v2.extra_static_path)
+        gate_candidates = [Path(gate_path_val), est_p.parent / "static_gate.json"]
+        loaded_ch: tuple[str, ...] = ()
+        if est_p.exists():
+            for gp in gate_candidates:
+                if gp.exists():
+                    g_data = json.loads(gp.read_text(encoding="utf-8"))
+                    loaded_ch = tuple(str(c) for c in g_data.get("passing_channels", []))
+                    break
+        if loaded_ch and est_p.exists():
+            cfg.v2.extra_static_channels = loaded_ch
+        else:
+            cfg.v2.extra_static_path = None
+            cfg.v2.extra_static_channels = ()
 
     rt_ov = exp_spec.get("runtime", {}) or {}
     for k, v in rt_ov.items():

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -11,13 +13,279 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
+import pandas as pd
 import rasterio
 from rasterio.warp import Resampling
 
 from thesis_sm.config import PipelineConfig
 from thesis_sm.grid import MODIS_GEOREF_TAG, MasterGrid
-from thesis_sm.io_utils import find_raw_tifs
+from thesis_sm.io_utils import DATE_RE, find_raw_tifs, index_geotiff_bands
 from thesis_sm.modeling.runtime import FileProgressLogger
+
+try:
+    from numba import njit, prange
+
+    _HAS_NUMBA = True
+except ImportError:  # pragma: no cover
+    _HAS_NUMBA = False
+
+
+def _gdal_env(num_threads: int | str = "ALL_CPUS") -> rasterio.Env:
+    """Return a rasterio GDAL environment configured for multi-threaded LZW/warp I/O."""
+    return rasterio.Env(GDAL_NUM_THREADS=str(num_threads), GDAL_CACHEMAX=256)
+
+
+def _alloc_nan_memmap(path: Path, shape: tuple[int, ...], dtype: Any = np.float16, chunk_t: int = 256) -> np.memmap:
+    """Allocate a writable memmap initialized to NaN in bounded time chunks (low RAM)."""
+    mm = np.memmap(path, dtype=dtype, mode="w+", shape=shape)
+    if len(shape) >= 1 and shape[0] > 0:
+        for t0 in range(0, shape[0], chunk_t):
+            mm[t0 : min(t0 + chunk_t, shape[0])] = np.nan
+    return mm
+
+
+def _read_bands_once(src: rasterio.DatasetReader, band_indices: Sequence[int]) -> tuple[np.ndarray, dict[int, int]]:
+    """Read unique 1-based band indices in a single sorted GDAL pass (avoids pixel-interleave re-decompression)."""
+    uniq = sorted({int(b) for b in band_indices})
+    if not uniq:
+        return np.empty((0, src.height, src.width), dtype=np.float32), {}
+    if len(uniq) == src.count and uniq[0] == 1 and uniq[-1] == src.count:
+        raw = src.read()
+        pos = {b: b - 1 for b in uniq}
+    else:
+        raw = src.read(uniq)
+        pos = {b: i for i, b in enumerate(uniq)}
+    return raw, pos
+
+
+if _HAS_NUMBA:
+
+    @njit(parallel=True, nogil=True, cache=True)
+    def _accum_fold_stats_4d_numba(
+        blk: np.ndarray,
+        fold_map: np.ndarray,
+        is_log1p: np.ndarray,
+        is_identity: np.ndarray,
+        n_buckets: int,
+        cnt: np.ndarray,
+        mean: np.ndarray,
+        m2: np.ndarray,
+    ) -> None:
+        t_len, n_c, h, w = blk.shape
+        for c in prange(n_c):
+            if is_identity[c]:
+                continue
+            do_log = is_log1p[c]
+            for t in range(t_len):
+                for r in range(h):
+                    for col in range(w):
+                        bkt = fold_map[r, col]
+                        if bkt < 0 or bkt >= n_buckets:
+                            continue
+                        v = float(blk[t, c, r, col])
+                        if not math.isfinite(v):
+                            continue
+                        if do_log:
+                            v = math.log1p(v if v > 0.0 else 0.0)
+                        n_new = cnt[bkt, c] + 1
+                        delta = v - mean[bkt, c]
+                        mean_new = mean[bkt, c] + delta / n_new
+                        delta2 = v - mean_new
+                        cnt[bkt, c] = n_new
+                        mean[bkt, c] = mean_new
+                        m2[bkt, c] += delta * delta2
+
+    @njit(parallel=True, nogil=True, cache=True)
+    def _accum_pixel_clim_4d_numba(
+        blk: np.ndarray,
+        c_sel: np.ndarray,
+        valid_land: np.ndarray,
+        cnt: np.ndarray,
+        mean: np.ndarray,
+        m2: np.ndarray,
+    ) -> None:
+        t_len, _, h, w = blk.shape
+        n_out = c_sel.shape[0]
+        for out_i in prange(n_out):
+            src_c = c_sel[out_i]
+            for r in range(h):
+                for col in range(w):
+                    if not valid_land[r, col]:
+                        continue
+                    n_cur = cnt[out_i, r, col]
+                    m_cur = mean[out_i, r, col]
+                    m2_cur = m2[out_i, r, col]
+                    for t in range(t_len):
+                        v = float(blk[t, src_c, r, col])
+                        if math.isfinite(v):
+                            n_cur += 1
+                            delta = v - m_cur
+                            m_cur += delta / n_cur
+                            m2_cur += delta * (v - m_cur)
+                    cnt[out_i, r, col] = n_cur
+                    mean[out_i, r, col] = m_cur
+                    m2[out_i, r, col] = m2_cur
+
+    @njit(parallel=True, nogil=True, cache=True)
+    def _s1_orbit_means_numba(
+        vv_asc: np.ndarray,
+        vh_asc: np.ndarray,
+        vv_desc: np.ndarray,
+        vh_desc: np.ndarray,
+        valid_land: np.ndarray,
+        mu_out: np.ndarray,
+    ) -> None:
+        t_len, h, w = vv_asc.shape
+        hw = h * w
+        for idx in prange(hw):
+            r = idx // w
+            c = idx % w
+            if not valid_land[r, c]:
+                mu_out[0, r, c] = 0.0
+                mu_out[1, r, c] = 0.0
+                mu_out[2, r, c] = 0.0
+                mu_out[3, r, c] = 0.0
+                continue
+            s0 = 0.0
+            n0 = 0
+            s1 = 0.0
+            n1 = 0
+            s2 = 0.0
+            n2 = 0
+            s3 = 0.0
+            n3 = 0
+            for t in range(t_len):
+                v = float(vv_asc[t, r, c])
+                if math.isfinite(v):
+                    s0 += v
+                    n0 += 1
+                v = float(vh_asc[t, r, c])
+                if math.isfinite(v):
+                    s1 += v
+                    n1 += 1
+                v = float(vv_desc[t, r, c])
+                if math.isfinite(v):
+                    s2 += v
+                    n2 += 1
+                v = float(vh_desc[t, r, c])
+                if math.isfinite(v):
+                    s3 += v
+                    n3 += 1
+            mu_out[0, r, c] = s0 / n0 if n0 > 0 else 0.0
+            mu_out[1, r, c] = s1 / n1 if n1 > 0 else 0.0
+            mu_out[2, r, c] = s2 / n2 if n2 > 0 else 0.0
+            mu_out[3, r, c] = s3 / n3 if n3 > 0 else 0.0
+
+    @njit(parallel=True, nogil=True, cache=True)
+    def _s1_locf_chunk_numba(
+        vv_asc: np.ndarray,
+        vh_asc: np.ndarray,
+        vv_desc: np.ndarray,
+        vh_desc: np.ndarray,
+        valid_land: np.ndarray,
+        mu: np.ndarray,
+        last_vv: np.ndarray,
+        last_vh: np.ndarray,
+        last_rvi: np.ndarray,
+        seen: np.ndarray,
+        days_since: np.ndarray,
+        max_days_since: float,
+        out_f32: np.ndarray,
+    ) -> None:
+        t_len, h, w = vv_asc.shape
+        hw = h * w
+        nan32 = np.float32(np.nan)
+        for idx in prange(hw):
+            r = idx // w
+            c = idx % w
+            if not valid_land[r, c]:
+                for t in range(t_len):
+                    out_f32[t, 0, r, c] = nan32
+                    out_f32[t, 1, r, c] = nan32
+                    out_f32[t, 2, r, c] = nan32
+                    out_f32[t, 3, r, c] = nan32
+                    out_f32[t, 4, r, c] = nan32
+                continue
+
+            mu_vva = mu[0, r, c]
+            mu_vha = mu[1, r, c]
+            mu_vvd = mu[2, r, c]
+            mu_vhd = mu[3, r, c]
+            l_vv = last_vv[r, c]
+            l_vh = last_vh[r, c]
+            l_rvi = last_rvi[r, c]
+            s_flag = seen[r, c]
+            ds = days_since[r, c]
+
+            for t in range(t_len):
+                vva = float(vv_asc[t, r, c])
+                vha = float(vh_asc[t, r, c])
+                vvd = float(vv_desc[t, r, c])
+                vhd = float(vh_desc[t, r, c])
+
+                vv_sum = 0.0
+                vv_cnt = 0
+                vv_raw_sum = 0.0
+                if math.isfinite(vva):
+                    vv_sum += vva - mu_vva
+                    vv_raw_sum += vva
+                    vv_cnt += 1
+                if math.isfinite(vvd):
+                    vv_sum += vvd - mu_vvd
+                    vv_raw_sum += vvd
+                    vv_cnt += 1
+
+                vh_sum = 0.0
+                vh_cnt = 0
+                vh_raw_sum = 0.0
+                if math.isfinite(vha):
+                    vh_sum += vha - mu_vha
+                    vh_raw_sum += vha
+                    vh_cnt += 1
+                if math.isfinite(vhd):
+                    vh_sum += vhd - mu_vhd
+                    vh_raw_sum += vhd
+                    vh_cnt += 1
+
+                obs_today = (vv_cnt > 0) and (vh_cnt > 0)
+                if s_flag:
+                    ds = min(ds + 1.0, max_days_since)
+                else:
+                    ds = max_days_since
+
+                if obs_today:
+                    l_vv = vv_sum / vv_cnt
+                    l_vh = vh_sum / vh_cnt
+                    vv_r = vv_raw_sum / vv_cnt
+                    vh_r = vh_raw_sum / vh_cnt
+                    vv_c = min(max(vv_r, -40.0), 10.0)
+                    vh_c = min(max(vh_r, -40.0), 10.0)
+                    vv_lin = 10.0 ** (vv_c / 10.0)
+                    vh_lin = 10.0 ** (vh_c / 10.0)
+                    denom = vv_lin + vh_lin
+                    if denom < 1e-6:
+                        denom = 1e-6
+                    l_rvi = 4.0 * vh_lin / denom
+                    ds = 0.0
+                    s_flag = True
+
+                if s_flag:
+                    out_f32[t, 0, r, c] = np.float32(l_vv)
+                    out_f32[t, 1, r, c] = np.float32(l_vh)
+                    out_f32[t, 2, r, c] = np.float32(l_rvi)
+                else:
+                    out_f32[t, 0, r, c] = nan32
+                    out_f32[t, 1, r, c] = nan32
+                    out_f32[t, 2, r, c] = nan32
+                ds_c = min(max(ds, 0.0), max_days_since)
+                out_f32[t, 3, r, c] = np.float32(ds_c)
+                out_f32[t, 4, r, c] = np.float32(1.0 if obs_today else 0.0)
+
+            last_vv[r, c] = l_vv
+            last_vh[r, c] = l_vh
+            last_rvi[r, c] = l_rvi
+            seen[r, c] = s_flag
+            days_since[r, c] = ds
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -84,10 +352,19 @@ G3_PIXEL_Z_CHANNELS: tuple[str, ...] = (
     "era5_et",
 )
 
+G3_IDENTITY_CHANNELS: tuple[str, ...] = (
+    "swir_valid",
+)
+
 G4_CHANNELS: tuple[str, ...] = (
     "s1_vv_anom",
     "s1_vh_anom",
     "s1_vh_vv_rvi",
+    "s1_days_since",
+    "s1_valid_today",
+)
+
+G4_IDENTITY_CHANNELS: tuple[str, ...] = (
     "s1_days_since",
     "s1_valid_today",
 )
@@ -98,21 +375,20 @@ def extra_sidecar_root(downscale_dir: str | Path) -> Path:
     return Path(downscale_dir) / "extra_features"
 
 
-def _load_grid_and_masks(compiled_dir: Path) -> tuple[MasterGrid, np.ndarray, np.ndarray]:
+def _date_index(cfg: PipelineConfig) -> list[str]:
+    """Return daily ISO date strings for `[cfg.time.start_date, cfg.time.end_date]`."""
+    return pd.date_range(cfg.time.start_date, cfg.time.end_date, freq="D").strftime("%Y-%m-%d").tolist()
+
+
+def _load_grid_and_masks(compiled_dir: Path, cfg: PipelineConfig | None = None) -> tuple[MasterGrid, np.ndarray, np.ndarray]:
     """Load MasterGrid, valid land mask `(H, W)`, and spatial folds `(H, W)`."""
     folds = np.load(compiled_dir / "spatial_folds.npy")
     static = np.load(compiled_dir / "static_1km.npy")
     valid_land = np.isfinite(static[0]) & (folds >= 0)
-    meta_path = compiled_dir / "meta.json"
-    if meta_path.exists():
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        grid = MasterGrid(
-            crs=str(meta["crs"]),
-            transform=rasterio.Affine(*meta["transform"][:6]),
-            shape=(int(meta["grid_shape"][0]), int(meta["grid_shape"][1])),
-        )
+    if cfg is not None:
+        grid = MasterGrid.from_config(cfg)
     else:
-        grid = MasterGrid.from_config_defaults(shape=folds.shape)
+        raise ValueError("cfg is required to construct MasterGrid")
     return grid, valid_land, folds
 
 
@@ -123,27 +399,122 @@ def compute_fold_strict_scalers(
     channel_names: Sequence[str],
     log1p_channels: Sequence[str] = (),
     n_folds: int = 5,
+    identity_channels: Sequence[str] = (),
+    chunk_t: int = 256,
 ) -> dict[str, dict[str, dict[str, float]]]:
     """Compute fold-strict `(mean, std)` scalers using only pixels with `fold != val_fold`."""
     is_static = arr.ndim == 3
     if not is_static and arr.ndim != 4:
         raise ValueError(f"Expected 3D static or 4D dynamic array, got shape {arr.shape}")
     log1p_set = set(log1p_channels)
-    scalers: dict[str, dict[str, dict[str, float]]] = {}
-    for val_fold in range(int(n_folds)):
-        train_mask = valid_land_mask & (spatial_folds != val_fold)
-        fold_stats: dict[str, dict[str, float]] = {}
+    identity_set = set(identity_channels)
+    n_f = int(n_folds)
+    n_c = len(channel_names)
+
+    if is_static or not _HAS_NUMBA:
+        scalers: dict[str, dict[str, dict[str, float]]] = {}
+        for val_fold in range(n_f):
+            train_mask = valid_land_mask & (spatial_folds != val_fold)
+            fold_stats: dict[str, dict[str, float]] = {}
+            for c_idx, cname in enumerate(channel_names):
+                if cname in identity_set:
+                    fold_stats[str(cname)] = {"mean": 0.0, "std": 1.0}
+                    continue
+                if is_static:
+                    vals = np.asarray(arr[c_idx, train_mask], dtype=np.float64)
+                    vals = vals[np.isfinite(vals)]
+                    if cname in log1p_set and vals.size > 0:
+                        vals = np.log1p(np.clip(vals, 0.0, None))
+                    if vals.size == 0:
+                        mean, std = 0.0, 1.0
+                    else:
+                        mean = float(np.mean(vals))
+                        std = float(np.std(vals))
+                        if not np.isfinite(std) or std < 1e-6:
+                            std = 1.0
+                else:
+                    # Streaming Chan combine over time chunks (low RAM fallback)
+                    n_tot = 0
+                    m_tot = 0.0
+                    m2_tot = 0.0
+                    for t0 in range(0, arr.shape[0], chunk_t):
+                        blk = np.asarray(arr[t0 : t0 + chunk_t, c_idx], dtype=np.float64)[:, train_mask]
+                        blk = blk[np.isfinite(blk)]
+                        if blk.size == 0:
+                            continue
+                        if cname in log1p_set:
+                            blk = np.log1p(np.clip(blk, 0.0, None))
+                        nb = int(blk.size)
+                        mb = float(np.mean(blk))
+                        m2b = float(np.sum((blk - mb) ** 2))
+                        if n_tot == 0:
+                            n_tot, m_tot, m2_tot = nb, mb, m2b
+                        else:
+                            delta = mb - m_tot
+                            n_new = n_tot + nb
+                            m_tot = m_tot + delta * (nb / n_new)
+                            m2_tot = m2_tot + m2b + delta * delta * (n_tot * nb / n_new)
+                            n_tot = n_new
+                    if n_tot == 0:
+                        mean, std = 0.0, 1.0
+                    else:
+                        mean = m_tot
+                        std = math.sqrt(max(m2_tot / n_tot, 0.0))
+                        if not np.isfinite(std) or std < 1e-6:
+                            std = 1.0
+                fold_stats[str(cname)] = {"mean": mean, "std": std}
+            scalers[f"fold_{val_fold}"] = fold_stats
+        return scalers
+
+    # Single-pass chunked Numba accumulation over 4D array/memmap
+    n_buckets = n_f + 1  # extra bucket for any valid land pixel with fold outside [0, n_folds)
+    fold_map = np.full(spatial_folds.shape, -1, dtype=np.int32)
+    in_range = valid_land_mask & (spatial_folds >= 0) & (spatial_folds < n_f)
+    fold_map[in_range] = spatial_folds[in_range].astype(np.int32)
+    fold_map[valid_land_mask & ~in_range] = n_f
+
+    is_log1p = np.array([c in log1p_set for c in channel_names], dtype=np.bool_)
+    is_identity = np.array([c in identity_set for c in channel_names], dtype=np.bool_)
+    cnt = np.zeros((n_buckets, n_c), dtype=np.int64)
+    mean_b = np.zeros((n_buckets, n_c), dtype=np.float64)
+    m2_b = np.zeros((n_buckets, n_c), dtype=np.float64)
+
+    t_total = arr.shape[0]
+    for t0 in range(0, t_total, chunk_t):
+        blk = np.ascontiguousarray(arr[t0 : min(t0 + chunk_t, t_total)], dtype=np.float32)
+        _accum_fold_stats_4d_numba(blk, fold_map, is_log1p, is_identity, n_buckets, cnt, mean_b, m2_b)
+
+    scalers = {}
+    for val_fold in range(n_f):
+        fold_stats = {}
         for c_idx, cname in enumerate(channel_names):
-            vals = arr[c_idx, train_mask] if is_static else arr[:, c_idx, train_mask]
-            vals = np.asarray(vals, dtype=np.float64)
-            vals = vals[np.isfinite(vals)]
-            if cname in log1p_set and vals.size > 0:
-                vals = np.log1p(np.clip(vals, 0.0, None))
-            if vals.size == 0:
+            if cname in identity_set:
+                fold_stats[str(cname)] = {"mean": 0.0, "std": 1.0}
+                continue
+            n_tot = 0
+            m_tot = 0.0
+            m2_tot = 0.0
+            for bkt in range(n_buckets):
+                if bkt == val_fold:
+                    continue
+                nb = int(cnt[bkt, c_idx])
+                if nb == 0:
+                    continue
+                mb = float(mean_b[bkt, c_idx])
+                m2v = float(m2_b[bkt, c_idx])
+                if n_tot == 0:
+                    n_tot, m_tot, m2_tot = nb, mb, m2v
+                else:
+                    delta = mb - m_tot
+                    n_new = n_tot + nb
+                    m_tot = m_tot + delta * (nb / n_new)
+                    m2_tot = m2_tot + m2v + delta * delta * (n_tot * nb / n_new)
+                    n_tot = n_new
+            if n_tot == 0:
                 mean, std = 0.0, 1.0
             else:
-                mean = float(np.mean(vals))
-                std = float(np.std(vals))
+                mean = float(m_tot)
+                std = float(math.sqrt(max(m2_tot / n_tot, 0.0)))
                 if not np.isfinite(std) or std < 1e-6:
                     std = 1.0
             fold_stats[str(cname)] = {"mean": mean, "std": std}
@@ -156,16 +527,34 @@ def compute_pixel_clim_stats(
     valid_land_mask: np.ndarray,
     channel_names: Sequence[str],
     pixel_z_channels: Sequence[str],
+    chunk_t: int = 256,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute unsupervised per-pixel `(mean, std)` across all days for `pixel_z_channels`."""
     if arr.ndim != 4:
         raise ValueError(f"Expected 4D (T, C, H, W) array, got shape {arr.shape}")
-    _, _, h, w = arr.shape
-    c_sel = [list(channel_names).index(c) for c in pixel_z_channels]
-    means = np.zeros((len(c_sel), h, w), dtype=np.float32)
-    stds = np.ones((len(c_sel), h, w), dtype=np.float32)
+    t_total, _, h, w = arr.shape
+    c_sel = np.array([list(channel_names).index(c) for c in pixel_z_channels], dtype=np.int64)
+    n_out = len(c_sel)
+
+    if _HAS_NUMBA:
+        cnt = np.zeros((n_out, h, w), dtype=np.int64)
+        mean_acc = np.zeros((n_out, h, w), dtype=np.float64)
+        m2_acc = np.zeros((n_out, h, w), dtype=np.float64)
+        v_mask = np.ascontiguousarray(valid_land_mask, dtype=np.bool_)
+        for t0 in range(0, t_total, chunk_t):
+            blk = np.ascontiguousarray(arr[t0 : min(t0 + chunk_t, t_total)], dtype=np.float32)
+            _accum_pixel_clim_4d_numba(blk, c_sel, v_mask, cnt, mean_acc, m2_acc)
+        means = np.where((cnt > 0) & v_mask[None, :, :], mean_acc, 0.0).astype(np.float32)
+        var = np.where(cnt > 1, m2_acc / np.maximum(cnt, 1), 1.0)
+        stds = np.sqrt(np.maximum(var, 1e-6))
+        stds = np.where(stds < 1e-6, 1.0, stds)
+        stds = np.where(v_mask[None, :, :], stds, 1.0).astype(np.float32)
+        return means, stds
+
+    means = np.zeros((n_out, h, w), dtype=np.float32)
+    stds = np.ones((n_out, h, w), dtype=np.float32)
     for out_i, src_c in enumerate(c_sel):
-        sub = np.asarray(arr[:, src_c, :, :], dtype=np.float32)
+        sub = np.asarray(arr[:, int(src_c), :, :], dtype=np.float32)
         valid = np.isfinite(sub) & valid_land_mask[None, :, :]
         count = valid.sum(axis=0).astype(np.float32)
         safe_sub = np.where(valid, sub, 0.0)
@@ -186,9 +575,51 @@ def compute_causal_s1_locf(
     vh_desc: np.ndarray,
     valid_land_mask: np.ndarray,
     max_days_since: float = 30.0,
+    out: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute orbit-normalized S1 anomalies and strictly causal LOCF stack `(T, 5, H, W)`."""
     t_len, h, w = vv_asc.shape
+    if out is None:
+        out = np.full((t_len, 5, h, w), np.nan, dtype=np.float16)
+
+    if _HAS_NUMBA:
+        vva32 = np.asarray(vv_asc, dtype=np.float32)
+        vha32 = np.asarray(vh_asc, dtype=np.float32)
+        vvd32 = np.asarray(vv_desc, dtype=np.float32)
+        vhd32 = np.asarray(vh_desc, dtype=np.float32)
+        v_mask = np.ascontiguousarray(valid_land_mask, dtype=np.bool_)
+        mu = np.zeros((4, h, w), dtype=np.float64)
+        _s1_orbit_means_numba(vva32, vha32, vvd32, vhd32, v_mask, mu)
+
+        last_vv = np.zeros((h, w), dtype=np.float64)
+        last_vh = np.zeros((h, w), dtype=np.float64)
+        last_rvi = np.zeros((h, w), dtype=np.float64)
+        seen = np.zeros((h, w), dtype=np.bool_)
+        days_since = np.full((h, w), float(max_days_since), dtype=np.float64)
+
+        chunk_t = min(256, max(1, t_len))
+        buf_f32 = np.empty((chunk_t, 5, h, w), dtype=np.float32)
+        for t0 in range(0, t_len, chunk_t):
+            t1 = min(t0 + chunk_t, t_len)
+            dt = t1 - t0
+            sub_out = buf_f32[:dt]
+            _s1_locf_chunk_numba(
+                vva32[t0:t1],
+                vha32[t0:t1],
+                vvd32[t0:t1],
+                vhd32[t0:t1],
+                v_mask,
+                mu,
+                last_vv,
+                last_vh,
+                last_rvi,
+                seen,
+                days_since,
+                float(max_days_since),
+                sub_out,
+            )
+            out[t0:t1] = sub_out.astype(np.float16)
+        return out
 
     def _orbit_anom(x: np.ndarray) -> np.ndarray:
         fin = np.isfinite(x) & valid_land_mask[None, :, :]
@@ -202,11 +633,9 @@ def compute_causal_s1_locf(
     vv_desc_a = _orbit_anom(vv_desc)
     vh_desc_a = _orbit_anom(vh_desc)
 
-    # Combine ASC/DESC per day (mean where both exist, otherwise whichever pass exists)
     vv_day = np.nanmean(np.stack([vv_asc_a, vv_desc_a], axis=0), axis=0)
     vh_day = np.nanmean(np.stack([vh_asc_a, vh_desc_a], axis=0), axis=0)
 
-    # Radar Vegetation Index proxy from linear power: 4 * VH_lin / (VV_lin + VH_lin)
     vv_raw = np.nanmean(np.stack([vv_asc, vv_desc], axis=0), axis=0)
     vh_raw = np.nanmean(np.stack([vh_asc, vh_desc], axis=0), axis=0)
     vv_lin = np.power(10.0, np.clip(vv_raw, -40.0, 10.0) / 10.0)
@@ -217,7 +646,6 @@ def compute_causal_s1_locf(
         np.nan,
     ).astype(np.float32)
 
-    out = np.full((t_len, 5, h, w), np.nan, dtype=np.float16)
     last_vv = np.zeros((h, w), dtype=np.float32)
     last_vh = np.zeros((h, w), dtype=np.float32)
     last_rvi = np.zeros((h, w), dtype=np.float32)
@@ -247,29 +675,47 @@ def compute_causal_s1_locf(
     return out
 
 
+def _find_source_tifs(
+    raw_sat_dir: Path,
+    subdir: str,
+    stem_pattern: str,
+    subdir_fallback: str = "*.tif",
+) -> list[Path]:
+    """Find GeoTIFFs whether stored flat (`raw_sat_dir/*stem*.tif`) or nested (`raw_sat_dir/subdir/*.tif`)."""
+    seen: dict[str, Path] = {}
+    for p in find_raw_tifs(raw_sat_dir, stem_pattern):
+        seen[str(p)] = p
+    sub = raw_sat_dir / subdir
+    if sub.exists():
+        for p in find_raw_tifs(sub, subdir_fallback):
+            seen[str(p)] = p
+    return sorted(seen.values())
+
+
 def _warp_tif_to_master(
     tif_path: Path,
     grid: MasterGrid,
     valid_land_mask: np.ndarray,
     resampling: Resampling = Resampling.bilinear,
     force_modis_sinu: bool = False,
+    num_threads: int | None = None,
 ) -> np.ndarray:
     """Read and warp a multi-band GeoTIFF onto `grid`, masking water to NaN."""
-    with rasterio.open(tif_path) as src:
-        arr = src.read().astype(np.float32)
-        if src.nodata is not None:
-            arr = np.where(arr == src.nodata, np.nan, arr)
-        src_crs = (
-            "EPSG:4326"
-            if force_modis_sinu
-            else (src.crs.to_string() if src.crs is not None else "EPSG:4326")
-        )
-        warped = grid.reproject_batch(
-            arr,
-            src_crs=src_crs,
-            src_transform=src.transform,
-            resampling=resampling,
-        )
+    del force_modis_sinu  # MasterGrid.reproject_batch auto-detects Sinusoidal via is_sinusoidal(src.crs)
+    gdal_thr: int | str = num_threads if num_threads is not None else "ALL_CPUS"
+    with _gdal_env(gdal_thr):
+        with rasterio.open(tif_path) as src:
+            arr = src.read().astype(np.float32)
+            if src.nodata is not None:
+                arr = np.where(arr == src.nodata, np.nan, arr)
+            src_crs: Any = src.crs if src.crs is not None else "EPSG:4326"
+            warped = grid.reproject_batch(
+                arr,
+                src_crs=src_crs,
+                src_transform=src.transform,
+                resampling=resampling,
+                num_threads=num_threads,
+            )
     warped[:, ~valid_land_mask] = np.nan
     return warped
 
@@ -288,22 +734,34 @@ def build_static_hydro_subsurface_sidecar(
     if npy_path.exists() and (sdir / "scalers.json").exists() and not overwrite:
         return sdir
 
-    grid, valid_land, folds = _load_grid_and_masks(cdir)
-    h, w = grid.shape
+    grid, valid_land, folds = _load_grid_and_masks(cdir, cfg)
+    h, w = grid.height, grid.width
     out = np.full((len(G1_CHANNELS), h, w), np.nan, dtype=np.float32)
 
-    merit_tifs = find_raw_tifs(cfg.raw_sat_dir / "MERIT_Hydro", "*.tif")
-    if merit_tifs:
-        m_arr = _warp_tif_to_master(merit_tifs[0], grid, valid_land, resampling=Resampling.average)
-        if m_arr.shape[0] >= 2:
-            out[0] = m_arr[0]
-            out[1] = np.log1p(np.clip(m_arr[1], 0.0, None))
+    merit_tifs = _find_source_tifs(cfg.raw_sat_dir, "MERIT_Hydro", "*merit_hydro*.tif")
+    polaris_tifs = _find_source_tifs(cfg.raw_sat_dir, "POLARIS_Extra", "*polaris_extra*.tif")
+    per_thr = max(2, (os.cpu_count() or 4) // 2)
 
-    polaris_tifs = find_raw_tifs(cfg.raw_sat_dir / "POLARIS_Extra", "*.tif")
-    if polaris_tifs:
-        p_arr = _warp_tif_to_master(polaris_tifs[0], grid, valid_land, resampling=Resampling.average)
-        n_copy = min(p_arr.shape[0], 7)
-        out[2 : 2 + n_copy] = p_arr[:n_copy]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_merit = (
+            pool.submit(_warp_tif_to_master, merit_tifs[0], grid, valid_land, Resampling.average, False, per_thr)
+            if merit_tifs
+            else None
+        )
+        f_polaris = (
+            pool.submit(_warp_tif_to_master, polaris_tifs[0], grid, valid_land, Resampling.average, False, per_thr)
+            if polaris_tifs
+            else None
+        )
+        if f_merit is not None:
+            m_arr = f_merit.result()
+            if m_arr.shape[0] >= 2:
+                out[0] = m_arr[0]
+                out[1] = np.log1p(np.clip(m_arr[1], 0.0, None))
+        if f_polaris is not None:
+            p_arr = f_polaris.result()
+            n_copy = min(p_arr.shape[0], 7)
+            out[2 : 2 + n_copy] = p_arr[:n_copy]
 
     out[:, ~valid_land] = np.nan
     np.save(npy_path, out)
@@ -336,29 +794,61 @@ def build_cdl_nlcd_sidecar(
     if dat_path.exists() and (sdir / "scalers.json").exists() and not overwrite:
         return sdir
 
-    grid, valid_land, folds = _load_grid_and_masks(cdir)
-    dates = cfg.time.date_index()
+    grid, valid_land, folds = _load_grid_and_masks(cdir, cfg)
+    dates = _date_index(cfg)
     n_days = len(dates)
-    h, w = grid.shape
-    arr = np.full((n_days, len(G2_CHANNELS), h, w), np.nan, dtype=np.float16)
+    h, w = grid.height, grid.width
+    tmp_dat = dat_path.with_name(f".{dat_path.name}.tmp")
+    mm = _alloc_nan_memmap(tmp_dat, shape=(n_days, len(G2_CHANNELS), h, w), dtype=np.float16)
 
+    nlcd_imp: np.ndarray | None = None
+    nlcd_tifs = _find_source_tifs(cfg.raw_sat_dir, "NLCD", "*nlcd*.tif")
+    if nlcd_tifs:
+        n_arr = _warp_tif_to_master(nlcd_tifs[0], grid, valid_land, resampling=Resampling.average)
+        if n_arr.shape[0] >= 1:
+            imp = n_arr[0].astype(np.float32)
+            fin_imp = np.isfinite(imp) & valid_land
+            if fin_imp.any() and float(np.nanmax(imp[fin_imp])) > 1.5:
+                imp = imp / 100.0
+            nlcd_imp = np.where(fin_imp, np.clip(imp, 0.0, 1.0), np.nan).astype(np.float16)
+
+    years = list(cfg.time.years())
     years_arr = np.array([int(d[:4]) for d in dates], dtype=np.int32)
-    with FileProgressLogger("build_cdl_nlcd_sidecar", total=len(cfg.time.years()), log_path=Path("/tmp/thesis_sm_progress.log")) as plog:
-        for i, yr in enumerate(cfg.time.years(), start=1):
-            tifs = find_raw_tifs(cfg.raw_sat_dir / "USDA_CDL", f"*{yr}*.tif")
-            if tifs:
-                warped = _warp_tif_to_master(tifs[0], grid, valid_land, resampling=Resampling.average)
-                n_c = min(warped.shape[0], len(G2_CHANNELS))
-                mask_yr = years_arr == yr
-                arr[mask_yr, :n_c] = warped[:n_c].astype(np.float16)[None, :, :, :]
-            plog.step(done=i, note=f"year={yr}")
+    max_workers = min(6, max(1, len(years)))
+    gdal_thr = max(1, (os.cpu_count() or 4) // max_workers)
 
-    mm = np.memmap(dat_path, dtype=np.float16, mode="w+", shape=arr.shape)
-    mm[:] = arr[:]
+    def _process_cdl_year(yr: int) -> int:
+        mask_yr = np.where(years_arr == yr)[0]
+        if mask_yr.size == 0:
+            return yr
+        tifs = _find_source_tifs(cfg.raw_sat_dir, "USDA_CDL", f"*usda_cdl*{yr}*.tif", f"*{yr}*.tif")
+        if tifs:
+            warped = _warp_tif_to_master(
+                tifs[0], grid, valid_land, resampling=Resampling.average, num_threads=gdal_thr
+            )
+            n_c = min(warped.shape[0], len(G2_CHANNELS))
+            yr_frame = np.full((len(G2_CHANNELS), h, w), np.nan, dtype=np.float16)
+            yr_frame[:n_c] = warped[:n_c].astype(np.float16)
+            if nlcd_imp is not None:
+                fin_nlcd = np.isfinite(nlcd_imp) & valid_land
+                yr_frame[5] = np.where(fin_nlcd, nlcd_imp, yr_frame[5]).astype(np.float16)
+            mm[mask_yr] = yr_frame[None, :, :, :]
+        elif nlcd_imp is not None:
+            mm[mask_yr, 5] = nlcd_imp[None, :, :]
+        return yr
+
+    with FileProgressLogger("build_cdl_nlcd_sidecar", total=len(years), log_path=Path("/tmp/thesis_sm_progress.log")) as plog:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(_process_cdl_year, yr) for yr in years]
+            for done_i, fut in enumerate(as_completed(futs), start=1):
+                yr_done = fut.result()
+                plog.step(done=done_i, note=f"year={yr_done}")
+
     mm.flush()
+    scalers = compute_fold_strict_scalers(mm, folds, valid_land, G2_CHANNELS, n_folds=cfg.compile.n_folds)
     del mm
+    os.replace(tmp_dat, dat_path)
 
-    scalers = compute_fold_strict_scalers(arr, folds, valid_land, G2_CHANNELS, n_folds=cfg.compile.n_folds)
     atomic_write_json(sdir / "scalers.json", scalers)
     atomic_write_json(
         sdir / "meta.json",
@@ -390,40 +880,311 @@ def build_swir_flux_sidecar(
     if dat_path.exists() and (sdir / "scalers.json").exists() and (sdir / "pixel_clim_stats.npz").exists() and not overwrite:
         return sdir
 
-    grid, valid_land, folds = _load_grid_and_masks(cdir)
-    dates = cfg.time.date_index()
+    grid, valid_land, folds = _load_grid_and_masks(cdir, cfg)
+    dates = _date_index(cfg)
     n_days = len(dates)
-    h, w = grid.shape
-    arr = np.full((n_days, len(G3_CHANNELS), h, w), np.nan, dtype=np.float16)
+    h, w = grid.height, grid.width
+    date_to_idx = {d: i for i, d in enumerate(dates)}
 
-    with FileProgressLogger("build_swir_flux_sidecar", total=len(cfg.time.years()), log_path=Path("/tmp/thesis_sm_progress.log")) as plog:
-        for i, yr in enumerate(cfg.time.years(), start=1):
-            swir_tifs = find_raw_tifs(cfg.raw_sat_dir / "MODIS_MCD43A4_SWIR", f"*{yr}*.tif")
-            for tif in swir_tifs:
-                warped = _warp_tif_to_master(
-                    tif, grid, valid_land, resampling=Resampling.average, force_modis_sinu=True
+    tmp_dat = dat_path.with_name(f".{dat_path.name}.tmp")
+    mm = _alloc_nan_memmap(tmp_dat, shape=(n_days, len(G3_CHANNELS), h, w), dtype=np.float16)
+
+    swir_vars = [
+        "Nadir_Reflectance_Band6",
+        "Nadir_Reflectance_Band7",
+        "BRDF_Albedo_Band_Mandatory_Quality_Band6",
+        "BRDF_Albedo_Band_Mandatory_Quality_Band7",
+    ]
+    nir_vars = [
+        "Nadir_Reflectance_Band2",
+        "BRDF_Albedo_Band_Mandatory_Quality_Band2",
+    ]
+    smap_map = {
+        "sm_rootzone": 4,
+        "sm_profile": 5,
+        "land_evapotranspiration_flux": 6,
+        "soil_temp_layer1": 7,
+        "heat_flux_latent": 8,
+        "heat_flux_sensible": 9,
+        "leaf_area_index": 10,
+    }
+    era5_vars = [
+        "volumetric_soil_water_layer_1",
+        "volumetric_soil_water_layer_2",
+        "u_component_of_wind_10m",
+        "v_component_of_wind_10m",
+        "total_evaporation_hourly",
+    ]
+
+    years = list(cfg.time.years())
+    max_workers = min(3, max(1, len(years)))
+    gdal_thr = max(2, (os.cpu_count() or 4) // max_workers)
+
+    def _process_swir_flux_year(yr: int) -> int:
+        yr_indices = [idx for idx, d in enumerate(dates) if d.startswith(f"{yr}-")]
+        for d_i in yr_indices:
+            mm[d_i, 3, valid_land] = np.float16(0.0)
+
+        with _gdal_env(gdal_thr):
+            # (a) MODIS MCD43A4 SWIR (Band6, Band7) + aligned base MCD43A4 NIR (Band2)
+            r6_by_day: dict[int, np.ndarray] = {}
+            r7_by_day: dict[int, np.ndarray] = {}
+
+            swir_specs: list[tuple[Path, Path | None]] = []
+            for half in ("H1", "H2"):
+                tifs_h = _find_source_tifs(
+                    cfg.raw_sat_dir,
+                    "MODIS_MCD43A4_SWIR",
+                    f"*mcd43a4_swir_{yr}_{half}*.tif",
+                    f"*{yr}_{half}*.tif",
                 )
-                # Populate swir_valid=1 where Band6 & Band7 are finite when single-frame/stacked
-                if warped.shape[0] >= 2:
-                    b6 = warped[0] * 0.0001
-                    b7 = warped[1] * 0.0001
-                    valid_swir = np.isfinite(b6) & np.isfinite(b7) & valid_land
-                    # OPTRAM Shortwave Transformed Reflectance: (1 - R7)^2 / (2 * R7)
-                    r7 = np.clip(b7, 1e-4, 1.0)
-                    str_val = ((1.0 - r7) ** 2) / (2.0 * r7)
-                    yr_idx = np.where(np.array([d.startswith(f"{yr}-") for d in dates]))[0]
-                    if yr_idx.size > 0:
-                        arr[yr_idx[0], 0] = np.where(valid_swir, str_val, np.nan).astype(np.float16)
-                        arr[yr_idx[0], 3] = np.where(valid_land, valid_swir.astype(np.float32), np.nan).astype(np.float16)
-            plog.step(done=i, note=f"year={yr}")
+                if tifs_h:
+                    swir_specs.append((tifs_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_SWIR_{yr}_{half}.csv"))
+            if not swir_specs:
+                tifs_y = _find_source_tifs(
+                    cfg.raw_sat_dir,
+                    "MODIS_MCD43A4_SWIR",
+                    f"*mcd43a4_swir_{yr}*.tif",
+                    f"*{yr}*.tif",
+                )
+                if tifs_y:
+                    swir_specs.append((tifs_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_SWIR_{yr}.csv"))
 
-    mm = np.memmap(dat_path, dtype=np.float16, mode="w+", shape=arr.shape)
-    mm[:] = arr[:]
+            for tif_path, manifest_csv in swir_specs:
+                bdf = index_geotiff_bands(tif_path, swir_vars, manifest_csv)
+                if bdf.empty:
+                    continue
+                piv = bdf.pivot(index="date", columns="var", values="band_idx")
+                if "Nadir_Reflectance_Band6" not in piv.columns or "Nadir_Reflectance_Band7" not in piv.columns:
+                    continue
+                has_qa = (
+                    "BRDF_Albedo_Band_Mandatory_Quality_Band6" in piv.columns
+                    and "BRDF_Albedo_Band_Mandatory_Quality_Band7" in piv.columns
+                )
+                req_cols = swir_vars if has_qa else ["Nadir_Reflectance_Band6", "Nadir_Reflectance_Band7"]
+                piv = piv.dropna(subset=req_cols)
+                valid_dates = [d for d in sorted(piv.index.tolist()) if d in date_to_idx]
+                if not valid_dates:
+                    continue
+
+                b6_idx = [int(piv.loc[d, "Nadir_Reflectance_Band6"]) for d in valid_dates]
+                b7_idx = [int(piv.loc[d, "Nadir_Reflectance_Band7"]) for d in valid_dates]
+                qa6_idx = [int(piv.loc[d, "BRDF_Albedo_Band_Mandatory_Quality_Band6"]) for d in valid_dates] if has_qa else []
+                qa7_idx = [int(piv.loc[d, "BRDF_Albedo_Band_Mandatory_Quality_Band7"]) for d in valid_dates] if has_qa else []
+                all_b = b6_idx + b7_idx + qa6_idx + qa7_idx
+
+                with rasterio.open(tif_path) as src:
+                    src_crs: Any = src.crs if src.crs is not None else "EPSG:4326"
+                    src_tf = src.transform
+                    raw_all, pos = _read_bands_once(src, all_b)
+
+                m = len(valid_dates)
+                p6 = [pos[b] for b in b6_idx]
+                p7 = [pos[b] for b in b7_idx]
+                b6 = raw_all[p6].astype(np.float32)
+                b7 = raw_all[p7].astype(np.float32)
+                if has_qa:
+                    good = (raw_all[[pos[b] for b in qa6_idx]] <= 1) & (raw_all[[pos[b] for b in qa7_idx]] <= 1)
+                else:
+                    good = np.ones_like(b6, dtype=bool)
+                del raw_all
+
+                both_src = np.empty((2 * m, b6.shape[1], b6.shape[2]), dtype=np.float32)
+                both_src[:m] = np.where(good & (b6 > 0), b6 * 0.0001, np.nan)
+                both_src[m:] = np.where(good & (b7 > 0), b7 * 0.0001, np.nan)
+                del b6, b7, good
+
+                warped = grid.reproject_batch(
+                    both_src, src_crs=src_crs, src_transform=src_tf, resampling=Resampling.average, num_threads=gdal_thr
+                )
+                del both_src
+                warped[:, ~valid_land] = np.nan
+
+                for k, d_str in enumerate(valid_dates):
+                    d_idx = date_to_idx[d_str]
+                    r6_f = warped[k]
+                    r7_f = warped[m + k]
+                    r6_by_day[d_idx] = r6_f
+                    r7_by_day[d_idx] = r7_f
+                    v_swir = np.isfinite(r6_f) & np.isfinite(r7_f) & valid_land
+                    r7_c = np.clip(r7_f, 1e-4, 1.0)
+                    str_val = ((1.0 - r7_c) ** 2) / (2.0 * r7_c)
+                    mm[d_idx, 0] = np.where(v_swir, str_val, np.nan).astype(np.float16)
+                    mm[d_idx, 3] = np.where(valid_land, v_swir.astype(np.float32), np.nan).astype(np.float16)
+
+            if r6_by_day:
+                nir_specs: list[tuple[Path, Path | None]] = []
+                for half in ("H1", "H2"):
+                    tifs_n = [
+                        p
+                        for p in find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_{yr}_{half}*.tif")
+                        if "swir" not in p.name.lower()
+                    ]
+                    if tifs_n:
+                        nir_specs.append((tifs_n[0], cfg.manifest_dir / f"MODIS_MCD43A4_{yr}_{half}.csv"))
+                if not nir_specs:
+                    tifs_ny = [
+                        p
+                        for p in find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_{yr}*.tif")
+                        if "swir" not in p.name.lower()
+                    ]
+                    if tifs_ny:
+                        nir_specs.append((tifs_ny[0], cfg.manifest_dir / f"MODIS_MCD43A4_{yr}.csv"))
+
+                for nir_tif, nir_manifest in nir_specs:
+                    nbdf = index_geotiff_bands(nir_tif, nir_vars, nir_manifest)
+                    if nbdf.empty:
+                        continue
+                    npiv = nbdf.pivot(index="date", columns="var", values="band_idx")
+                    if "Nadir_Reflectance_Band2" not in npiv.columns:
+                        continue
+                    has_nqa = "BRDF_Albedo_Band_Mandatory_Quality_Band2" in npiv.columns
+                    n_cols = nir_vars if has_nqa else ["Nadir_Reflectance_Band2"]
+                    npiv = npiv.dropna(subset=n_cols)
+                    nir_dates = [d for d in sorted(npiv.index.tolist()) if date_to_idx.get(d) in r6_by_day]
+                    if not nir_dates:
+                        continue
+
+                    b2_idx = [int(npiv.loc[d, "Nadir_Reflectance_Band2"]) for d in nir_dates]
+                    qa2_idx = [int(npiv.loc[d, "BRDF_Albedo_Band_Mandatory_Quality_Band2"]) for d in nir_dates] if has_nqa else []
+                    with rasterio.open(nir_tif) as src:
+                        src_crs_n: Any = src.crs if src.crs is not None else "EPSG:4326"
+                        src_tf_n = src.transform
+                        raw_n, pos_n = _read_bands_once(src, b2_idx + qa2_idx)
+
+                    b2 = raw_n[[pos_n[b] for b in b2_idx]].astype(np.float32)
+                    good2 = (raw_n[[pos_n[b] for b in qa2_idx]] <= 1) if has_nqa else np.ones_like(b2, dtype=bool)
+                    del raw_n
+                    nir_src = np.where(good2 & (b2 > 0), b2 * 0.0001, np.nan).astype(np.float32)
+                    del b2, good2
+
+                    warped_n = grid.reproject_batch(
+                        nir_src, src_crs=src_crs_n, src_transform=src_tf_n, resampling=Resampling.average, num_threads=gdal_thr
+                    )
+                    del nir_src
+                    warped_n[:, ~valid_land] = np.nan
+
+                    for k, d_str in enumerate(nir_dates):
+                        d_idx = date_to_idx[d_str]
+                        nir_f = warped_n[k]
+                        r6_f = r6_by_day[d_idx]
+                        r7_f = r7_by_day[d_idx]
+                        ok_3 = np.isfinite(nir_f) & np.isfinite(r6_f) & np.isfinite(r7_f) & valid_land
+                        ndmi_v = np.clip((nir_f - r6_f) / np.maximum(nir_f + r6_f, 1e-5), -1.0, 1.0)
+                        nmdi_v = np.clip((nir_f - (r6_f - r7_f)) / np.maximum(nir_f + (r6_f - r7_f), 1e-5), -1.0, 1.0)
+                        mm[d_idx, 1] = np.where(ok_3, ndmi_v, np.nan).astype(np.float16)
+                        mm[d_idx, 2] = np.where(ok_3, nmdi_v, np.nan).astype(np.float16)
+            r6_by_day.clear()
+            r7_by_day.clear()
+
+            # (b) SMAP L4 Fluxes (channels 4..10)
+            smap_tifs = _find_source_tifs(
+                cfg.raw_sat_dir, "SMAP_L4_Fluxes", f"*smap_l4_fluxes_{yr}*.tif", f"*{yr}*.tif"
+            )
+            for smap_tif in smap_tifs:
+                sbdf = index_geotiff_bands(
+                    smap_tif, list(smap_map.keys()), cfg.manifest_dir / f"SMAP_L4_Fluxes_{yr}.csv"
+                )
+                if sbdf.empty:
+                    continue
+                s_tasks: list[tuple[int, int, int]] = []
+                for _, row in sbdf.iterrows():
+                    ch_i = smap_map.get(str(row["var"]))
+                    d_i = date_to_idx.get(str(row["date"]))
+                    if ch_i is not None and d_i is not None:
+                        s_tasks.append((int(row["band_idx"]), ch_i, d_i))
+                if s_tasks:
+                    with rasterio.open(smap_tif) as src:
+                        s_crs: Any = src.crs if src.crs is not None else "EPSG:4326"
+                        s_tf = src.transform
+                        s_nd = src.nodata
+                        raw_s, pos_s = _read_bands_once(src, [b for b, _, _ in s_tasks])
+                    blk = raw_s[[pos_s[b] for b, _, _ in s_tasks]].astype(np.float32)
+                    del raw_s
+                    if s_nd is not None:
+                        blk = np.where(blk == s_nd, np.nan, blk)
+                    blk = np.where(blk <= -9000.0, np.nan, blk)
+                    warped = grid.reproject_batch(
+                        blk, src_crs=s_crs, src_transform=s_tf, resampling=Resampling.bilinear, num_threads=gdal_thr
+                    )
+                    del blk
+                    warped[:, ~valid_land] = np.nan
+                    for k, (_, ch_i, d_i) in enumerate(s_tasks):
+                        mm[d_i, ch_i] = warped[k].astype(np.float16)
+
+            # (c) ERA5-Land Fluxes (channels 11..14)
+            era5_tifs = _find_source_tifs(
+                cfg.raw_sat_dir, "ERA5_Land_Fluxes", f"*era5_land_fluxes_{yr}*.tif", f"*{yr}*.tif"
+            )
+            u10_by_day: dict[int, np.ndarray] = {}
+            v10_by_day: dict[int, np.ndarray] = {}
+            for era5_tif in era5_tifs:
+                ebdf = index_geotiff_bands(
+                    era5_tif, era5_vars, cfg.manifest_dir / f"ERA5_Land_Fluxes_{yr}.csv"
+                )
+                if ebdf.empty:
+                    continue
+                e_tasks: list[tuple[int, str, int]] = []
+                for _, row in ebdf.iterrows():
+                    vname = str(row["var"])
+                    d_i = date_to_idx.get(str(row["date"]))
+                    if d_i is not None and vname in era5_vars:
+                        e_tasks.append((int(row["band_idx"]), vname, d_i))
+                if e_tasks:
+                    with rasterio.open(era5_tif) as src:
+                        e_crs: Any = src.crs if src.crs is not None else "EPSG:4326"
+                        e_tf = src.transform
+                        e_nd = src.nodata
+                        raw_e, pos_e = _read_bands_once(src, [b for b, _, _ in e_tasks])
+                    blk = raw_e[[pos_e[b] for b, _, _ in e_tasks]].astype(np.float32)
+                    del raw_e
+                    if e_nd is not None:
+                        blk = np.where(blk == e_nd, np.nan, blk)
+                    warped = grid.reproject_batch(
+                        blk, src_crs=e_crs, src_transform=e_tf, resampling=Resampling.bilinear, num_threads=gdal_thr
+                    )
+                    del blk
+                    warped[:, ~valid_land] = np.nan
+                    for k, (_, vname, d_i) in enumerate(e_tasks):
+                        frame = warped[k]
+                        if vname == "volumetric_soil_water_layer_1":
+                            mm[d_i, 11] = frame.astype(np.float16)
+                        elif vname == "volumetric_soil_water_layer_2":
+                            mm[d_i, 12] = frame.astype(np.float16)
+                        elif vname == "total_evaporation_hourly":
+                            mm[d_i, 14] = frame.astype(np.float16)
+                        elif vname == "u_component_of_wind_10m":
+                            u10_by_day[d_i] = frame
+                        elif vname == "v_component_of_wind_10m":
+                            v10_by_day[d_i] = frame
+            for d_i, u_f in u10_by_day.items():
+                v_f = v10_by_day.get(d_i)
+                if v_f is not None:
+                    w_mag = np.hypot(u_f, v_f)
+                    ok_w = np.isfinite(w_mag) & valid_land
+                    mm[d_i, 13] = np.where(ok_w, w_mag, np.nan).astype(np.float16)
+        return yr
+
+    with FileProgressLogger("build_swir_flux_sidecar", total=len(years), log_path=Path("/tmp/thesis_sm_progress.log")) as plog:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(_process_swir_flux_year, yr) for yr in years]
+            for done_i, fut in enumerate(as_completed(futs), start=1):
+                yr_done = fut.result()
+                plog.step(done=done_i, note=f"year={yr_done}")
+
     mm.flush()
+    scalers = compute_fold_strict_scalers(
+        mm,
+        folds,
+        valid_land,
+        G3_CHANNELS,
+        n_folds=cfg.compile.n_folds,
+        identity_channels=G3_IDENTITY_CHANNELS,
+    )
+    clim_mean, clim_std = compute_pixel_clim_stats(mm, valid_land, G3_CHANNELS, G3_PIXEL_Z_CHANNELS)
     del mm
+    os.replace(tmp_dat, dat_path)
 
-    scalers = compute_fold_strict_scalers(arr, folds, valid_land, G3_CHANNELS, n_folds=cfg.compile.n_folds)
-    clim_mean, clim_std = compute_pixel_clim_stats(arr, valid_land, G3_CHANNELS, G3_PIXEL_Z_CHANNELS)
     np.savez_compressed(
         sdir / "pixel_clim_stats.npz",
         channel_names=np.array(G3_PIXEL_Z_CHANNELS),
@@ -440,6 +1201,7 @@ def build_swir_flux_sidecar(
             "channel_names": list(G3_CHANNELS),
             "log1p_channels": [],
             "pixel_z_channels": list(G3_PIXEL_Z_CHANNELS),
+            "identity_channels": list(G3_IDENTITY_CHANNELS),
             "modis_georef_tag": MODIS_GEOREF_TAG,
             "dat_file": dat_path.name,
             "dtype": "float16",
@@ -462,36 +1224,161 @@ def build_s1_sar_sidecar(
     if dat_path.exists() and (sdir / "scalers.json").exists() and not overwrite:
         return sdir
 
-    grid, valid_land, folds = _load_grid_and_masks(cdir)
-    dates = cfg.time.date_index()
+    grid, valid_land, folds = _load_grid_and_masks(cdir, cfg)
+    dates = _date_index(cfg)
     n_days = len(dates)
-    h, w = grid.shape
+    h, w = grid.height, grid.width
+    date_to_idx = {d: i for i, d in enumerate(dates)}
 
-    vv_asc = np.full((n_days, h, w), np.nan, dtype=np.float32)
-    vh_asc = np.full((n_days, h, w), np.nan, dtype=np.float32)
-    vv_desc = np.full((n_days, h, w), np.nan, dtype=np.float32)
-    vh_desc = np.full((n_days, h, w), np.nan, dtype=np.float32)
+    slots = ("vv_asc", "vh_asc", "vv_desc", "vh_desc")
+    orbits = {s: np.full((n_days, h, w), np.nan, dtype=np.float32) for s in slots}
+    suffix_map = (
+        ("_vv_asc", "vv_asc"),
+        ("_vh_asc", "vh_asc"),
+        ("_vv_desc", "vv_desc"),
+        ("_vh_desc", "vh_desc"),
+    )
 
-    with FileProgressLogger("build_s1_sar_sidecar", total=len(cfg.time.years()), log_path=Path("/tmp/thesis_sm_progress.log")) as plog:
-        for i, yr in enumerate(cfg.time.years(), start=1):
-            tifs = find_raw_tifs(cfg.raw_sat_dir / "Sentinel1_SAR", f"*{yr}*.tif")
-            if tifs:
-                warped = _warp_tif_to_master(tifs[0], grid, valid_land, resampling=Resampling.average)
-                yr_idx = np.where(np.array([d.startswith(f"{yr}-") for d in dates]))[0]
-                if yr_idx.size > 0 and warped.shape[0] >= 4:
-                    vv_asc[yr_idx[0]] = warped[0]
-                    vh_asc[yr_idx[0]] = warped[1]
-                    vv_desc[yr_idx[0]] = warped[2]
-                    vh_desc[yr_idx[0]] = warped[3]
-            plog.step(done=i, note=f"year={yr}")
+    years = list(cfg.time.years())
+    max_workers = min(4, max(1, len(years)))
+    gdal_thr = max(2, (os.cpu_count() or 4) // max_workers)
 
-    arr = compute_causal_s1_locf(vv_asc, vh_asc, vv_desc, vh_desc, valid_land)
-    mm = np.memmap(dat_path, dtype=np.float16, mode="w+", shape=arr.shape)
-    mm[:] = arr[:]
+    def _process_s1_year(yr: int) -> int:
+        yr_day_indices = [idx for idx, d in enumerate(dates) if d.startswith(f"{yr}-")]
+        if not yr_day_indices:
+            return yr
+        d_start = yr_day_indices[0]
+        d_len = yr_day_indices[-1] - d_start + 1
+        yr_sums = {s: np.zeros((d_len, h, w), dtype=np.float32) for s in slots}
+        yr_cnts = {s: np.zeros((d_len, h, w), dtype=np.uint16) for s in slots}
+
+        mdf: pd.DataFrame | None = None
+        sys_idx_to_date: dict[str, str] = {}
+        manifest_csv = cfg.manifest_dir / f"Sentinel1_SAR_{yr}.csv"
+        if manifest_csv.exists() and manifest_csv.stat().st_size > 0:
+            mdf = pd.read_csv(manifest_csv)
+            if {"system_index", "date"}.issubset(mdf.columns):
+                for _, row in mdf.iterrows():
+                    sys_idx_to_date[str(row["system_index"])] = str(row["date"])
+
+        tifs = _find_source_tifs(cfg.raw_sat_dir, "Sentinel1_SAR", f"*s1_sar*{yr}*.tif", f"*{yr}*.tif")
+        with _gdal_env(gdal_thr):
+            for tif in tifs:
+                with rasterio.open(tif) as src:
+                    descs = list(src.descriptions) if any(src.descriptions) else []
+                    src_crs: Any = src.crs if src.crs is not None else "EPSG:4326"
+                    src_transform = src.transform
+                    src_nodata = src.nodata
+                    band_count = src.count
+
+                    matched: list[tuple[int, str, int]] = []
+                    for b_idx in range(1, band_count + 1):
+                        desc = descs[b_idx - 1] if b_idx - 1 < len(descs) else ""
+                        desc_low = desc.lower()
+                        slot_match: str | None = None
+                        img_id = ""
+                        for suf, slot_name in suffix_map:
+                            if desc_low.endswith(suf):
+                                slot_match = slot_name
+                                img_id = desc[: len(desc) - len(suf)]
+                                break
+                        if slot_match is None:
+                            continue
+                        date_str = sys_idx_to_date.get(img_id)
+                        if date_str is None:
+                            m = DATE_RE.search(desc)
+                            if m:
+                                date_str = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+                        if date_str is None:
+                            continue
+                        day_idx = date_to_idx.get(date_str)
+                        if day_idx is not None and d_start <= day_idx < d_start + d_len:
+                            matched.append((b_idx, slot_match, day_idx - d_start))
+
+                    if (
+                        not matched
+                        and mdf is not None
+                        and len(mdf) == band_count
+                        and {"system_index", "date", "band"}.issubset(mdf.columns)
+                    ):
+                        for row_idx, row in mdf.iterrows():
+                            orbit = "asc" if str(row["system_index"]).startswith("1_") else "desc"
+                            pol = str(row["band"]).lower()
+                            slot_name = f"{pol}_{orbit}"
+                            if slot_name not in slots:
+                                continue
+                            day_idx = date_to_idx.get(str(row["date"]))
+                            if day_idx is not None and d_start <= day_idx < d_start + d_len:
+                                matched.append((int(row_idx) + 1, slot_name, day_idx - d_start))
+
+                    if matched:
+                        raw_s1, pos_s1 = _read_bands_once(src, [b for b, _, _ in matched])
+                        arr_chunk = raw_s1[[pos_s1[b] for b, _, _ in matched]].astype(np.float32)
+                        del raw_s1
+                        if src_nodata is not None:
+                            arr_chunk = np.where(arr_chunk == src_nodata, np.nan, arr_chunk)
+                        warped = grid.reproject_batch(
+                            arr_chunk,
+                            src_crs=src_crs,
+                            src_transform=src_transform,
+                            resampling=Resampling.average,
+                            num_threads=gdal_thr,
+                        )
+                        del arr_chunk
+                        warped[:, ~valid_land] = np.nan
+                        for k, (_, slot_name, rel_idx) in enumerate(matched):
+                            frame = warped[k]
+                            fin = np.isfinite(frame)
+                            yr_sums[slot_name][rel_idx][fin] += frame[fin]
+                            yr_cnts[slot_name][rel_idx][fin] += 1
+                    elif band_count >= 4:
+                        warped = _warp_tif_to_master(
+                            tif, grid, valid_land, resampling=Resampling.average, num_threads=gdal_thr
+                        )
+                        for k, slot_name in enumerate(slots):
+                            frame = warped[k]
+                            fin = np.isfinite(frame)
+                            yr_sums[slot_name][0][fin] += frame[fin]
+                            yr_cnts[slot_name][0][fin] += 1
+
+        for s in slots:
+            c_arr = yr_cnts[s]
+            orbits[s][d_start : d_start + d_len] = np.where(
+                c_arr > 0, yr_sums[s] / np.maximum(c_arr, 1), np.nan
+            ).astype(np.float32)
+        return yr
+
+    with FileProgressLogger("build_s1_sar_sidecar", total=len(years), log_path=Path("/tmp/thesis_sm_progress.log")) as plog:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(_process_s1_year, yr) for yr in years]
+            for done_i, fut in enumerate(as_completed(futs), start=1):
+                yr_done = fut.result()
+                plog.step(done=done_i, note=f"year={yr_done}")
+
+    tmp_dat = dat_path.with_name(f".{dat_path.name}.tmp")
+    mm = _alloc_nan_memmap(tmp_dat, shape=(n_days, len(G4_CHANNELS), h, w), dtype=np.float16)
+    compute_causal_s1_locf(
+        orbits["vv_asc"],
+        orbits["vh_asc"],
+        orbits["vv_desc"],
+        orbits["vh_desc"],
+        valid_land,
+        out=mm,
+    )
+    orbits.clear()
     mm.flush()
-    del mm
 
-    scalers = compute_fold_strict_scalers(arr, folds, valid_land, G4_CHANNELS, n_folds=cfg.compile.n_folds)
+    scalers = compute_fold_strict_scalers(
+        mm,
+        folds,
+        valid_land,
+        G4_CHANNELS,
+        n_folds=cfg.compile.n_folds,
+        identity_channels=G4_IDENTITY_CHANNELS,
+    )
+    del mm
+    os.replace(tmp_dat, dat_path)
+
     atomic_write_json(sdir / "scalers.json", scalers)
     atomic_write_json(
         sdir / "meta.json",
@@ -502,6 +1389,7 @@ def build_s1_sar_sidecar(
             "channel_names": list(G4_CHANNELS),
             "log1p_channels": [],
             "pixel_z_channels": [],
+            "identity_channels": list(G4_IDENTITY_CHANNELS),
             "dat_file": dat_path.name,
             "dtype": "float16",
         },
@@ -528,29 +1416,41 @@ def build_all_extra_sidecars(
     return built
 
 
+def _exclude_proxies(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    """Filter out `downscale/proxies/` from Colab archives."""
+    norm = tarinfo.name.lstrip("./")
+    if norm == "downscale/proxies" or norm.startswith("downscale/proxies/"):
+        return None
+    return tarinfo
+
+
 def pack_colab_bundle(
     cfg: PipelineConfig,
     output_path: str | Path,
     rclone_dest: str | None = None,
 ) -> Path:
-    """Pack `downscale/`, `static_1km.npy`, `spatial_folds.npy`, and `extra_features/` into `.tar.zst` (or `.tar.gz`)."""
+    """Pack `downscale/` (excluding `proxies/`), `static_1km.npy`, `spatial_folds.npy`, and `metadata.json` into `.tar`, `.tar.zst`, or `.tar.gz`."""
     cdir = Path(cfg.compiled_dir)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out.with_name(f".{out.name}.tmp")
 
-    include_rel = ["downscale", "static_1km.npy", "spatial_folds.npy", "meta.json"]
+    include_rel = ["downscale", "static_1km.npy", "spatial_folds.npy", "metadata.json", "meta.json"]
     present = [rel for rel in include_rel if (cdir / rel).exists()]
     if not present:
         raise FileNotFoundError(f"No compiled bundle files found under {cdir}")
 
     zstd_bin = shutil.which("zstd")
-    if out.suffix == ".zst" and zstd_bin is not None:
+    if out.suffix == ".tar":
+        with tarfile.open(tmp_out, "w") as tf:
+            for rel in present:
+                tf.add(cdir / rel, arcname=rel, filter=_exclude_proxies)
+    elif out.suffix == ".zst" and zstd_bin is not None:
         tar_tmp = out.with_name(f".{out.stem}.tar.tmp")
         with tarfile.open(tar_tmp, "w") as tf:
             for rel in present:
-                tf.add(cdir / rel, arcname=rel)
-        subprocess.run([zstd_bin, "-T0", "-3", "-f", str(tar_tmp), "-o", str(tmp_out)], check=True)
+                tf.add(cdir / rel, arcname=rel, filter=_exclude_proxies)
+        subprocess.run([zstd_bin, "-T0", "-1", "-f", str(tar_tmp), "-o", str(tmp_out)], check=True)
         tar_tmp.unlink(missing_ok=True)
     else:
         if out.suffix == ".zst":
@@ -558,9 +1458,46 @@ def pack_colab_bundle(
             tmp_out = out.with_name(f".{out.name}.tmp")
         with tarfile.open(tmp_out, "w:gz") as tf:
             for rel in present:
-                tf.add(cdir / rel, arcname=rel)
+                tf.add(cdir / rel, arcname=rel, filter=_exclude_proxies)
 
     os.replace(tmp_out, out)
     if rclone_dest:
         subprocess.run(["rclone", "copyto", str(out), rclone_dest, "--progress"], check=True)
     return out
+
+
+def sync_colab_data_to_drive(
+    cfg: PipelineConfig,
+    rclone_dest: str,
+    dry_run: bool = False,
+) -> list[list[str]]:
+    """Sync uncompressed compiled dataset (excluding `downscale/proxies/`) directly to Google Drive via rclone."""
+    cdir = Path(cfg.compiled_dir)
+    downscale_dir = cdir / "downscale"
+    if not downscale_dir.exists():
+        raise FileNotFoundError(f"Compiled downscale directory not found: {downscale_dir}")
+
+    dest = rclone_dest.rstrip("/")
+    cmds: list[list[str]] = []
+    for rel in ("metadata.json", "static_1km.npy", "spatial_folds.npy", "meta.json"):
+        src_path = cdir / rel
+        if src_path.exists():
+            cmds.append(["rclone", "copy", str(src_path), dest, "--progress"])
+    cmds.append(
+        [
+            "rclone",
+            "sync",
+            str(downscale_dir),
+            f"{dest}/downscale",
+            "--exclude",
+            "proxies/**",
+            "--transfers",
+            "8",
+            "--fast-list",
+            "--progress",
+        ]
+    )
+    if not dry_run:
+        for cmd in cmds:
+            subprocess.run(cmd, check=True)
+    return cmds

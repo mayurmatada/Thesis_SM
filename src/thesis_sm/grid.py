@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,74 @@ from rasterio.transform import from_origin
 from rasterio.warp import Resampling, reproject, transform as warp_transform, transform_bounds
 
 from thesis_sm.config import PipelineConfig
+
+try:
+    from numba import njit, prange
+
+    _HAS_NUMBA = True
+except ImportError:  # pragma: no cover
+    _HAS_NUMBA = False
+
+
+if _HAS_NUMBA:
+
+    @njit(parallel=True, nogil=True, cache=True)
+    def _warp_sinu_avg_numba(
+        src_flat: np.ndarray,
+        idx: np.ndarray,
+        inb: np.ndarray,
+        has_nodata: bool,
+        nodata_val: float,
+        out: np.ndarray,
+    ) -> None:
+        n_b = src_flat.shape[0]
+        n_taps, h, w = idx.shape
+        for b in prange(n_b):
+            band = src_flat[b]
+            for r in range(h):
+                for c in range(w):
+                    acc = 0.0
+                    cnt = 0
+                    for t in range(n_taps):
+                        if inb[t, r, c]:
+                            v = band[idx[t, r, c]]
+                            if math.isfinite(v) and (not has_nodata or v != nodata_val):
+                                acc += v
+                                cnt += 1
+                    if cnt > 0:
+                        out[b, r, c] = np.float32(acc / cnt)
+                    else:
+                        out[b, r, c] = np.float32(np.nan)
+
+    @njit(parallel=True, nogil=True, cache=True)
+    def _warp_sinu_bilinear_numba(
+        src_flat: np.ndarray,
+        idx: np.ndarray,
+        inb: np.ndarray,
+        weights: np.ndarray,
+        has_nodata: bool,
+        nodata_val: float,
+        out: np.ndarray,
+    ) -> None:
+        n_b = src_flat.shape[0]
+        _, h, w = idx.shape
+        for b in prange(n_b):
+            band = src_flat[b]
+            for r in range(h):
+                for c in range(w):
+                    acc = 0.0
+                    wsum = 0.0
+                    for t in range(4):
+                        if inb[t, r, c]:
+                            v = band[idx[t, r, c]]
+                            if math.isfinite(v) and (not has_nodata or v != nodata_val):
+                                wt = weights[t, r, c]
+                                acc += v * wt
+                                wsum += wt
+                    if wsum > 1e-6:
+                        out[b, r, c] = np.float32(acc / wsum)
+                    else:
+                        out[b, r, c] = np.float32(np.nan)
 
 MODIS_SINU_R = 6371007.181
 MODIS_GEOREF_TAG = "sinu-sphere-lonlat-passthrough-v2"
@@ -83,6 +153,7 @@ class MasterGrid:
     y_coords: np.ndarray
     bbox_wgs84: tuple[float, float, float, float]
     _sinu_cache: dict = field(default_factory=dict, repr=False, compare=False)
+    _sinu_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     @classmethod
     def from_config(cls, cfg: PipelineConfig) -> "MasterGrid":
@@ -179,7 +250,13 @@ class MasterGrid:
 
     def _master_lonlat(self, n_sub: int) -> tuple[np.ndarray, np.ndarray]:
         key = ("lonlat", n_sub)
-        if key not in self._sinu_cache:
+        cached = self._sinu_cache.get(key)
+        if cached is not None:
+            return cached
+        with self._sinu_lock:
+            cached = self._sinu_cache.get(key)
+            if cached is not None:
+                return cached
             offs = ((np.arange(n_sub) + 0.5) / n_sub - 0.5) * self.resolution_m
             gx, gy = np.meshgrid(offs, offs)
             dxs, dys = gx.ravel(), gy.ravel()
@@ -187,20 +264,28 @@ class MasterGrid:
             xs = np.broadcast_to(self.x_coords[None, None, :] + dxs[:, None, None], shape)
             ys = np.broadcast_to(self.y_coords[None, :, None] + dys[:, None, None], shape)
             lon, lat = warp_transform(self.crs, "EPSG:4326", xs.ravel().tolist(), ys.ravel().tolist())
-            self._sinu_cache[key] = (np.asarray(lon).reshape(shape), np.asarray(lat).reshape(shape))
-        return self._sinu_cache[key]
+            res = (np.asarray(lon).reshape(shape), np.asarray(lat).reshape(shape))
+            self._sinu_cache[key] = res
+            return res
 
     def _sinu_src_colrow(self, src_transform: Affine, r_val: float, lon0: float, n_sub: int) -> tuple[np.ndarray, np.ndarray]:
         key = ("colrow", tuple(src_transform)[:6], r_val, lon0, n_sub)
-        if key not in self._sinu_cache:
+        cached = self._sinu_cache.get(key)
+        if cached is not None:
+            return cached
+        lon, lat = self._master_lonlat(n_sub)
+        with self._sinu_lock:
+            cached = self._sinu_cache.get(key)
+            if cached is not None:
+                return cached
             for k in [k for k in self._sinu_cache if k[0] == "colrow"][:-5]:
                 del self._sinu_cache[k]
-            lon, lat = self._master_lonlat(n_sub)
             phi, lam = np.deg2rad(lat), np.deg2rad(lon - lon0)
             sx, sy = r_val * lam * np.cos(phi), r_val * phi
             inv = ~src_transform
-            self._sinu_cache[key] = (inv.a * sx + inv.b * sy + inv.c, inv.d * sx + inv.e * sy + inv.f)
-        return self._sinu_cache[key]
+            res = (inv.a * sx + inv.b * sy + inv.c, inv.d * sx + inv.e * sy + inv.f)
+            self._sinu_cache[key] = res
+            return res
 
     def _warp_sinusoidal_exact(
         self,
@@ -243,10 +328,26 @@ class MasterGrid:
         else:
             raise ValueError(f"Unsupported resampling for sinusoidal warp: {resampling}")
 
+        has_nodata = src_nodata is not None and not np.isnan(src_nodata)
+        nodata_val = float(src_nodata) if has_nodata else 0.0
+
+        if _HAS_NUMBA:
+            src_flat = np.ascontiguousarray(src_3d, dtype=np.float32).reshape(n_b, sh * sw)
+            if resampling == Resampling.bilinear:
+                idx_arr = np.ascontiguousarray(np.stack([t[0] for t in taps], axis=0), dtype=np.int64)
+                inb_arr = np.ascontiguousarray(np.stack([t[1] for t in taps], axis=0), dtype=np.bool_)
+                w_arr = np.ascontiguousarray(np.stack([t[2] for t in taps], axis=0), dtype=np.float32)
+                _warp_sinu_bilinear_numba(src_flat, idx_arr, inb_arr, w_arr, has_nodata, nodata_val, out)
+            else:
+                idx_arr = np.ascontiguousarray(taps[0][0], dtype=np.int64)
+                inb_arr = np.ascontiguousarray(taps[0][1], dtype=np.bool_)
+                _warp_sinu_avg_numba(src_flat, idx_arr, inb_arr, has_nodata, nodata_val, out)
+            return out
+
         for b in range(n_b):
             band = src_3d[b].astype("float32", copy=False)
-            if src_nodata is not None and not np.isnan(src_nodata):
-                band = np.where(band == src_nodata, np.nan, band)
+            if has_nodata:
+                band = np.where(band == nodata_val, np.nan, band)
             flat = band.ravel()
             if resampling == Resampling.bilinear:
                 acc = np.zeros((self.height, self.width), dtype="float64")
@@ -276,6 +377,7 @@ class MasterGrid:
         src_transform: Affine,
         src_nodata: float | int | None = None,
         resampling: Resampling = Resampling.bilinear,
+        num_threads: int | None = None,
     ) -> np.ndarray:
         """Warp (N, H_src, W_src) stack onto master grid (N, H, W)."""
         if is_sinusoidal(src_crs):
@@ -283,6 +385,7 @@ class MasterGrid:
         fixed_crs = fix_spherical_crs(src_crs)
         n_bands = src_3d.shape[0]
         dst = np.full((n_bands, self.height, self.width), np.nan, dtype="float32")
+        n_thr = int(num_threads) if num_threads is not None else min(8, os.cpu_count() or 1)
         reproject(
             source=src_3d.astype("float32", copy=False),
             destination=dst,
@@ -293,6 +396,8 @@ class MasterGrid:
             dst_crs=self.crs,
             dst_nodata=np.nan,
             resampling=resampling,
+            num_threads=max(1, n_thr),
+            warp_mem_limit=256,
         )
         return dst
 

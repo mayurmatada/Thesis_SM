@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -16,9 +17,21 @@ from thesis_sm.data.registry import SatelliteSource, get_active_sources
 from thesis_sm.io_utils import find_raw_tifs
 
 
-def init_gee(project_id: str | None = None, authenticate: bool = False) -> Any:
-    """Initialize earthengine-api using existing WSL credentials (no auto-auth unless requested)."""
+def init_gee(
+    project_id: str | None = None,
+    authenticate: bool = False,
+    force_authenticate: bool = False,
+) -> Any:
+    """Initialize earthengine-api using existing WSL credentials (or re-auth when requested)."""
     import ee
+
+    if force_authenticate:
+        ee.Authenticate(auth_mode="notebook", force=True)
+        if project_id:
+            ee.Initialize(project=project_id)
+        else:
+            ee.Initialize()
+        return ee
 
     try:
         if project_id:
@@ -30,9 +43,9 @@ def init_gee(project_id: str | None = None, authenticate: bool = False) -> Any:
         if not authenticate:
             raise RuntimeError(
                 f"ee.Initialize(project={project_id!r}) failed: {exc}. "
-                "Run `earthengine authenticate --auth_mode=notebook` in WSL or pass --authenticate."
+                "Run `earthengine authenticate --auth_mode=notebook --force` in WSL or pass --reauth."
             ) from exc
-        ee.Authenticate(auth_mode="notebook")
+        ee.Authenticate(auth_mode="notebook", force=True)
         if project_id:
             ee.Initialize(project=project_id)
         else:
@@ -112,6 +125,7 @@ def export_all(
     datasets: list[str] | None = None,
     dry_run: bool = False,
     authenticate: bool = False,
+    force_authenticate: bool = False,
 ) -> list[dict[str, Any]]:
     """Submit (or preview in dry_run mode) resumable GEE Drive exports for configured datasets."""
     sources = get_active_sources(cfg)
@@ -127,7 +141,11 @@ def export_all(
     roi = None
     existing_tasks: set[str] = set()
     if not dry_run:
-        ee = init_gee(cfg.gee.resolved_project_id(), authenticate=authenticate)
+        ee = init_gee(
+            cfg.gee.resolved_project_id(),
+            authenticate=authenticate,
+            force_authenticate=force_authenticate,
+        )
         roi = ee.Geometry.Rectangle(list(cfg.region.bbox))
         existing_tasks = get_existing_gee_tasks(ee)
         cfg.raw_sat_dir.mkdir(parents=True, exist_ok=True)
@@ -250,13 +268,15 @@ def export_all(
             )
         elif src.name == "NLCD":
             def _build_nlcd() -> Any:
-                img = (
-                    ee.ImageCollection("USGS/NLCD_RELEASES/2021_REL/NLCD")
-                    .filterBounds(roi)
-                    .mosaic()
-                    .select(["impervious", "landcover"])
+                # Load the single 2021 image directly (avoid .mosaic(), which strips default projection)
+                img = ee.Image("USGS/NLCD_RELEASES/2021_REL/NLCD/2021")
+                imp = img.select("impervious").reduceResolution(
+                    reducer=ee.Reducer.mean(), maxPixels=16384, bestEffort=True
                 )
-                return img.reduceResolution(reducer=ee.Reducer.mean(), maxPixels=2048).toFloat()
+                lc = img.select("landcover").reduceResolution(
+                    reducer=ee.Reducer.mode(), maxPixels=16384, bestEffort=True
+                )
+                return ee.Image.cat([imp, lc]).toFloat()
 
             handle_task(
                 _build_nlcd,
@@ -290,7 +310,7 @@ def export_all(
                         return (
                             ee.Image.cat(masks)
                             .toFloat()
-                            .reduceResolution(reducer=ee.Reducer.mean(), maxPixels=2048)
+                            .reduceResolution(reducer=ee.Reducer.mean(), maxPixels=16384, bestEffort=True)
                         )
 
                     handle_task(
@@ -312,10 +332,15 @@ def export_all(
                     )
                 else:
                     def _to_1km_db(img: Any, pass_suffix: str) -> Any:
-                        vv_lin = ee.Image(10).pow(img.select("VV").divide(10.0))
-                        vh_lin = ee.Image(10).pow(img.select("VH").divide(10.0))
+                        # Unary dB -> linear conversion preserves native 10 m S1 projection
+                        db_to_ln = math.log(10.0) / 10.0
+                        vv_lin = img.select("VV").multiply(db_to_ln).exp()
+                        vh_lin = img.select("VH").multiply(db_to_ln).exp()
+                        # maxPixels=1024 with bestEffort=True steps up from 10 m (10,000 px/km²,
+                        # which exceeds GEE's reprojection size cap over the ROI) to the 40 m
+                        # pyramid level (625 px/km²) before linear-power averaging to 1 km.
                         lin_1km = ee.Image.cat([vv_lin, vh_lin]).reduceResolution(
-                            reducer=ee.Reducer.mean(), maxPixels=2048
+                            reducer=ee.Reducer.mean(), maxPixels=1024, bestEffort=True
                         )
                         vv_db = lin_1km.select(0).max(1e-6).log10().multiply(10.0).rename(f"VV_{pass_suffix}")
                         vh_db = lin_1km.select(1).max(1e-6).log10().multiply(10.0).rename(f"VH_{pass_suffix}")
@@ -330,10 +355,14 @@ def export_all(
                         .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
                     )
                     s1_asc = s1_base.filter(ee.Filter.eq("orbitProperties_pass", "ASCENDING")).map(
-                        lambda im: _to_1km_db(im, "asc").copyProperties(im, ["system:time_start"])
+                        lambda im: _to_1km_db(im, "asc").copyProperties(
+                            im, ["system:time_start", "orbitProperties_pass"]
+                        )
                     )
                     s1_desc = s1_base.filter(ee.Filter.eq("orbitProperties_pass", "DESCENDING")).map(
-                        lambda im: _to_1km_db(im, "desc").copyProperties(im, ["system:time_start"])
+                        lambda im: _to_1km_db(im, "desc").copyProperties(
+                            im, ["system:time_start", "orbitProperties_pass"]
+                        )
                     )
                     s1_merged = s1_asc.merge(s1_desc)
                     handle_task(
@@ -414,9 +443,18 @@ def export_all(
     return planned
 
 
-def summarize_tasks(cfg: PipelineConfig, limit: int = 120, authenticate: bool = False) -> dict[str, Any]:
+def summarize_tasks(
+    cfg: PipelineConfig,
+    limit: int = 120,
+    authenticate: bool = False,
+    force_authenticate: bool = False,
+) -> dict[str, Any]:
     """Summarize recent Earth Engine export task states and any failures."""
-    ee = init_gee(cfg.gee.resolved_project_id(), authenticate=authenticate)
+    ee = init_gee(
+        cfg.gee.resolved_project_id(),
+        authenticate=authenticate,
+        force_authenticate=force_authenticate,
+    )
     tasks = ee.batch.Task.list()[:limit]
     counts: dict[str, int] = {}
     failed: list[dict[str, str]] = []

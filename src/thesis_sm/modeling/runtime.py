@@ -205,6 +205,56 @@ def sync_artifacts_to_drive(src_paths: Sequence[Path], drive_sync_dir: Path | No
     return synced
 
 
+def sync_fold_to_drive(
+    exp_name: str,
+    cdir: Path,
+    odir: Path,
+    mlflow_db: Path | None,
+    drive_sync_dir: Path | None,
+) -> list[Path]:
+    """Sync fold checkpoints and outputs into namespaced `drive_sync_dir/{Checkpoints,Outputs}/<exp_name>/`."""
+    if drive_sync_dir is None:
+        return []
+    dst_root = Path(drive_sync_dir)
+    synced: list[Path] = []
+    synced.extend(sync_artifacts_to_drive([cdir], dst_root / "Checkpoints" / exp_name))
+    synced.extend(sync_artifacts_to_drive([odir], dst_root / "Outputs" / exp_name))
+    if mlflow_db is not None:
+        synced.extend(sync_artifacts_to_drive([mlflow_db], dst_root))
+    return synced
+
+
+def restore_fold_from_drive(
+    exp_name: str,
+    cdir: Path,
+    odir: Path,
+    drive_sync_dir: Path | None,
+) -> bool:
+    """Restore missing checkpoint/output files for a fold from `drive_sync_dir` if present."""
+    if drive_sync_dir is None:
+        return False
+    dst_root = Path(drive_sync_dir)
+    restored = False
+    for src_sub, local_sub in (
+        (dst_root / "Checkpoints" / exp_name / cdir.name, cdir),
+        (dst_root / "Outputs" / exp_name / odir.name, odir),
+    ):
+        if not src_sub.is_dir():
+            continue
+        for item in src_sub.rglob("*"):
+            if not item.is_file():
+                continue
+            rel = item.relative_to(src_sub)
+            target = local_sub / rel
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_name(f".{target.name}.tmp")
+                shutil.copy2(item, tmp)
+                os.replace(tmp, target)
+                restored = True
+    return restored
+
+
 def peak_vram_gb(device: torch.device | None = None) -> float:
     """Return peak CUDA memory allocated in GB (0.0 on CPU)."""
     if not torch.cuda.is_available():

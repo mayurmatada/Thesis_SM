@@ -30,7 +30,7 @@ time:
 
 gee:
   # Leave null to use GEE_PROJECT_ID env var or your default WSL earthengine project
-  project_id: thesis-downscale
+  project_id: thesis-sm
   drive_folder: null  # defaults to <region.name>_Satellite_Raw
   rclone_remote: gdrive
   max_pixels: 1e13

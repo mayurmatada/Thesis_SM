@@ -124,6 +124,52 @@ class TestBatchRunner(unittest.TestCase):
         self.assertTrue(passes_screen_gate({"final_metrics": {"cal_ubrmse": 0.065}}, {"final_metrics": {"cal_ubrmse": 0.066}}))
         self.assertFalse(passes_screen_gate({"final_metrics": {"cal_ubrmse": 0.065}}, {"final_metrics": {"cal_ubrmse": 0.070}}))
 
+    def test_drive_sync_namespacing_restore_and_static_gate_auto(self) -> None:
+        import json
+        from thesis_sm.modeling.batch_runner import _apply_experiment_overrides
+        from thesis_sm.modeling.config import load_experiment_config
+        from thesis_sm.modeling.runtime import restore_fold_from_drive, sync_fold_to_drive
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            drive_dir = tdir / "drive_sync"
+            for exp_name, marker in (("exp_a", "A"), ("exp_b", "B")):
+                cdir = tdir / "local" / exp_name / "fold_0"
+                odir = tdir / "out" / exp_name / "cv5"
+                cdir.mkdir(parents=True, exist_ok=True)
+                odir.mkdir(parents=True, exist_ok=True)
+                (cdir / "best.pt").write_text(marker, encoding="utf-8")
+                (odir / "summary.json").write_text(marker, encoding="utf-8")
+                sync_fold_to_drive(exp_name, cdir, odir, None, drive_dir)
+
+            self.assertEqual((drive_dir / "Checkpoints" / "exp_a" / "fold_0" / "best.pt").read_text(), "A")
+            self.assertEqual((drive_dir / "Checkpoints" / "exp_b" / "fold_0" / "best.pt").read_text(), "B")
+
+            fresh_cdir = tdir / "fresh" / "exp_a" / "fold_0"
+            fresh_odir = tdir / "fresh_out" / "exp_a" / "cv5"
+            self.assertTrue(restore_fold_from_drive("exp_a", fresh_cdir, fresh_odir, drive_dir))
+            self.assertEqual((fresh_cdir / "best.pt").read_text(), "A")
+            self.assertEqual((fresh_odir / "summary.json").read_text(), "A")
+
+            # Auto-load passing static channels from gate JSON
+            npy_p = tdir / "static_hydro_subsurface.npy"
+            npy_p.write_bytes(b"0")
+            gate_p = tdir / "static_gate.json"
+            gate_p.write_text(json.dumps({"passing_channels": ["hand_1km", "om_0_5"]}), encoding="utf-8")
+            base_cfg = load_experiment_config("configs/exp00_v2_local_unet.yaml")
+            exp_cfg = _apply_experiment_overrides(
+                base_cfg,
+                {
+                    "id": "test_gate",
+                    "v2": {
+                        "arch": "mega_sm_net",
+                        "extra_static_path": str(npy_p),
+                        "extra_static_gate_path": str(gate_p),
+                    },
+                },
+            )
+            self.assertEqual(exp_cfg.v2.extra_static_channels, ("hand_1km", "om_0_5"))
+
 
 if __name__ == "__main__":
     unittest.main()

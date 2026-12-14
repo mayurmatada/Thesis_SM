@@ -18,8 +18,8 @@ time:
   nearest_max_offset_min: 90
 
 gee:
-  project_id: thesis-downscale
-  drive_folder: Oklahoma_Satellite_Raw
+  project_id: thesis-sm
+  drive_folder: Oklahoma_Satellite_Raw_Extra
   rclone_remote: gdrive
   max_pixels: 1e13
 

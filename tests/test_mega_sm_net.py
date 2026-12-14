@@ -252,6 +252,55 @@ class TestMegaSMNetAndRuntime(unittest.TestCase):
             self.assertIn("hybrid_ubrmse", rep)
             self.assertTrue((odir / "exp05a_report.json").exists())
 
+    def test_extra_static_loading_and_shared_ram_source(self) -> None:
+        from thesis_sm.models.mega_sm_net import _CDLPhenologyStem
+
+        self.assertEqual(_CDLPhenologyStem(6, 16).phenology_indices, (5, 6, 22, 23))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cdir, ddir, sc_dir = _make_synthetic_dataset(root, n_days=10, h=36, w=36)
+            est_dir = ddir / "extra_features" / "static_hydro_subsurface"
+            est_dir.mkdir(parents=True, exist_ok=True)
+            est_ch = ["hand_1km", "log_upa_1km"]
+            np.save(est_dir / "static_hydro_subsurface.npy", np.ones((2, 36, 36), dtype=np.float32) * 3.0)
+            (est_dir / "meta.json").write_text(json.dumps({"channel_names": est_ch}), encoding="utf-8")
+            (est_dir / "scalers.json").write_text(
+                json.dumps({f"fold_{k}": {c: {"mean": 1.0, "std": 2.0} for c in est_ch} for k in range(2)}),
+                encoding="utf-8",
+            )
+
+            sc_cfg = ExtraSidecarConfig(name="swir_flux", dir=sc_dir, channels=("optram_str", "ndmi"), modality_group="swir_flux")
+            ds_tr = PixelZTemporalDataset(
+                compiled_dir=cdir,
+                downscale_dir=ddir,
+                val_fold=0,
+                allowed_folds=(1,),
+                seq_len=1,
+                patch_size=16,
+                extra_sidecars=(sc_cfg,),
+                extra_static_path=est_dir / "static_hydro_subsurface.npy",
+                extra_static_channels=("hand_1km", "log_upa_1km"),
+                ram_resident=True,
+            )
+            ds_ev = PixelZTemporalDataset(
+                compiled_dir=cdir,
+                downscale_dir=ddir,
+                val_fold=0,
+                allowed_folds=(0,),
+                seq_len=1,
+                patch_size=16,
+                extra_sidecars=(sc_cfg,),
+                extra_static_path=est_dir / "static_hydro_subsurface.npy",
+                extra_static_channels=("hand_1km", "log_upa_1km"),
+                ram_resident=True,
+                shared_ram_source=ds_tr,
+            )
+            self.assertEqual(ds_tr.n_static_channels, 10)
+            self.assertEqual(ds_tr.static_norm.shape, (10, 36, 36))
+            self.assertTrue(np.allclose(ds_tr.static_norm[8:], 1.0))
+            self.assertIs(ds_ev.raw_mm, ds_tr.raw_mm)
+            self.assertIs(ds_ev.sidecar_entries[0]["mm"], ds_tr.sidecar_entries[0]["mm"])
+
 
 if __name__ == "__main__":
     unittest.main()

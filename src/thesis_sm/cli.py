@@ -62,12 +62,23 @@ def _cmd_info(args: argparse.Namespace) -> None:
 
 def _cmd_export_gee(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
-    export_all(cfg, datasets=args.datasets, dry_run=args.dry_run, authenticate=args.authenticate)
+    export_all(
+        cfg,
+        datasets=args.datasets,
+        dry_run=args.dry_run,
+        authenticate=args.authenticate,
+        force_authenticate=args.reauth,
+    )
 
 
 def _cmd_status_gee(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
-    res = summarize_tasks(cfg, limit=args.limit, authenticate=args.authenticate)
+    res = summarize_tasks(
+        cfg,
+        limit=args.limit,
+        authenticate=args.authenticate,
+        force_authenticate=args.reauth,
+    )
     print("Recent task states:", res["counts"])
     if res["failed"]:
         print("\nFailed tasks:")
@@ -421,6 +432,11 @@ def _cmd_static_gate(args: argparse.Namespace) -> None:
         out_path=args.out,
         fdr_alpha=args.fdr_alpha,
     )
+    if npy_path.parent.exists():
+        import shutil
+        sidecar_gate = npy_path.parent / "static_gate.json"
+        if Path(args.out).resolve() != sidecar_gate.resolve():
+            shutil.copy2(args.out, sidecar_gate)
     print(f"EXP-06-0 static gate passing ({len(rep['passing_channels'])}): {rep['passing_channels']}", flush=True)
 
 
@@ -431,6 +447,19 @@ def _cmd_pack_colab_bundle(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     out = pack_colab_bundle(cfg, output_path=args.output, rclone_dest=args.rclone_dest)
     print(f"Packed Colab bundle -> {out}", flush=True)
+
+
+def _cmd_sync_colab_data(args: argparse.Namespace) -> None:
+    from thesis_sm.config import load_config
+    from thesis_sm.data.extra_sidecars import sync_colab_data_to_drive
+
+    cfg = load_config(args.config)
+    cmds = sync_colab_data_to_drive(cfg, rclone_dest=args.rclone_dest, dry_run=args.dry_run)
+    if args.dry_run:
+        for cmd in cmds:
+            print(f"[DRY-RUN] {' '.join(cmd)}", flush=True)
+    else:
+        print(f"Synced uncompressed Colab data -> {args.rclone_dest}", flush=True)
 
 
 def _cmd_train_exp05a_hybrid(args: argparse.Namespace) -> None:
@@ -476,12 +505,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--datasets", nargs="+", default=None, help="Subset of dataset names to export")
     p_exp.add_argument("--dry-run", action="store_true", help="Print planned tasks without contacting GEE")
     p_exp.add_argument("--authenticate", action="store_true", help="Run notebook GEE auth if uninitialized")
+    p_exp.add_argument("--reauth", action="store_true", help="Force fresh GEE login to switch Google accounts")
     p_exp.set_defaults(func=_cmd_export_gee)
 
     p_st = sub.add_parser("status-gee", help="Summarize recent GEE batch tasks")
     add_cfg(p_st)
     p_st.add_argument("--limit", type=int, default=120)
     p_st.add_argument("--authenticate", action="store_true")
+    p_st.add_argument("--reauth", action="store_true", help="Force fresh GEE login to switch Google accounts")
     p_st.set_defaults(func=_cmd_status_gee)
 
     p_sync = sub.add_parser("sync-drive", help="Download GEE Drive exports to Raw/ via rclone or Drive API")
@@ -793,12 +824,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pack = sub.add_parser(
         "pack-colab-bundle",
-        help="Pack downscale/, static_1km.npy, spatial_folds.npy, and extra_features/ into colab_bundle.tar.zst",
+        help="Pack downscale/ (excluding proxies/), static_1km.npy, spatial_folds.npy, metadata.json into .tar/.tar.zst",
     )
     add_cfg(p_pack)
-    p_pack.add_argument("--output", type=Path, default=Path("Data/Oklahoma/colab_bundle.tar.zst"))
+    p_pack.add_argument("--output", type=Path, default=Path("Data/Oklahoma/colab_bundle.tar"))
     p_pack.add_argument("--rclone-dest", type=str, default=None)
     p_pack.set_defaults(func=_cmd_pack_colab_bundle)
+
+    p_sync_colab = sub.add_parser(
+        "sync-colab-data",
+        help="Sync uncompressed Compiled/ (excluding downscale/proxies/) directly to Google Drive via rclone",
+    )
+    add_cfg(p_sync_colab)
+    p_sync_colab.add_argument("--rclone-dest", type=str, default="gdrive:Thesis_SM_Data/Compiled")
+    p_sync_colab.add_argument("--dry-run", action="store_true")
+    p_sync_colab.set_defaults(func=_cmd_sync_colab_data)
 
     p_e05a = sub.add_parser(
         "train-exp05a-hybrid",

@@ -45,11 +45,12 @@ from thesis_sm.modeling.runtime import (
     load_checkpoint,
     maybe_compile_model,
     peak_vram_gb,
+    restore_fold_from_drive,
     save_checkpoint_atomic,
     save_on_interrupt,
     scale_lr_for_batch,
     seed_everything,
-    sync_artifacts_to_drive,
+    sync_fold_to_drive,
     unwrap_model,
 )
 from thesis_sm.modeling.train_stage1 import _cpu_state_dict, _device_label, _format_duration
@@ -372,10 +373,12 @@ def compute_exact_v2_bias(
     pad_eval_bs: int = 0,
     bias_slot_map: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
     amp_dtype: str = "fp16",
+    eval_batch_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute exact epoch-start per-station-pixel residual bias across training days."""
     h, w = ds.grid_shape
     v2 = exp_cfg.v2
+    ev_bs = int(eval_batch_size or v2.eval_batch_size)
     is_multigroup = bool(v2.use_spca and v2.spca_mode != "binary")
     buf_shape: tuple[int, ...] = (ds.num_profiles, h, w) if is_multigroup else (h, w)
     sum_err = torch.zeros(buf_shape, dtype=torch.float64, device=device)
@@ -407,7 +410,7 @@ def compute_exact_v2_bias(
     model.eval()
     try:
         for batch in ds.iter_full_grid_batches(
-            days, batch_size=v2.eval_batch_size, pin_memory=(device.type == "cuda")
+            days, batch_size=ev_bs, pin_memory=(device.type == "cuda")
         ):
             d_list = batch["day_idx"].tolist()
             raw_seq = batch["raw_seq"]
@@ -488,9 +491,11 @@ def evaluate_v2_split(
     fast_eval: bool = False,
     pad_eval_bs: int = 0,
     amp_dtype: str = "fp16",
+    eval_batch_size: int | None = None,
 ) -> tuple[dict[str, Any], pd.DataFrame | None]:
     """Evaluate model (with EMA weights if provided) over `eval_days` and `eval_df`."""
     v2 = exp_cfg.v2
+    ev_bs = int(eval_batch_size or v2.eval_batch_size)
     was_training = model.training
     model.eval()
 
@@ -516,7 +521,7 @@ def evaluate_v2_split(
     )
 
     unique_days = np.sort(np.unique(np.asarray(eval_days, dtype=np.int32)))
-    n_batches = max(1, int(math.ceil(len(unique_days) / max(1, v2.eval_batch_size))))
+    n_batches = max(1, int(math.ceil(len(unique_days) / max(1, ev_bs))))
     use_bar = bool(show_progress and sys.stderr.isatty())
     is_multigroup = bool(v2.use_spca and v2.spca_mode != "binary")
     scales_np: np.ndarray | None = None
@@ -540,7 +545,7 @@ def evaluate_v2_split(
                 disable=not use_bar,
             ) as pbar:
                 for batch in ds.iter_full_grid_batches(
-                    unique_days, batch_size=v2.eval_batch_size, pin_memory=(device.type == "cuda")
+                    unique_days, batch_size=ev_bs, pin_memory=(device.type == "cuda")
                 ):
                     d_list = [int(d) for d in batch["day_idx"].tolist()]
                     raw_seq = batch["raw_seq"]
@@ -839,10 +844,12 @@ def train_v2_fold(
     last_ckpt_path = cdir / "last.pt"
     best_ckpt_path = cdir / "best.pt"
     summary_path = cdir / "fold_summary.json"
+    if resume and (not overwrite) and (not smoke_test) and rt.drive_sync_dir is not None and not (best_ckpt_path.exists() and summary_path.exists()):
+        restore_fold_from_drive(exp_cfg.name, cdir, odir, rt.drive_sync_dir)
     if overwrite and not resume:
         for p_stale in (last_ckpt_path, best_ckpt_path, summary_path):
             p_stale.unlink(missing_ok=True)
-    elif not resume and best_ckpt_path.exists() and summary_path.exists():
+    elif (not overwrite) and (not smoke_test) and best_ckpt_path.exists() and summary_path.exists():
         with summary_path.open("r", encoding="utf-8") as f:
             existing = json.load(f)
         if existing.get("completed", False):
@@ -933,6 +940,7 @@ def train_v2_fold(
         allowed_time_indices=eval_time_indices,
         scalers_path=scalers_path,
         pixel_clim_path=pixel_clim_path,
+        shared_ram_source=train_ds,
     )
     df_all = load_enriched_ground_obs(exp_cfg.data.compiled_dir, exp_cfg.data.downscale_dir)
     eval_folds = tuple(range(n_folds)) if mode == "temporal_holdout" else (eval_fold,)
@@ -1100,18 +1108,19 @@ def train_v2_fold(
         h_g, w_g = train_ds.grid_shape
         p_w = min(v2.patch_size, h_g, w_g)
         c_in = int(train_ds.n_channels)
-        tr_shape = (v2.batch_size, c_in, p_w, p_w) if effective_seq_len == 1 else (v2.batch_size, c_in, effective_seq_len, p_w, p_w)
+        n_st_ch = int(train_ds.static_norm.shape[0])
+        tr_shape = (eff_micro_bs, c_in, p_w, p_w) if effective_seq_len == 1 else (eff_micro_bs, c_in, effective_seq_len, p_w, p_w)
         x_tr = torch.zeros(tr_shape, dtype=torch.float32, device=dev)
-        sat_tr = torch.full((v2.batch_size, 1, p_w, p_w), 0.45, dtype=torch.float32, device=dev)
-        st_tr = torch.zeros((v2.batch_size, 8, p_w, p_w), dtype=torch.float32, device=dev)
-        pr_tr = torch.zeros((v2.batch_size, 5, p_w, p_w), dtype=torch.float32, device=dev) if v2.use_climate_prior else None
+        sat_tr = torch.full((eff_micro_bs, 1, p_w, p_w), 0.45, dtype=torch.float32, device=dev)
+        st_tr = torch.zeros((eff_micro_bs, n_st_ch, p_w, p_w), dtype=torch.float32, device=dev)
+        pr_tr = torch.zeros((eff_micro_bs, 5, p_w, p_w), dtype=torch.float32, device=dev) if v2.use_climate_prior else None
         if use_cl:
             x_tr = x_tr.contiguous(memory_format=torch.channels_last)
             st_tr = st_tr.contiguous(memory_format=torch.channels_last)
             if pr_tr is not None:
                 pr_tr = pr_tr.contiguous(memory_format=torch.channels_last)
         model.train()
-        with amp_autocast(dev, enabled=use_amp):
+        with amp_autocast(dev, enabled=use_amp, dtype=resolved_amp_dtype):
             p1, p2 = _model_forward_pair(
                 model,
                 x_tr,
@@ -1125,17 +1134,17 @@ def train_v2_fold(
         model.zero_grad(set_to_none=True)
         del x_tr, sat_tr, st_tr, pr_tr, p1, p2
 
-        ev_shape = (v2.eval_batch_size, c_in, h_g, w_g) if effective_seq_len == 1 else (v2.eval_batch_size, c_in, effective_seq_len, h_g, w_g)
+        ev_shape = (eff_eval_bs, c_in, h_g, w_g) if effective_seq_len == 1 else (eff_eval_bs, c_in, effective_seq_len, h_g, w_g)
         ev_dtype = torch.float16 if (use_amp and effective_seq_len > 1) else torch.float32
         model.eval()
-        with torch.inference_mode(), amp_autocast(dev, enabled=use_amp):
+        with torch.inference_mode(), amp_autocast(dev, enabled=use_amp, dtype=resolved_amp_dtype):
             x_ev = torch.zeros(ev_shape, dtype=ev_dtype, device=dev)
             if use_cl:
                 x_ev = x_ev.contiguous(memory_format=torch.channels_last)
-            sat_ev = preproc_ev.theta_sat.expand(v2.eval_batch_size, -1, -1, -1)
-            st_ev = (preproc_ev.static_norm_cl if use_cl else preproc_ev.static_norm).expand(v2.eval_batch_size, -1, -1, -1)
+            sat_ev = preproc_ev.theta_sat.expand(eff_eval_bs, -1, -1, -1)
+            st_ev = (preproc_ev.static_norm_cl if use_cl else preproc_ev.static_norm).expand(eff_eval_bs, -1, -1, -1)
             pr_ev = (
-                (preproc_ev.prior_norm_cl if use_cl else preproc_ev.prior_norm).expand(v2.eval_batch_size, -1, -1, -1)
+                (preproc_ev.prior_norm_cl if use_cl else preproc_ev.prior_norm).expand(eff_eval_bs, -1, -1, -1)
                 if v2.use_climate_prior
                 else None
             )
@@ -1247,6 +1256,8 @@ def train_v2_fold(
         def _on_interrupt() -> None:
             print(f"\n[Interrupt] Saving atomic last.pt at epoch {cur_epoch + 1}/{epochs}...", flush=True)
             _save_last(cur_epoch, ep_done=False, comp=False)
+            if rt.drive_sync_dir is not None:
+                sync_fold_to_drive(exp_cfg.name, cdir, odir, None, rt.drive_sync_dir)
 
         use_bar = bool(show_progress and sys.stderr.isatty())
 
@@ -1391,6 +1402,7 @@ def train_v2_fold(
                         pad_eval_bs=pad_eval_bs,
                         bias_slot_map=bias_slot_map,
                         amp_dtype=resolved_amp_dtype,
+                        eval_batch_size=eff_eval_bs,
                     )
                     if dev.type == "cuda" and effective_seq_len > 1:
                         torch.cuda.empty_cache()
@@ -1655,6 +1667,7 @@ def train_v2_fold(
                         fast_eval=True,
                         pad_eval_bs=pad_eval_bs,
                         amp_dtype=resolved_amp_dtype,
+                        eval_batch_size=eff_eval_bs,
                     )
                     if dev.type == "cuda" and effective_seq_len > 1:
                         torch.cuda.empty_cache()
@@ -1839,6 +1852,7 @@ def train_v2_fold(
             fast_eval=False,
             pad_eval_bs=pad_eval_bs,
             amp_dtype=resolved_amp_dtype,
+            eval_batch_size=eff_eval_bs,
         )
         if dev.type == "cuda" and effective_seq_len > 1:
             torch.cuda.empty_cache()
@@ -1956,7 +1970,7 @@ def train_v2_fold(
         _atomic_write_json(summary_path, summary)
         _atomic_write_json(odir / f"summary_{mode}_fold_{fold}{run_name_suffix}.json", summary)
         if rt.drive_sync_dir is not None:
-            sync_artifacts_to_drive([cdir, odir, exp_cfg.data.mlflow_db], rt.drive_sync_dir)
+            sync_fold_to_drive(exp_cfg.name, cdir, odir, exp_cfg.data.mlflow_db, rt.drive_sync_dir)
         return summary
 
 

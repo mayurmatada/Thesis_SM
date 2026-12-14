@@ -113,7 +113,7 @@ class _CDLPhenologyStem(nn.Module):
         self,
         cdl_channels: int,
         out_channels: int,
-        phenology_base_indices: Sequence[int] = (6, 7, 22, 23),
+        phenology_base_indices: Sequence[int] = (5, 6, 22, 23),
         norm_groups: int = 8,
     ) -> None:
         super().__init__()
