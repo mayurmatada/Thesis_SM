@@ -307,8 +307,10 @@ class TestGeeExport(unittest.TestCase):
         self.assertNotIn(10, image_ctor_args)
         self.assertGreaterEqual(len(reduce_calls), 4)
         for call in reduce_calls:
-            self.assertEqual(call.get("maxPixels"), 16384)
+            self.assertIn(call.get("maxPixels"), (1024, 16384))
             self.assertTrue(call.get("bestEffort"))
+        self.assertIn(16384, [c.get("maxPixels") for c in reduce_calls])
+        self.assertIn(1024, [c.get("maxPixels") for c in reduce_calls])
 
     def test_save_collection_manifest_skips_when_existing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

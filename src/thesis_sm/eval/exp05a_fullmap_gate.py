@@ -1,0 +1,634 @@
+"""Full-map mu_hat_UNet(pixel) and 9 km consistency promotion-gate audit for EXP-05A hybrids."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any, Sequence
+
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+import torch
+import yaml
+
+from thesis_sm.eval.baselines import Streaming9kmAccumulator
+from thesis_sm.eval.blend_screen import ubrmse, within_ubrmse
+from thesis_sm.modeling.batch_runner import _apply_experiment_overrides
+from thesis_sm.modeling.config import ExperimentConfig, load_experiment_config
+from thesis_sm.modeling.dataset import PixelZGPUInputPreprocessor, PixelZTemporalDataset
+from thesis_sm.modeling.exp05a_anomaly_lgbm import EWM_SPANS
+from thesis_sm.modeling.runtime import EMA, amp_autocast, bootstrap_environment, get_device, load_checkpoint
+from thesis_sm.modeling.sensor_groups import compute_obs_weight_matrix
+from thesis_sm.modeling.train_v2 import _model_forward_pair, build_v2_model, compute_error_decomposition, unwrap_model
+
+DEFAULT_LOCKED_CHAMP_PREDS = Path("Outputs/Step4B/exp00_v2/local_unet/cv5_film_spca_sfam")
+DEFAULT_CHAMP_FOLD_UBRMSE: dict[int, float] = {
+    0: 0.07619,
+    1: 0.05874,
+    2: 0.06731,
+    3: 0.06884,
+    4: 0.06963,
+}
+
+
+def _log_progress(plog: Path, msg: str, mode: str = "a") -> None:
+    try:
+        with plog.open(mode, encoding="utf-8") as fh:
+            fh.write(msg + "\n")
+            fh.flush()
+    except OSError:
+        pass
+
+
+def _resolve_exp_config(
+    exp_id: str,
+    sweep_config: Path | None,
+    compiled_dir: Path,
+    downscale_dir: Path,
+) -> ExperimentConfig:
+    if sweep_config is not None and sweep_config.exists():
+        raw = yaml.safe_load(sweep_config.read_text(encoding="utf-8")) or {}
+        base_cfg_path = Path(raw.get("base_config", "configs/exp00_v2_local_unet.yaml"))
+        base_cfg = load_experiment_config(base_cfg_path)
+        default_v2 = raw.get("default_v2", {}) or {}
+        for exp_spec in raw.get("experiments", []) or []:
+            if str(exp_spec.get("id")) == str(exp_id):
+                merged = copy.deepcopy(exp_spec)
+                merged_v2 = dict(default_v2)
+                merged_v2.update(exp_spec.get("v2", {}) or {})
+                merged["v2"] = merged_v2
+                cfg = _apply_experiment_overrides(base_cfg, merged)
+                cfg.data.compiled_dir = compiled_dir
+                cfg.data.downscale_dir = downscale_dir
+                return cfg
+        if exp_id != "exp00_v2":
+            raise KeyError(f"Experiment '{exp_id}' not found in {sweep_config}")
+
+    cfg = load_experiment_config("configs/exp00_v2_local_unet.yaml")
+    cfg.v2.use_static_film = True
+    cfg.v2.use_spca = True
+    cfg.v2.spca_mode = "sensor_family"
+    cfg.data.compiled_dir = compiled_dir
+    cfg.data.downscale_dir = downscale_dir
+    return cfg
+
+
+def _open_memmap_sources(downscale_dir: Path) -> tuple[list[dict[str, Any]], np.ndarray | None, list[str], int, tuple[int, int]]:
+    sources: list[dict[str, Any]] = []
+    doy_arr: np.ndarray | None = None
+    doy_names: list[str] = ["sin_doy", "cos_doy"]
+    n_days = 0
+    grid_shape = (0, 0)
+
+    raw_meta_p = downscale_dir / "v2_raw_fp16_meta.json"
+    raw_dat_p = downscale_dir / "v2_raw_fp16.dat"
+    if raw_meta_p.exists() and raw_dat_p.exists():
+        meta = json.loads(raw_meta_p.read_text(encoding="utf-8"))
+        n_days = int(meta["n_days"])
+        grid_shape = (int(meta["grid_shape"][0]), int(meta["grid_shape"][1]))
+        ch_names = list(meta["spatial_channels"])
+        offsets = np.asarray(meta.get("offsets", [0.0] * len(ch_names)), dtype=np.float32)
+        mm = np.memmap(raw_dat_p, dtype=np.dtype(meta.get("dtype", "float16")), mode="r", shape=(n_days, len(ch_names), *grid_shape))
+        sources.append({"mm": mm, "channels": ch_names, "offsets": offsets})
+        doy_p = downscale_dir / "v2_raw_fp16_doy.npy"
+        if doy_p.exists():
+            doy_arr = np.load(doy_p).astype(np.float32)
+            doy_names = list(meta.get("doy_channels", ["sin_doy", "cos_doy"]))
+
+    ef_dir = downscale_dir / "extra_features"
+    for sdir, meta_name in (
+        (ef_dir / "mrms_precip", "mrms_meta.json"),
+        (ef_dir / "s1_sar", "meta.json"),
+        (ef_dir / "swir_flux", "meta.json"),
+    ):
+        mp = sdir / meta_name
+        if not mp.exists():
+            continue
+        meta = json.loads(mp.read_text(encoding="utf-8"))
+        dat_p = sdir / str(meta["dat_file"])
+        if not dat_p.exists():
+            continue
+        ch_names = list(meta["channel_names"])
+        sd_n_days = int(meta["n_days"])
+        sd_shape = (int(meta["grid_shape"][0]), int(meta["grid_shape"][1]))
+        if n_days == 0:
+            n_days, grid_shape = sd_n_days, sd_shape
+        mm = np.memmap(dat_p, dtype=np.dtype(meta.get("dtype", "float16")), mode="r", shape=(sd_n_days, len(ch_names), *sd_shape))
+        sources.append({"mm": mm, "channels": ch_names, "offsets": None})
+
+    return sources, doy_arr, doy_names, n_days, grid_shape
+
+
+def _extract_day_land_dict(
+    t: int,
+    sources: list[dict[str, Any]],
+    doy_arr: np.ndarray | None,
+    doy_names: list[str],
+    land_r: np.ndarray,
+    land_c: np.ndarray,
+    needed_base: set[str],
+) -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
+    for src in sources:
+        mm = src["mm"]
+        offs = src["offsets"]
+        slab = mm[t]
+        for j, name in enumerate(src["channels"]):
+            if name in needed_base or (name == "sm_surface" and "smap" in needed_base):
+                vals = slab[j, land_r, land_c].astype(np.float32, copy=False)
+                if offs is not None and float(offs[j]) != 0.0:
+                    vals = vals + float(offs[j])
+                if name in needed_base:
+                    out[name] = vals
+                if name == "sm_surface" and "smap" in needed_base:
+                    out["smap"] = vals
+    if doy_arr is not None:
+        t_clip = min(max(t, 0), len(doy_arr) - 1)
+        n_land = len(land_r)
+        for j, name in enumerate(doy_names):
+            if name in needed_base and j < doy_arr.shape[1]:
+                out[name] = np.full(n_land, float(doy_arr[t_clip, j]), dtype=np.float32)
+    return out
+
+
+def _evaluate_six_gates(
+    df_new: pd.DataFrame,
+    df_ref: pd.DataFrame,
+    r2_9km_new: float,
+    champ_ubrmse: float,
+    champ_bias: float,
+    champ_r2_9km: float,
+    champ_fold_ubrmse: dict[int, float] | None = None,
+    n_boot: int = 2000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    e_new = (df_new["pred_cal"] - df_new["obs"]).to_numpy(np.float64)
+    bias_new = float(np.mean(e_new))
+    ub_new = ubrmse(e_new)
+
+    decomp = compute_error_decomposition(df_new, ref_df=df_ref, n_boot=n_boot, seed=seed)
+    ci95 = decomp.get("delta_ubrmse_ci95", [float("nan"), float("nan")])
+
+    # Gate 1: mean held-out cal_ubRMSE improvement <= -0.0015 on >= 4/5 folds
+    fold_deltas: dict[int, float] = {}
+    n_folds_beating = 0
+    for k in sorted(df_new["fold"].unique().tolist()):
+        k_i = int(k)
+        sub_n = df_new[df_new["fold"] == k_i]
+        ub_n_k = ubrmse((sub_n["pred_cal"] - sub_n["obs"]).to_numpy(np.float64))
+        if champ_fold_ubrmse is not None and k_i in champ_fold_ubrmse:
+            ub_r_k = float(champ_fold_ubrmse[k_i])
+        else:
+            sub_r = df_ref[df_ref["fold"] == k_i]
+            ref_col = "pred_cal" if "pred_cal" in sub_r.columns else "pred"
+            ub_r_k = ubrmse((sub_r[ref_col] - sub_r["obs"]).to_numpy(np.float64))
+        d_k = ub_n_k - ub_r_k
+        fold_deltas[k_i] = float(d_k)
+        if d_k <= -0.0015:
+            n_folds_beating += 1
+    mean_fold_delta = float(np.mean(list(fold_deltas.values()))) if fold_deltas else float("nan")
+    gate1 = bool(mean_fold_delta <= -0.0015 and n_folds_beating >= 4)
+
+    # Gate 2: SOILSCAPE-1-cluster 95% CI excludes 0
+    gate2 = bool(np.isfinite(ci95[1]) and float(ci95[1]) < 0.0)
+
+    # Gate 3: |Bias_new| - |Bias_champ| <= 0.003
+    bias_diff = abs(bias_new) - abs(champ_bias)
+    gate3 = bool(bias_diff <= 0.003)
+
+    # Gate 4: R2_9km_champ - R2_9km_new <= 0.01
+    r2_9km_drop = float(champ_r2_9km - r2_9km_new)
+    gate4 = bool(np.isfinite(r2_9km_new) and r2_9km_drop <= 0.01)
+
+    # Gate 5: Zero regression on any individual network
+    ref_col = "pred_cal" if "pred_cal" in df_ref.columns else "pred"
+    net_metrics: dict[str, dict[str, float]] = {}
+    gate5 = True
+    for net in ("Mesonet", "ARM", "USCRN", "SOILSCAPE"):
+        sn = df_new[df_new["network"] == net]
+        sr = df_ref[df_ref["network"] == net]
+        if sn.empty or sr.empty:
+            continue
+        u_n = ubrmse((sn["pred_cal"] - sn["obs"]).to_numpy(np.float64))
+        u_r = ubrmse((sr[ref_col] - sr["obs"]).to_numpy(np.float64))
+        net_metrics[net] = {"new_ubrmse": u_n, "champ_ubrmse": u_r, "delta": u_n - u_r}
+        if u_n > u_r + 1e-6:
+            gate5 = False
+
+    # Gate 6: §5 error decomposition
+    gate6 = bool("within_ubrmse" in decomp and "between_std" in decomp)
+
+    all_pass = bool(gate1 and gate2 and gate3 and gate4 and gate5 and gate6)
+    return {
+        "all_gates_pass": all_pass,
+        "summary": {
+            "cal_ubrmse": ub_new,
+            "champ_ubrmse": champ_ubrmse,
+            "delta_ubrmse": ub_new - champ_ubrmse,
+            "bias": bias_new,
+            "champ_bias": champ_bias,
+            "r2_9km": r2_9km_new,
+            "champ_r2_9km": champ_r2_9km,
+            "within_ubrmse": float(decomp.get("within_ubrmse", float("nan"))),
+            "between_std": float(decomp.get("between_std", float("nan"))),
+            "do_no_harm_stations": decomp.get("do_no_harm_stations"),
+            "total_stations": decomp.get("total_stations"),
+            "delta_ubrmse_ci95": ci95,
+        },
+        "gates": {
+            "gate1_fold_improvement": {"pass": gate1, "n_folds_beating": n_folds_beating, "mean_delta": mean_fold_delta, "fold_deltas": fold_deltas},
+            "gate2_cluster_bootstrap_ci95": {"pass": gate2, "ci95": ci95},
+            "gate3_bias_stability": {"pass": gate3, "abs_bias_diff": bias_diff, "bias_new": bias_new},
+            "gate4_r2_9km": {"pass": gate4, "r2_9km_new": r2_9km_new, "r2_9km_drop": r2_9km_drop},
+            "gate5_network_non_regression": {"pass": gate5, "networks": net_metrics},
+            "gate6_error_decomposition": {"pass": gate6, "decomposition": decomp},
+        },
+    }
+
+
+def run_fullmap_promotion_gate(
+    hybrid_dir: str | Path,
+    exp_id: str,
+    ckpt_root: str | Path,
+    sweep_config: str | Path | None = Path("configs/colab_pruned_sweep.yaml"),
+    compiled_dir: str | Path = Path("Data/Oklahoma/Compiled"),
+    downscale_dir: str | Path = Path("Data/Oklahoma/Compiled/downscale"),
+    locked_champ_dir: str | Path = DEFAULT_LOCKED_CHAMP_PREDS,
+    stride: int = 5,
+    batch_size: int = 16,
+    n_folds: int = 5,
+    tag: str = "",
+    device: str = "auto",
+    champ_ubrmse: float = 0.06829,
+    champ_bias: float = 0.00518,
+    champ_r2_9km: float = 0.7517,
+    progress_log_path: str | Path = Path("/tmp/thesis_sm_progress.log"),
+) -> dict[str, Any]:
+    """Run full-map `mu_hat_UNet(pixel)` & `R2_9km` promotion-gate audit on an EXP-05A hybrid."""
+    bootstrap_environment()
+    t0 = time.perf_counter()
+    hdir = Path(hybrid_dir)
+    cdir = Path(compiled_dir)
+    ddir = Path(downscale_dir)
+    ckpt_dir = Path(ckpt_root)
+    plog = Path(progress_log_path)
+
+    _log_progress(plog, f"=== EXP-05A Full-Map Promotion Gate (hybrid={hdir}, exp_id={exp_id}, stride={stride}) ===", mode="w")
+    print(f"Starting EXP-05A full-map gate audit (progress -> {plog})", flush=True)
+
+    rep = json.loads((hdir / "exp05a_report.json").read_text(encoding="utf-8"))
+    x_cols: list[str] = list(rep["feature_cols"])
+    chosen_w: dict[int, float] = {int(k): float(v) for k, v in rep["chosen_weights"].items()}
+
+    boosters: dict[int, lgb.Booster] = {}
+    for k in range(n_folds):
+        bp = hdir / f"lgbm_fold_{k}.txt"
+        if not bp.exists():
+            raise FileNotFoundError(f"Missing saved LightGBM booster {bp}. Re-run train-exp05a-hybrid first.")
+        boosters[k] = lgb.Booster(model_file=str(bp))
+
+    exp_cfg = _resolve_exp_config(exp_id, Path(sweep_config) if sweep_config else None, cdir, ddir)
+    dev = get_device(None if device in (None, "", "auto") else device)
+    use_amp = bool(exp_cfg.runtime.use_amp and dev.type == "cuda")
+
+    meta = json.loads((cdir / "metadata.json").read_text(encoding="utf-8"))
+    t_total = int(meta["n_days"])
+    h, w = int(meta["grid_shape"][0]), int(meta["grid_shape"][1])
+    dyn_names = list(meta["dynamic_base_names"])
+    static_names = list(meta["static_names"])
+    i_sm = dyn_names.index("sm_surface")
+
+    valid_mask = np.load(ddir / "valid_land_mask.npy").astype(bool)
+    land_r, land_c = np.where(valid_mask)
+    n_land = int(len(land_r))
+    static_arr = np.load(cdir / "static_1km.npy").astype(np.float32)
+    theta_sat_land = static_arr[static_names.index("theta_sat"), land_r, land_c].astype(np.float32)
+
+    sampled_days = np.arange(0, t_total, max(1, int(stride)), dtype=np.int32)
+    sampled_set = set(sampled_days.tolist())
+    n_samp = len(sampled_days)
+
+    # 1. Load SMAP 9 km reference for sampled days
+    dyn_mm = np.memmap(cdir / "dynamic_base.dat", dtype=np.float32, mode="r", shape=(t_total, len(dyn_names), h, w))
+    smap_sampled = np.empty((n_samp, h, w), dtype=np.float32)
+    try:
+        for idx_t, t_val in enumerate(sampled_days.tolist()):
+            smap_sampled[idx_t] = np.where(valid_mask, dyn_mm[t_val, i_sm], np.nan)
+    finally:
+        del dyn_mm
+
+    # 2. Precompute full-map LGBM feature means & causal EWM across all days, predicting on sampled days
+    pxanom_cols = [c[:-7] for c in x_cols if c.endswith("_pxanom")]
+    ewm_specs: list[tuple[str, int, str]] = []
+    for c in x_cols:
+        for sp in EWM_SPANS:
+            suf = f"_ewm{sp}"
+            if c.endswith(suf):
+                ewm_specs.append((c[: -len(suf)], sp, c))
+                break
+    ewm_targets = sorted({b for b, _, _ in ewm_specs})
+    needed_base = {c for c in x_cols if not c.endswith("_pxanom") and not any(c.endswith(f"_ewm{sp}") for sp in EWM_SPANS)}
+    needed_base.update(pxanom_cols)
+    needed_base.update(ewm_targets)
+
+    sources, doy_arr, doy_names, _, _ = _open_memmap_sources(ddir)
+    px_sum = {b: np.zeros(n_land, dtype=np.float64) for b in pxanom_cols}
+    px_cnt = {b: np.zeros(n_land, dtype=np.int32) for b in pxanom_cols}
+
+    _log_progress(plog, f"[lgbm-prep] Computing pixel means across {t_total} days for {len(pxanom_cols)} pxanom cols...")
+    for t_val in range(t_total):
+        day_d = _extract_day_land_dict(t_val, sources, doy_arr, doy_names, land_r, land_c, set(pxanom_cols))
+        for b in pxanom_cols:
+            if b in day_d:
+                v = day_d[b]
+                fin = np.isfinite(v)
+                px_sum[b][fin] += v[fin]
+                px_cnt[b][fin] += 1
+    px_mean = {b: np.where(px_cnt[b] > 0, px_sum[b] / np.maximum(px_cnt[b], 1), 0.0).astype(np.float32) for b in pxanom_cols}
+
+    # Causal EWM state per (target, span)
+    ewm_num: dict[tuple[str, int], np.ndarray] = {}
+    ewm_den: dict[tuple[str, int], np.ndarray] = {}
+    for b, sp, _ in ewm_specs:
+        ewm_num[(b, sp)] = np.zeros(n_land, dtype=np.float32)
+        ewm_den[(b, sp)] = np.zeros(n_land, dtype=np.float32)
+
+    raw_lgbm_sampled = {k: np.empty((n_samp, n_land), dtype=np.float16) for k in range(n_folds)}
+    col_to_idx = {c: i for i, c in enumerate(x_cols)}
+    X_buf = np.full((n_land, len(x_cols)), np.nan, dtype=np.float32)
+
+    samp_pos = 0
+    _log_progress(plog, f"[lgbm-infer] Streaming causal EWM & predicting {n_samp} sampled days...")
+    for t_val in range(t_total):
+        day_d = _extract_day_land_dict(t_val, sources, doy_arr, doy_names, land_r, land_c, needed_base)
+        for b in ewm_targets:
+            if b not in day_d:
+                continue
+            v = day_d[b]
+            fin = np.isfinite(v)
+            for sp in EWM_SPANS:
+                if (b, sp) not in ewm_num:
+                    continue
+                alpha = np.float32(2.0 / (sp + 1.0))
+                one_m = np.float32(1.0 - alpha)
+                num = ewm_num[(b, sp)]
+                den = ewm_den[(b, sp)]
+                num[fin] = one_m * num[fin] + v[fin]
+                den[fin] = one_m * den[fin] + np.float32(1.0)
+
+        if t_val in sampled_set:
+            X_buf.fill(np.nan)
+            for c, j in col_to_idx.items():
+                if c in day_d:
+                    X_buf[:, j] = day_d[c]
+            for b in pxanom_cols:
+                cname = f"{b}_pxanom"
+                if cname in col_to_idx and b in day_d:
+                    X_buf[:, col_to_idx[cname]] = day_d[b] - px_mean[b]
+            for b, sp, cname in ewm_specs:
+                if cname in col_to_idx:
+                    den = ewm_den[(b, sp)]
+                    num = ewm_num[(b, sp)]
+                    X_buf[:, col_to_idx[cname]] = np.where(den > 0.0, num / np.maximum(den, 1e-12), np.nan)
+
+            for k in range(n_folds):
+                raw_lgbm_sampled[k][samp_pos] = boosters[k].predict(X_buf).astype(np.float16)
+            samp_pos += 1
+            if samp_pos % 100 == 0 or samp_pos == n_samp:
+                _log_progress(plog, f"[lgbm-infer] [{samp_pos}/{n_samp} | {100.0 * samp_pos / n_samp:.1f}%]")
+
+    # 3. U-Net full-grid inference + 9 km & porosity evaluation per fold
+    mu_unet_maps: dict[int, np.ndarray] = {}
+    spca_params: dict[int, tuple[str, np.ndarray, np.ndarray]] = {}
+    fold_r2_9km: dict[int, float] = {}
+    fold_unet_r2_9km: dict[int, float] = {}
+    total_por_viol = 0
+    total_por_count = 0
+    eff_tag = tag if tag else ("_film_spca_sfam" if exp_id == "exp00_v2" else "")
+
+    for k in range(n_folds):
+        ckpt_p = ckpt_dir / f"cv5_fold_{k}{eff_tag}" / "best.pt"
+        if not ckpt_p.exists():
+            raise FileNotFoundError(f"Checkpoint not found: {ckpt_p}")
+        ckpt = load_checkpoint(ckpt_p, map_location="cpu")
+        cfg_k = copy.deepcopy(exp_cfg)
+        ckpt_v2 = (ckpt.get("config") or {}).get("v2") or {}
+        for attr in (
+            "arch", "in_channels", "seq_len", "hidden_channels", "unet_channels",
+            "temporal_dilations", "norm_groups", "pad_multiple", "temporal_dropout",
+            "spatial_dropout", "use_static_film", "use_spca", "spca_mode", "static_noise_std", "static_dropout",
+            "film_mode", "use_climate_prior", "prior_noise_std", "porosity_head_mode", "head_temperature",
+            "extra_feature_dir", "extra_feature_channels",
+        ):
+            if attr in ckpt_v2:
+                val = ckpt_v2[attr]
+                if attr in ("unet_channels", "temporal_dilations"):
+                    val = tuple(int(v) for v in val)
+                elif attr == "extra_feature_channels":
+                    val = tuple(str(v) for v in val)
+                elif attr == "extra_feature_dir" and val is not None:
+                    val = Path(val)
+                setattr(cfg_k.v2, attr, val)
+
+        eff_seq = 1 if cfg_k.v2.arch == "local_res_attn_unet" else int(cfg_k.v2.seq_len)
+        use_cl = bool(cfg_k.runtime.use_channels_last and dev.type == "cuda" and eff_seq == 1)
+        ds = PixelZTemporalDataset(
+            compiled_dir=cdir,
+            downscale_dir=ddir,
+            val_fold=k,
+            allowed_folds=(k,),
+            seq_len=eff_seq,
+            patch_size=cfg_k.v2.patch_size,
+            slab_days=cfg_k.v2.slab_days,
+            year_stratified=False,
+            spca_mode=cfg_k.v2.spca_mode,
+            extra_feature_dir=cfg_k.v2.extra_feature_dir,
+            extra_feature_channels=cfg_k.v2.extra_feature_channels,
+            extra_sidecars=cfg_k.v2.extra_sidecars,
+            extra_static_path=cfg_k.v2.extra_static_path,
+            extra_static_channels=cfg_k.v2.extra_static_channels,
+        )
+        preproc = PixelZGPUInputPreprocessor(ds, device=dev, channels_last=use_cl, use_amp=use_amp)
+        model = build_v2_model(cfg_k, device=dev, in_channels=ds.n_channels, dataset=ds)
+        if use_cl:
+            model = model.to(memory_format=torch.channels_last)
+        model.load_state_dict(ckpt["model_state_dict"], strict=True)
+        model.eval()
+        ema = EMA(model, decay=cfg_k.v2.ema_decay)
+        if ckpt.get("ema_state_dict"):
+            ema.load_state_dict(ckpt["ema_state_dict"])
+
+        is_multigroup = bool(cfg_k.v2.use_spca and cfg_k.v2.spca_mode != "binary")
+        y_unet_land = np.empty((n_samp, n_land), dtype=np.float16)
+        day_to_pos = {int(t): i for i, t in enumerate(sampled_days.tolist())}
+        with torch.inference_mode():
+            with ema.average_parameters(model):
+                if is_multigroup:
+                    spca_mod = getattr(unwrap_model(model), "spca", None)
+                    if spca_mod is not None and hasattr(spca_mod, "get_group_params"):
+                        sc_t, sh_t = spca_mod.get_group_params()
+                        spca_params[k] = (
+                            str(cfg_k.v2.spca_mode),
+                            sc_t.detach().cpu().numpy().astype(np.float64),
+                            sh_t.detach().cpu().numpy().astype(np.float64),
+                        )
+                for batch in ds.iter_full_grid_batches(sampled_days, batch_size=batch_size, pin_memory=(dev.type == "cuda")):
+                    gb = preproc.transform_full_grid_batch(batch["raw_seq"], day_idx=batch["day_idx"])
+                    with amp_autocast(dev, enabled=use_amp):
+                        p_phys, _ = _model_forward_pair(
+                            model,
+                            gb["x_seq"],
+                            gb["theta_sat"],
+                            gb["x_static"],
+                            cfg_k.v2.use_static_film,
+                            x_prior=gb.get("x_prior"),
+                            use_climate_prior=cfg_k.v2.use_climate_prior,
+                        )
+                    arr = p_phys[:, 0].float().cpu().numpy()
+                    for b_i, d_val in enumerate(batch["day_idx"].tolist()):
+                        y_unet_land[day_to_pos[int(d_val)]] = arr[b_i, land_r, land_c].astype(np.float16)
+
+        mu_u_land = np.mean(y_unet_land.astype(np.float32), axis=0)
+        mu_l_land = np.mean(raw_lgbm_sampled[k].astype(np.float32), axis=0)
+        mu_map = np.full((h, w), np.nan, dtype=np.float32)
+        mu_map[land_r, land_c] = mu_u_land
+        mu_unet_maps[k] = mu_map
+
+        w_k = chosen_w[k]
+        acc_9km = Streaming9kmAccumulator(block_size=9, min_valid_frac=0.5)
+        acc_unet_9km = Streaming9kmAccumulator(block_size=9, min_valid_frac=0.5)
+        grid_buf = np.full((h, w), np.nan, dtype=np.float32)
+        unet_buf = np.full((h, w), np.nan, dtype=np.float32)
+        for idx_t in range(n_samp):
+            y_u_t = y_unet_land[idx_t].astype(np.float32)
+            a_u = y_u_t - mu_u_land
+            a_l = raw_lgbm_sampled[k][idx_t].astype(np.float32) - mu_l_land
+            y_hyb = mu_u_land + (1.0 - w_k) * a_u + w_k * a_l
+            total_por_viol += int(np.sum((y_hyb > theta_sat_land + 1e-4) | (y_hyb < 0.0)))
+            total_por_count += n_land
+            grid_buf[land_r, land_c] = y_hyb
+            unet_buf[land_r, land_c] = y_u_t
+            acc_9km.update(grid_buf, smap_sampled[idx_t], valid_mask)
+            acc_unet_9km.update(unet_buf, smap_sampled[idx_t], valid_mask)
+        c9 = acc_9km.finalize()
+        fold_r2_9km[k] = float(c9["r2_9km"])
+        fold_unet_r2_9km[k] = float(acc_unet_9km.finalize()["r2_9km"])
+        del raw_lgbm_sampled[k], y_unet_land, model, ema
+        _log_progress(plog, f"[fold {k + 1}/{n_folds}] full-map R2_9km={fold_r2_9km[k]:.4f} (unet_only={fold_unet_r2_9km[k]:.4f})")
+
+    r2_9km_new = float(np.mean(list(fold_r2_9km.values())))
+    r2_9km_unet_only = float(np.mean(list(fold_unet_r2_9km.values())))
+    porosity_viol_rate = float(total_por_viol / max(total_por_count, 1))
+
+    # 4. Re-score station-days with exact full-map mu_hat_UNet(pixel)
+    df_hyb = pd.concat([pd.read_parquet(hdir / f"preds_fold_{k}.parquet") for k in range(n_folds)], ignore_index=True)
+    mu_exact = np.empty(len(df_hyb), dtype=np.float64)
+    for k in range(n_folds):
+        mk = (df_hyb["fold"].to_numpy(np.int64) == k)
+        r_idx = df_hyb.loc[mk, "row"].to_numpy(np.int64)
+        c_idx = df_hyb.loc[mk, "col"].to_numpy(np.int64)
+        mu_phys_k = mu_unet_maps[k][r_idx, c_idx].astype(np.float64)
+        if k in spca_params:
+            spca_mode_k, sc_k, sh_k = spca_params[k]
+            sub_k = df_hyb.loc[mk]
+            nets_k = sub_k["network"] if "network" in sub_k.columns else [""] * len(sub_k)
+            w_obs = compute_obs_weight_matrix(nets_k, sub_k["sensor"], spca_mode_k)
+            eff_sc = w_obs @ sc_k
+            eff_sh = w_obs @ sh_k
+            mu_exact[mk] = mu_phys_k * eff_sc + eff_sh
+        else:
+            mu_exact[mk] = mu_phys_k
+
+    pred_col = "pred_cal" if "pred_cal" in df_hyb.columns else "pred"
+    # Reconstruct base neural prediction U = mu_old + a_unet, then re-center with mu_exact
+    u_orig = df_hyb["mu_unet_pixel"].to_numpy(np.float64) + df_hyb["a_unet"].to_numpy(np.float64)
+    a_unet_exact = u_orig - mu_exact
+    a_lgbm_sta = df_hyb["a_lgbm"].to_numpy(np.float64)
+    w_arr = np.array([chosen_w[int(k)] for k in df_hyb["fold"].to_numpy(np.int64)], dtype=np.float64)
+    df_hyb["mu_unet_pixel"] = mu_exact
+    df_hyb["a_unet"] = a_unet_exact
+    df_hyb["pred_cal"] = mu_exact + (1.0 - w_arr) * a_unet_exact + w_arr * a_lgbm_sta
+
+    lchamp = Path(locked_champ_dir)
+    if (lchamp / "preds_fold_0.parquet").exists():
+        df_ref = pd.concat([pd.read_parquet(lchamp / f"preds_fold_{k}.parquet") for k in range(n_folds)], ignore_index=True)
+        champ_fold_map = DEFAULT_CHAMP_FOLD_UBRMSE
+    else:
+        pdir = Path(rep.get("preds_dir", hdir))
+        df_ref = pd.concat([pd.read_parquet(pdir / f"preds_fold_{k}.parquet") for k in range(n_folds)], ignore_index=True)
+        champ_fold_map = None
+
+    gate_res = _evaluate_six_gates(
+        df_new=df_hyb,
+        df_ref=df_ref,
+        r2_9km_new=r2_9km_new,
+        champ_ubrmse=champ_ubrmse,
+        champ_bias=champ_bias,
+        champ_r2_9km=champ_r2_9km,
+        champ_fold_ubrmse=champ_fold_map,
+    )
+    gate_res["stride"] = int(stride)
+    gate_res["n_sampled_days"] = int(n_samp)
+    gate_res["fold_r2_9km"] = fold_r2_9km
+    gate_res["r2_9km_unet_only"] = r2_9km_unet_only
+    gate_res["fold_unet_r2_9km"] = fold_unet_r2_9km
+    gate_res["porosity_violation_rate"] = porosity_viol_rate
+    gate_res["elapsed_sec"] = float(time.perf_counter() - t0)
+
+    tmp = hdir / ".full_promotion_gate_report.json.tmp"
+    tmp.write_text(json.dumps(gate_res, indent=2, default=float), encoding="utf-8")
+    os.replace(tmp, hdir / "full_promotion_gate_report.json")
+    _log_progress(plog, f"[DONE] all_gates_pass={gate_res['all_gates_pass']} R2_9km={r2_9km_new:.4f}")
+    return gate_res
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description="EXP-05A Full-Map mu_UNet & 9 km Promotion Gate Audit")
+    ap.add_argument("--hybrid-dir", type=Path, required=True)
+    ap.add_argument("--exp-id", type=str, required=True)
+    ap.add_argument("--ckpt-root", type=Path, required=True)
+    ap.add_argument("--sweep-config", type=Path, default=Path("configs/colab_pruned_sweep.yaml"))
+    ap.add_argument("--compiled-dir", type=Path, default=Path("Data/Oklahoma/Compiled"))
+    ap.add_argument("--downscale-dir", type=Path, default=Path("Data/Oklahoma/Compiled/downscale"))
+    ap.add_argument("--locked-champ-dir", type=Path, default=DEFAULT_LOCKED_CHAMP_PREDS)
+    ap.add_argument("--stride", type=int, default=5)
+    ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--n-folds", type=int, default=5)
+    ap.add_argument("--tag", type=str, default="")
+    ap.add_argument("--device", type=str, default="auto")
+    args = ap.parse_args(argv)
+
+    res = run_fullmap_promotion_gate(
+        hybrid_dir=args.hybrid_dir,
+        exp_id=args.exp_id,
+        ckpt_root=args.ckpt_root,
+        sweep_config=args.sweep_config,
+        compiled_dir=args.compiled_dir,
+        downscale_dir=args.downscale_dir,
+        locked_champ_dir=args.locked_champ_dir,
+        stride=args.stride,
+        batch_size=args.batch_size,
+        n_folds=args.n_folds,
+        tag=args.tag,
+        device=args.device,
+    )
+    s = res["summary"]
+    g = res["gates"]
+    print(f"\n=== EXP-05A Full-Map Promotion Gate: {'PASS' if res['all_gates_pass'] else 'FAIL'} ===")
+    print(f"cal_ubRMSE : {s['cal_ubrmse']:.5f} (vs champ {s['champ_ubrmse']:.5f}, delta={s['delta_ubrmse']:+.5f})")
+    print(f"within/btw : {s['within_ubrmse']:.5f} / {s['between_std']:.5f} | Bias={s['bias']:+.5f} | R2_9km={s['r2_9km']:.4f}")
+    print(f"Gate 1 (folds): {g['gate1_fold_improvement']['pass']} ({g['gate1_fold_improvement']['n_folds_beating']}/5)")
+    print(f"Gate 2 (CI95) : {g['gate2_cluster_bootstrap_ci95']['pass']} ({[round(x, 5) for x in s['delta_ubrmse_ci95']]})")
+    print(f"Gate 3 (Bias) : {g['gate3_bias_stability']['pass']} (|diff|={g['gate3_bias_stability']['abs_bias_diff']:+.5f})")
+    print(f"Gate 4 (9km)  : {g['gate4_r2_9km']['pass']} (drop={g['gate4_r2_9km']['r2_9km_drop']:+.4f})")
+    print(f"Gate 5 (Nets) : {g['gate5_network_non_regression']['pass']}")
+    print(f"Gate 6 (Decomp): {g['gate6_error_decomposition']['pass']} | Do-No-Harm={s['do_no_harm_stations']}/{s['total_stations']}")
+
+
+if __name__ == "__main__":
+    main()

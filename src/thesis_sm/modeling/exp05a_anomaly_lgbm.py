@@ -196,6 +196,7 @@ def run_exp05a_anomaly_hybrid(
     features_df: pd.DataFrame | None = None,
     feature_cols: Sequence[str] = ("smap",),
     full_map_preds: pd.DataFrame | None = None,
+    full_map_mu: dict[int, np.ndarray] | None = None,
     downscale_dir: str | Path | None = None,
     out_dir: str | Path = Path("Outputs/Step4B/exp05a"),
     n_folds: int = 5,
@@ -273,7 +274,14 @@ def run_exp05a_anomaly_hybrid(
         tr = fold_arr != k
         te = fold_arr == k
 
-        if full_map_preds is not None:
+        if full_map_mu is not None and int(k) in full_map_mu:
+            mu_grid = np.asarray(full_map_mu[int(k)], dtype=np.float64)
+            r_te = df.loc[te, "row"].to_numpy(np.int64)
+            c_te = df.loc[te, "col"].to_numpy(np.int64)
+            mu_raw = mu_grid[r_te, c_te]
+            tr_fallback = float(np.mean(u_pred[tr]))
+            mu_te_pix = np.where(np.isfinite(mu_raw), mu_raw, tr_fallback)
+        elif full_map_preds is not None:
             tr_days = df.loc[tr, "time_idx"].unique().tolist()
             clim_df = compute_full_map_train_climatology(full_map_preds, train_time_indices=tr_days)
             merged_te = df.loc[te, ["row", "col"]].merge(clim_df, on=["row", "col"], how="left")
@@ -302,6 +310,7 @@ def run_exp05a_anomaly_hybrid(
             verbose=-1,
         )
         reg.fit(X_mat[tr][fin_tr], y_anom_tr[fin_tr])
+        reg.booster_.save_model(str(odir / f"lgbm_fold_{k}.txt"))
         importances += np.asarray(reg.feature_importances_, dtype=np.float64) / float(n_folds)
         raw_anom_te = reg.predict(X_mat[te]).astype(np.float64)
         # Center a_lgbm per pixel (zero obs used) so LGBM contributes pure zero-mean temporal anomaly
@@ -348,8 +357,10 @@ def run_exp05a_anomaly_hybrid(
     top_idx = np.argsort(importances)[::-1][:15]
     top_features = [(x_cols[int(i)], float(importances[int(i)])) for i in top_idx]
     report: dict[str, Any] = {
+        "preds_dir": str(pdir),
         "n_rows": int(len(df_out)),
         "n_features": int(len(x_cols)),
+        "feature_cols": x_cols,
         "champ_ubrmse": ubrmse(e_ref),
         "hybrid_ubrmse": ubrmse(e_hyb),
         "champ_within_ubrmse": within_ubrmse(e_ref, df_out["sta"].to_numpy()),
