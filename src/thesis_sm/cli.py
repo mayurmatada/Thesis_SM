@@ -469,15 +469,28 @@ def _cmd_sync_colab_data(args: argparse.Namespace) -> None:
 def _cmd_train_exp05a_hybrid(args: argparse.Namespace) -> None:
     from thesis_sm.modeling.exp05a_anomaly_lgbm import run_exp05a_anomaly_hybrid
 
+    downscale_dir = args.downscale_dir if str(args.downscale_dir).strip() else None
     rep = run_exp05a_anomaly_hybrid(
         preds_dir=args.preds_dir,
+        downscale_dir=downscale_dir,
         out_dir=args.out_dir,
         n_jobs=args.n_jobs,
     )
     print(
-        f"EXP-05A hybrid ubRMSE={rep['hybrid_ubrmse']:.5f} (delta={rep['delta_ubrmse']:+.5f}, CI95={rep['delta_ubrmse_ci95']})",
+        f"EXP-05A ({rep['n_features']} features): champ={rep['champ_ubrmse']:.5f} -> "
+        f"hybrid={rep['hybrid_ubrmse']:.5f} (delta={rep['delta_ubrmse']:+.5f}, "
+        f"CI95={[round(x, 5) for x in rep['delta_ubrmse_ci95']]}) | "
+        f"within={rep['champ_within_ubrmse']:.5f} -> {rep['within_ubrmse']:.5f}",
         flush=True,
     )
+    print(f"Chosen weights: {rep['chosen_weights']}", flush=True)
+    for f_idx, fd in sorted(rep["fold_deltas"].items()):
+        print(
+            f"  Fold {f_idx}: champ={fd['champ_ubrmse']:.5f} hybrid={fd['hybrid_ubrmse']:.5f} "
+            f"delta={fd['delta_ubrmse']:+.5f} (w={fd['weight']:.2f})",
+            flush=True,
+        )
+    print("Top 10 features:", [f"{k}({v:.0f})" for k, v in rep["top_features"][:10]], flush=True)
 
 
 def _cmd_batch_run(args: argparse.Namespace) -> None:
@@ -866,6 +879,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Train 5-fold EXP-05A decomposed anomaly LightGBM hybrid",
     )
     p_e05a.add_argument("--preds-dir", type=Path, default=Path("Outputs/Step4B/exp00_v2/local_unet/cv5_film_spca_sfam"))
+    p_e05a.add_argument("--downscale-dir", type=str, default="Data/Oklahoma/Compiled/downscale")
     p_e05a.add_argument("--out-dir", type=Path, default=Path("Outputs/Step4B/exp05a"))
     p_e05a.add_argument("--n-jobs", type=int, default=4)
     p_e05a.set_defaults(func=_cmd_train_exp05a_hybrid)
