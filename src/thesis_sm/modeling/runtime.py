@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import datetime as dt
 import math
 import os
 import random
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -169,10 +173,11 @@ def detect_hardware_profile(
         return HardwareProfile("colab_t4", "fp16", True, True, ram_ok, 32, 1, 64, 4, True, 2, 2)
     if ov == "colab_l4":
         # Eager bf16 + channels_last + TF32 + cuDNN benchmark avoids ~140s/arch Inductor warmup
-        # on 280K-1.2M U-Nets while running ~1-1.5s/epoch.
-        return HardwareProfile("colab_l4", "bf16", True, False, ram_ok, 64, 1, 128, 8, False, 5, 2)
+        # on 280K-1.2M U-Nets while running ~1-1.5s/epoch. eval_batch_size=64 saturates L4 SMs
+        # (~3M px/batch) while halving pinned RAM & VRAM vs 128.
+        return HardwareProfile("colab_l4", "bf16", True, False, ram_ok, 64, 1, 64, 8, False, 5, 2)
     if ov == "colab_a100_g4":
-        return HardwareProfile("colab_a100_g4", "bf16", True, False, ram_ok, 64, 1, 192, 8, False, 5, 2)
+        return HardwareProfile("colab_a100_g4", "bf16", True, False, ram_ok, 64, 1, 96, 8, False, 5, 2)
     raise ValueError(
         f"Unknown hardware_profile {override!r}; expected auto, cpu, rtx_4gb, gpu_12gb, colab_t4, colab_l4, or colab_a100_g4"
     )
@@ -194,7 +199,7 @@ def scale_ema_decay_for_batch(base_decay: float, effective_batch_size: int, ref_
 
 
 def sync_artifacts_to_drive(src_paths: Sequence[Path], drive_sync_dir: Path | None) -> list[Path]:
-    """Atomically sync artifact files/directories into `drive_sync_dir` (for Colab Drive backup)."""
+    """Incrementally & atomically sync artifact files/directories into `drive_sync_dir` (for Colab Drive backup)."""
     if drive_sync_dir is None:
         return []
     dst_root = Path(drive_sync_dir)
@@ -202,6 +207,14 @@ def sync_artifacts_to_drive(src_paths: Sequence[Path], drive_sync_dir: Path | No
     synced: list[Path] = []
 
     def _copy_file_atomic(src_f: Path, dst_f: Path) -> None:
+        src_st = src_f.stat()
+        if dst_f.exists():
+            try:
+                dst_st = dst_f.stat()
+                if dst_st.st_size == src_st.st_size and dst_st.st_mtime >= src_st.st_mtime - 1e-3:
+                    return
+            except OSError:
+                pass
         dst_f.parent.mkdir(parents=True, exist_ok=True)
         tmp_f = dst_f.with_name(f".{dst_f.name}.tmp")
         shutil.copy2(src_f, tmp_f)
@@ -223,6 +236,65 @@ def sync_artifacts_to_drive(src_paths: Sequence[Path], drive_sync_dir: Path | No
                     _copy_file_atomic(sub, dst_dir / rel)
             synced.append(dst_dir)
     return synced
+
+
+_DRIVE_SYNC_LOCK = threading.Lock()
+_DRIVE_SYNC_EXEC: ThreadPoolExecutor | None = None
+_DRIVE_SYNC_FUTURES: list[Future[Any]] = []
+
+
+def flush_drive_sync() -> None:
+    """Wait for all queued background Drive sync tasks to finish."""
+    with _DRIVE_SYNC_LOCK:
+        futs = list(_DRIVE_SYNC_FUTURES)
+        _DRIVE_SYNC_FUTURES.clear()
+    for fut in futs:
+        try:
+            fut.result()
+        except Exception as exc:
+            print(f"[DriveSync] Warning: background sync failed ({type(exc).__name__}: {exc})", flush=True)
+
+
+def _shutdown_drive_sync() -> None:
+    flush_drive_sync()
+    global _DRIVE_SYNC_EXEC
+    with _DRIVE_SYNC_LOCK:
+        ex = _DRIVE_SYNC_EXEC
+        _DRIVE_SYNC_EXEC = None
+    if ex is not None:
+        ex.shutdown(wait=True)
+
+
+atexit.register(_shutdown_drive_sync)
+
+
+def enqueue_fold_drive_sync(
+    exp_name: str,
+    cdir: Path,
+    odir: Path,
+    mlflow_db: Path | None,
+    drive_sync_dir: Path | None,
+    tensorboard_run_dir: Path | None = None,
+) -> None:
+    """Queue `sync_fold_to_drive` on a single background thread so the GPU starts the next fold immediately."""
+    if drive_sync_dir is None:
+        return
+    global _DRIVE_SYNC_EXEC
+    with _DRIVE_SYNC_LOCK:
+        # Prune completed futures
+        _DRIVE_SYNC_FUTURES[:] = [f for f in _DRIVE_SYNC_FUTURES if not f.done()]
+        if _DRIVE_SYNC_EXEC is None:
+            _DRIVE_SYNC_EXEC = ThreadPoolExecutor(max_workers=1, thread_name_prefix="drive_sync")
+        fut = _DRIVE_SYNC_EXEC.submit(
+            sync_fold_to_drive,
+            exp_name,
+            Path(cdir),
+            Path(odir),
+            Path(mlflow_db) if mlflow_db is not None else None,
+            Path(drive_sync_dir),
+            Path(tensorboard_run_dir) if tensorboard_run_dir is not None else None,
+        )
+        _DRIVE_SYNC_FUTURES.append(fut)
 
 
 def sync_fold_to_drive(
@@ -487,12 +559,22 @@ def load_checkpoint(path: str | Path, map_location: str | torch.device = "cpu") 
 
 @contextlib.contextmanager
 def save_on_interrupt(save_fn: Callable[[], None]) -> Iterator[None]:
-    """Invoke `save_fn()` atomically before propagating KeyboardInterrupt."""
+    """Invoke `save_fn()` atomically before propagating KeyboardInterrupt or SIGTERM."""
+    prev_sigterm = None
+    in_main = threading.current_thread() is threading.main_thread()
+    if in_main and hasattr(signal, "SIGTERM"):
+        def _handle_sigterm(signum: int, frame: Any) -> None:
+            raise KeyboardInterrupt(f"Received signal {signum}")
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         yield
     except KeyboardInterrupt:
         save_fn()
         raise
+    finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def _flatten_dict(d: dict[str, Any], prefix: str = "") -> dict[str, Any]:

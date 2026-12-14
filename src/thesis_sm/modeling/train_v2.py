@@ -41,6 +41,8 @@ from thesis_sm.modeling.runtime import (
     bootstrap_environment,
     build_adamw,
     detect_hardware_profile,
+    enqueue_fold_drive_sync,
+    flush_drive_sync,
     get_available_ram_gb,
     get_device,
     load_checkpoint,
@@ -778,7 +780,7 @@ def generate_v2_sanity_maps(
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     tmp_png = out_png.with_name(out_png.name + ".tmp.png")
-    fig.savefig(tmp_png, dpi=150)
+    fig.savefig(tmp_png, dpi=110)
     plt.close(fig)
     os.replace(tmp_png, out_png)
 
@@ -848,6 +850,7 @@ def train_v2_fold(
     best_ckpt_path = cdir / "best.pt"
     summary_path = cdir / "fold_summary.json"
     if resume and (not overwrite) and (not smoke_test) and rt.drive_sync_dir is not None and not (best_ckpt_path.exists() and summary_path.exists()):
+        flush_drive_sync()
         restore_fold_from_drive(exp_cfg.name, cdir, odir, rt.drive_sync_dir)
     if overwrite and not resume:
         for p_stale in (last_ckpt_path, best_ckpt_path, summary_path):
@@ -1079,12 +1082,14 @@ def train_v2_fold(
     epochs_no_improve = 0
     history: list[dict[str, Any]] = []
     resumed_run_id: str | None = None
+    resumed_from_last = False
     acc_wall = 0.0
 
     if resume and last_ckpt_path.exists():
         ckpt = load_checkpoint(last_ckpt_path, map_location="cpu")
         model.load_state_dict(ckpt["model_state_dict"], strict=True)
         ema.load_state_dict(ckpt["ema_state_dict"])
+        ema.decay = float(effective_ema_decay)
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         if use_cl:
             for p, st in optimizer.state.items():
@@ -1098,7 +1103,7 @@ def train_v2_fold(
                 for sk, sv in list(st.items()):
                     if isinstance(sv, torch.Tensor) and sv.ndim == 4:
                         st[sk] = sv.contiguous(memory_format=target_fmt)
-        if use_amp and ckpt.get("scaler_state_dict"):
+        if use_grad_scaler and ckpt.get("scaler_state_dict"):
             scaler.load_state_dict(ckpt["scaler_state_dict"])
         if ckpt.get("bias_tracker_state_dict"):
             bias_tracker.load_state_dict(ckpt["bias_tracker_state_dict"])
@@ -1114,6 +1119,12 @@ def train_v2_fold(
         history = list(ckpt.get("history", []))
         resumed_run_id = ckpt.get("mlflow_run_id")
         acc_wall = float(ckpt.get("accumulated_wall_s", 0.0))
+        resumed_from_last = True
+        print(
+            f"[RESUME] v2 ({mode}) fold {fold} from {last_ckpt_path} -> "
+            f"epoch {start_epoch}/{epochs} (global_step={global_step}, prev_wall={acc_wall:.1f}s)",
+            flush=True,
+        )
 
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
@@ -1178,7 +1189,7 @@ def train_v2_fold(
         else None
     )
     run_t0 = time.monotonic()
-    cur_epoch = start_epoch
+    cur_epoch = min(start_epoch, max(0, epochs - 1))
 
     with (
         MLflowRunLogger(
@@ -1210,6 +1221,17 @@ def train_v2_fold(
                 ),
                 step=0,
             )
+            if resumed_from_last and history:
+                for h_row in history:
+                    h_ep = int(h_row.get("epoch", 0))
+                    h_metrics = {
+                        str(k): float(v)
+                        for k, v in h_row.items()
+                        if k != "epoch" and isinstance(v, (int, float))
+                    }
+                    tblog.log_metrics(h_metrics, step=h_ep, flush=False)
+                if tblog._writer is not None:
+                    tblog._writer.flush()
         if resumed_run_id is None:
             extra_ml_params: dict[str, Any] = {}
             if train_ds.extra_meta is not None:
@@ -1274,7 +1296,15 @@ def train_v2_fold(
             print(f"\n[Interrupt] Saving atomic last.pt at epoch {cur_epoch + 1}/{epochs}...", flush=True)
             _save_last(cur_epoch, ep_done=False, comp=False)
             if rt.drive_sync_dir is not None:
-                sync_fold_to_drive(exp_cfg.name, cdir, odir, None, rt.drive_sync_dir)
+                flush_drive_sync()
+                sync_fold_to_drive(
+                    exp_cfg.name,
+                    cdir,
+                    odir,
+                    None,
+                    rt.drive_sync_dir,
+                    tensorboard_run_dir=tb_run_dir,
+                )
 
         use_bar = bool(show_progress and sys.stderr.isatty())
 
@@ -1871,6 +1901,8 @@ def train_v2_fold(
         fg_cache_buf = None
 
         # Finalize: if no feasible checkpoint was saved in this run (e.g. cv5 or infeasible), save current EMA
+        t_eval0 = time.monotonic()
+        saved_best_from_current = False
         if best_feasible_epoch < 0 or not best_ckpt_path.exists():
             save_checkpoint_atomic(
                 {
@@ -1884,11 +1916,13 @@ def train_v2_fold(
                 },
                 best_ckpt_path,
             )
+            saved_best_from_current = True
 
-        best_ckpt = load_checkpoint(best_ckpt_path, map_location="cpu")
-        unwrap_model(model).load_state_dict(best_ckpt["model_state_dict"], strict=True)
-        if best_ckpt.get("ema_state_dict"):
-            ema.load_state_dict(best_ckpt["ema_state_dict"])
+        if not saved_best_from_current:
+            best_ckpt = load_checkpoint(best_ckpt_path, map_location="cpu")
+            unwrap_model(model).load_state_dict(best_ckpt["model_state_dict"], strict=True)
+            if best_ckpt.get("ema_state_dict"):
+                ema.load_state_dict(best_ckpt["ema_state_dict"])
 
         if dev.type == "cuda" and effective_seq_len > 1:
             torch.cuda.empty_cache()
@@ -2000,6 +2034,7 @@ def train_v2_fold(
         mlog.log_artifact(odir / map_name)
         tblog.log_image_file("sanity_maps/dry_med_wet", odir / map_name, step=epochs)
 
+        eval_wall = time.monotonic() - t_eval0
         total_wall = acc_wall + (time.monotonic() - run_t0)
         cal_ub_disp = float(final_m.get("cal_ubrmse", final_m["ubrmse"]))
         cal_r2_disp = float(final_m.get("cal_r2", final_m["r2"]))
@@ -2009,7 +2044,7 @@ def train_v2_fold(
             f"[Fold {fold} | DONE] cal_ubRMSE={cal_ub_disp:.5f} R2={cal_r2_disp:+.4f} "
             f"R2_9km={float(final_m.get('r2_9km', float('nan'))):+.4f} "
             f"within={float(w_ub_disp):.5f} between={float(b_sd_disp):.5f} | "
-            f"vram={peak_vram_gb(dev):.2f}G wall={total_wall:.1f}s",
+            f"eval={eval_wall:.1f}s vram={peak_vram_gb(dev):.2f}G wall={total_wall:.1f}s",
             flush=True,
         )
         summary = {
@@ -2047,7 +2082,7 @@ def train_v2_fold(
         _atomic_write_json(summary_path, summary)
         _atomic_write_json(odir / f"summary_{mode}_fold_{fold}{run_name_suffix}.json", summary)
         if rt.drive_sync_dir is not None:
-            sync_fold_to_drive(
+            enqueue_fold_drive_sync(
                 exp_cfg.name,
                 cdir,
                 odir,

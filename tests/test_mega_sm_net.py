@@ -39,6 +39,8 @@ def _make_synthetic_dataset(root: Path, n_days: int = 12, h: int = 36, w: int = 
     (cdir / "metadata.json").write_text(
         json.dumps(
             {
+                "n_days": n_days,
+                "grid_shape": [h, w],
                 "dates": dates,
                 "dynamic_base_names": list(PIXEL_Z_CHANNELS),
                 "lst_recon_4a_names": [],
@@ -95,8 +97,9 @@ def _make_synthetic_dataset(root: Path, n_days: int = 12, h: int = 36, w: int = 
 
     obs_rows = []
     for t in range(n_days):
-        obs_rows.append({"time_idx": t, "row": 4, "col": 4, "fold": 0, "network": "Mesonet", "station_id": "M1", "sensor": "HydraProbe", "obs": 0.25})
-        obs_rows.append({"time_idx": t, "row": h - 4, "col": 4, "fold": 1, "network": "ARM", "station_id": "A1", "sensor": "SMP1", "obs": 0.22})
+        d_str = f"2020-01-{t + 1:02d}"
+        obs_rows.append({"date": d_str, "time_idx": t, "row": 4, "col": 4, "fold": 0, "network": "Mesonet", "station_id": "M1", "sensor": "HydraProbe", "obs": 0.25})
+        obs_rows.append({"date": d_str, "time_idx": t, "row": h - 4, "col": 4, "fold": 1, "network": "ARM", "station_id": "A1", "sensor": "SMP1", "obs": 0.22})
     pd.DataFrame(obs_rows).to_parquet(ddir / "ground_station_obs.parquet", index=False)
 
     # Extra sidecar
@@ -377,6 +380,91 @@ class TestMegaSMNetAndRuntime(unittest.TestCase):
             drive_dir = tdir / "drive"
             sync_fold_to_drive("M1", cdir, odir, None, drive_dir, tensorboard_run_dir=tb_dir)
             self.assertTrue((drive_dir / "tensorboard" / "M1" / "cv5_fold0" / "events.out.tfevents.1").exists())
+
+            # Async Drive sync + flush
+            from thesis_sm.modeling.runtime import enqueue_fold_drive_sync, flush_drive_sync
+
+            (cdir / "best.pt").write_bytes(b"ckpt")
+            enqueue_fold_drive_sync("M1_async", cdir, odir, None, drive_dir, tensorboard_run_dir=tb_dir)
+            flush_drive_sync()
+            self.assertTrue((drive_dir / "Checkpoints" / "M1_async" / "fold_0" / "best.pt").exists())
+
+    def test_eval_direct_pinned_streaming_and_mid_fold_resume_with_stretched_epochs(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from thesis_sm.modeling.config import load_experiment_config
+        from thesis_sm.modeling.dataset import clear_shared_ram_cache
+        from thesis_sm.modeling.runtime import flush_drive_sync
+        from thesis_sm.modeling.train_v2 import train_v2_fold
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cdir, ddir, sc_dir = _make_synthetic_dataset(root, n_days=12, h=36, w=36)
+            sc_cfg = ExtraSidecarConfig(name="swir", dir=sc_dir, channels=("optram_str", "ndmi"), modality_group="swir_flux")
+            ds = PixelZTemporalDataset(cdir, ddir, val_fold=0, allowed_folds=(1,), seq_len=1, patch_size=16, extra_sidecars=(sc_cfg,), ram_resident=True)
+
+            # Verify direct zero-double-copy full-grid eval matches _read_selected_days (contiguous + gapped)
+            for days_test in (np.arange(0, 8, dtype=np.int32), np.array([0, 2, 5, 7, 9], dtype=np.int32)):
+                expected = ds._read_selected_days(days_test)
+                got_parts = [b["raw_seq"][:, 0].numpy().copy() for b in ds.iter_full_grid_batches(days_test, batch_size=2, pin_memory=False)]
+                got = np.concatenate(got_parts, axis=0)
+                np.testing.assert_array_equal(got, expected)
+
+            # End-to-end mid-fold resume when epoch budget stretches (e.g. stopped at ep 2 -> resumed to ep 4)
+            cfg = load_experiment_config("configs/exp00_v2_local_unet.yaml")
+            cfg.name = "resume_test"
+            cfg.data.compiled_dir = cdir
+            cfg.data.downscale_dir = ddir
+            cfg.data.checkpoints_dir = root / "ckpts"
+            cfg.data.outputs_dir = root / "outs"
+            cfg.data.n_folds = 2
+            cfg.v2.arch = "mega_sm_net"
+            cfg.v2.unet_channels = (16, 32)
+            cfg.v2.patch_size = 16
+            cfg.v2.use_static_film = True
+            cfg.v2.use_spca = True
+            cfg.v2.spca_mode = "sensor_family"
+            cfg.v2.extra_sidecars = (sc_cfg,)
+            cfg.v2.epochs = 2
+            cfg.v2.warmup_epochs = 1
+            cfg.v2.eval_batch_size = 4
+            cfg.runtime.hardware_profile = "cpu"
+            cfg.runtime.micro_batch_size = 2
+            cfg.runtime.grad_accum_steps = 1
+            cfg.runtime.use_compile = False
+            cfg.runtime.drive_sync_dir = root / "drive"
+            cfg.runtime.tensorboard_dir = root / "tb"
+
+            s1 = train_v2_fold(cfg, fold=0, mode="cv5", smoke_test=False, resume=False, overwrite=True, enable_mlflow=False, show_progress=False, device="cpu")
+            flush_drive_sync()
+            self.assertTrue(s1["completed"])
+            fold_cdir = cfg.data.checkpoints_dir / "cv5_fold_0"
+            self.assertTrue((fold_cdir / "last.pt").exists())
+
+            # Simulate interrupted mid-fold state (only last.pt exists; stretched epochs 2 -> 4)
+            (fold_cdir / "best.pt").unlink()
+            (fold_cdir / "fold_summary.json").unlink()
+            for p_drv in (root / "drive" / "Checkpoints" / "resume_test" / "cv5_fold_0").glob("*"):
+                if p_drv.name in ("best.pt", "fold_summary.json"):
+                    p_drv.unlink()
+            cfg.v2.epochs = 4
+
+            fake_writer = MagicMock()
+            fake_tb_mod = MagicMock()
+            fake_tb_mod.SummaryWriter.return_value = fake_writer
+            with patch.dict("sys.modules", {"torch.utils.tensorboard": fake_tb_mod}):
+                s2 = train_v2_fold(cfg, fold=0, mode="cv5", smoke_test=False, resume=True, overwrite=False, enable_mlflow=False, show_progress=False, device="cpu")
+            flush_drive_sync()
+            self.assertTrue(s2["completed"])
+            self.assertEqual(s2["best_epoch"], 3)
+            # Replayed epochs 0, 1 + new epochs 2, 3 + final test metrics at step 4
+            steps_logged = {call.kwargs.get("global_step") for call in fake_writer.add_scalar.call_args_list}
+            self.assertTrue({0, 1, 2, 3, 4}.issubset(steps_logged))
+            self.assertTrue((root / "drive" / "Checkpoints" / "resume_test" / "cv5_fold_0" / "fold_summary.json").exists())
+
+            # Subsequent call with resume=True must immediately skip completed fold
+            s3 = train_v2_fold(cfg, fold=0, mode="cv5", smoke_test=False, resume=True, overwrite=False, enable_mlflow=False, show_progress=False, device="cpu")
+            self.assertEqual(s3["best_epoch"], 3)
+            clear_shared_ram_cache()
 
 
 if __name__ == "__main__":

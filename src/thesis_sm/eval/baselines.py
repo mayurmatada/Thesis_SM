@@ -178,14 +178,31 @@ def atomic_write_parquet(df: pd.DataFrame, path: str | Path) -> Path:
     return out_path
 
 
+_ENRICHED_OBS_CACHE: dict[tuple[Any, ...], pd.DataFrame] = {}
+
+
 def load_enriched_ground_obs(compiled_dir: str | Path, downscale_dir: str | Path) -> pd.DataFrame:
-    """Load `ground_station_obs.parquet` and attach `obs`, `smap`, `clay_0_5`, and `lst_imputed_mask`."""
+    """Load `ground_station_obs.parquet` and attach `obs`, `smap`, `clay_0_5`, and `lst_imputed_mask` (mtime-cached)."""
     cdir = Path(compiled_dir)
     ddir = Path(downscale_dir)
 
     obs_path = ddir / "ground_station_obs.parquet"
     if not obs_path.exists():
         raise FileNotFoundError(f"Ground station observations parquet not found: {obs_path}")
+
+    fp16_dat = ddir / "v2_raw_fp16.dat"
+    mrms_dat_p = ddir / "extra_features" / "mrms_precip" / "mrms_precip_1km.dat"
+    cache_key = (
+        str(cdir.resolve()),
+        str(ddir.resolve()),
+        int(obs_path.stat().st_mtime_ns),
+        int(obs_path.stat().st_size),
+        int(fp16_dat.stat().st_mtime_ns) if fp16_dat.exists() else 0,
+        int(mrms_dat_p.stat().st_mtime_ns) if mrms_dat_p.exists() else 0,
+    )
+    cached_df = _ENRICHED_OBS_CACHE.get(cache_key)
+    if cached_df is not None:
+        return cached_df.copy()
 
     df = pd.read_parquet(obs_path)
     df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
@@ -301,7 +318,8 @@ def load_enriched_ground_obs(compiled_dir: str | Path, downscale_dir: str | Path
             finally:
                 del mrms_mm
 
-    return df
+    _ENRICHED_OBS_CACHE[cache_key] = df
+    return df.copy()
 
 
 def evaluate_raw_smap_baseline(

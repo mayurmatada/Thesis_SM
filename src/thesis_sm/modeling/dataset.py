@@ -35,13 +35,51 @@ from thesis_sm.modeling.sensor_groups import (
 
 _SHARED_RAM_LOCK = threading.Lock()
 _SHARED_RAM_CACHE: dict[tuple[str, tuple[int, ...], str, int, int], np.ndarray] = {}
+_SHARED_EVAL_PIN_KEY: tuple[int, int, int, int, str, bool] | None = None
+_SHARED_EVAL_PIN_SLOTS: list[dict[str, Any]] | None = None
 
 
 def clear_shared_ram_cache() -> None:
-    """Release all process-level shared read-only RAM arrays."""
+    """Release all process-level shared read-only RAM arrays and reusable pinned eval slots."""
+    global _SHARED_EVAL_PIN_KEY, _SHARED_EVAL_PIN_SLOTS
     with _SHARED_RAM_LOCK:
         _SHARED_RAM_CACHE.clear()
+        _SHARED_EVAL_PIN_KEY = None
+        _SHARED_EVAL_PIN_SLOTS = None
     gc.collect()
+
+
+def _get_shared_eval_pin_slots(
+    bs: int,
+    n_raw: int,
+    h: int,
+    w: int,
+    raw_dtype: torch.dtype,
+    use_pin: bool,
+    n_slots: int = 2,
+) -> list[dict[str, Any]]:
+    """Reuse page-locked full-grid eval buffers across folds to avoid repeated cudaHostAlloc pauses."""
+    global _SHARED_EVAL_PIN_KEY, _SHARED_EVAL_PIN_SLOTS
+    key = (int(bs), int(n_raw), int(h), int(w), str(raw_dtype), bool(use_pin))
+    with _SHARED_RAM_LOCK:
+        if _SHARED_EVAL_PIN_KEY == key and _SHARED_EVAL_PIN_SLOTS is not None:
+            return _SHARED_EVAL_PIN_SLOTS
+        # Release previous shape's pinned buffers before allocating new ones
+        _SHARED_EVAL_PIN_SLOTS = None
+        _SHARED_EVAL_PIN_KEY = None
+        slots: list[dict[str, Any]] = []
+        for _ in range(n_slots):
+            raw_buf = torch.empty((bs, 1, n_raw, h, w), dtype=raw_dtype, pin_memory=use_pin)
+            slots.append(
+                {
+                    "raw": raw_buf,
+                    "raw_np": raw_buf.numpy(),
+                    "event": torch.cuda.Event() if use_pin else None,
+                }
+            )
+        _SHARED_EVAL_PIN_KEY = key
+        _SHARED_EVAL_PIN_SLOTS = slots
+        return slots
 
 
 def load_ram_resident_memmap(
@@ -1420,6 +1458,43 @@ class PixelZTemporalDataset:
                     out[i, self.dsmap_raw_pos] = np.where(np.isfinite(sl), sl, self.dsmap_day0_fill)
         return out
 
+    def _read_selected_days_into(self, day_indices: Sequence[int] | np.ndarray, out_buf: np.ndarray) -> None:
+        """Read `day_indices` directly into pre-allocated `(len(day_indices), n_raw, H, W)` buffer (zero temp copy)."""
+        idx_arr = np.asarray(day_indices, dtype=np.int64)
+        n_sel = len(idx_arr)
+        if n_sel == 0:
+            return
+        n_base = self.n_base_raw
+        if self.use_fp16_cache and self.raw_mm is not None:
+            clamped = np.clip(idx_arr, 0, self.n_days - 1)
+            # Fast contiguous slice when days are strictly consecutive (common in full-grid eval)
+            is_contig = (n_sel == 1) or bool(np.all(np.diff(clamped) == 1))
+            if is_contig:
+                d0 = int(clamped[0])
+                d1 = d0 + n_sel
+                out_buf[:n_sel, :n_base] = self.raw_mm[d0:d1]
+                for entry in self.sidecar_entries:
+                    mm_e = entry["mm"]
+                    r0_e, r1_e = entry["raw_start"], entry["raw_end"]
+                    sl_e = entry["slice"]
+                    if sl_e is not None:
+                        out_buf[:n_sel, r0_e:r1_e] = mm_e[d0:d1, sl_e]
+                    else:
+                        out_buf[:n_sel, r0_e:r1_e] = mm_e[d0:d1][:, entry["sel_idx"]]
+            else:
+                np.take(self.raw_mm, clamped, axis=0, out=out_buf[:n_sel, :n_base])
+                for entry in self.sidecar_entries:
+                    mm_e = entry["mm"]
+                    r0_e, r1_e = entry["raw_start"], entry["raw_end"]
+                    sl_e = entry["slice"]
+                    if sl_e is not None:
+                        out_buf[:n_sel, r0_e:r1_e] = mm_e[clamped, sl_e]
+                    else:
+                        out_buf[:n_sel, r0_e:r1_e] = mm_e[clamped][:, entry["sel_idx"]]
+            return
+
+        out_buf[:n_sel] = self._read_selected_days(idx_arr)
+
     def _read_selected_days(self, day_indices: Sequence[int] | np.ndarray) -> np.ndarray:
         """Read non-contiguous day indices into `(len(day_indices), n_raw, H, W)` (`float16` if cached else `float32`)."""
         h, w = self.grid_shape
@@ -2282,20 +2357,7 @@ class PixelZTemporalDataset:
             h, w = self.grid_shape
             raw_dtype = torch.float16 if self.use_fp16_cache else torch.float32
             n_slots = 2
-            pin_key = (bs, use_pin)
-            grid_slots = self._fg_pin_slots.get(pin_key)
-            if grid_slots is None:
-                grid_slots = []
-                for _ in range(n_slots):
-                    raw_buf = torch.empty((bs, 1, self.n_raw, h, w), dtype=raw_dtype, pin_memory=use_pin)
-                    grid_slots.append(
-                        {
-                            "raw": raw_buf,
-                            "raw_np": raw_buf.numpy(),
-                            "event": torch.cuda.Event() if use_pin else None,
-                        }
-                    )
-                self._fg_pin_slots[pin_key] = grid_slots
+            grid_slots = _get_shared_eval_pin_slots(bs, self.n_raw, h, w, raw_dtype, use_pin, n_slots=n_slots)
             slot_i = 0
             chunks = [sorted_days[i : i + bs] for i in range(0, len(sorted_days), bs)]
             fg_map = self._fg_cache_map
@@ -2326,43 +2388,74 @@ class PixelZTemporalDataset:
                         if sl["event"] is not None:
                             sl["event"].record()
                 return
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                it = iter(chunks)
-                q: deque[tuple[np.ndarray, Any]] = deque()
-                for _ in range(min(2, len(chunks))):
-                    ch = next(it, None)
-                    if ch is None:
-                        break
-                    q.append((ch, pool.submit(self._read_selected_days, ch)))
-                try:
-                    while q:
-                        ch, fut = q.popleft()
-                        raw_arr = fut.result()
-                        nxt = next(it, None)
-                        if nxt is not None:
-                            q.append((nxt, pool.submit(self._read_selected_days, nxt)))
-                        cur_b = len(ch)
-                        sl = grid_slots[slot_i]
-                        slot_i = (slot_i + 1) % n_slots
+
+            if len(chunks) <= 1:
+                for ch in chunks:
+                    cur_b = len(ch)
+                    sl = grid_slots[0]
+                    if sl["event"] is not None:
+                        sl["event"].synchronize()
+                    self._read_selected_days_into(ch, sl["raw_np"][:cur_b, 0])
+                    try:
+                        yield {
+                            "day_idx": torch.as_tensor(ch, dtype=torch.int64),
+                            "raw_seq": sl["raw"][:cur_b],
+                        }
+                    finally:
                         if sl["event"] is not None:
-                            sl["event"].synchronize()
-                        sl["raw_np"][:cur_b, 0] = raw_arr
-                        del raw_arr
-                        try:
-                            yield {
-                                "day_idx": torch.as_tensor(ch, dtype=torch.int64),
-                                "raw_seq": sl["raw"][:cur_b],
-                            }
-                        finally:
-                            if sl["event"] is not None:
-                                sl["event"].record()
-                finally:
-                    while q:
-                        try:
-                            _, f = q.popleft()
-                            f.result()
-                        except Exception:
-                            pass
+                            sl["event"].record()
+                return
+
+            # True zero-double-copy overlapped background staging directly into pinned eval slots
+            free_q: queue.Queue[int | None] = queue.Queue()
+            for s_idx in range(n_slots):
+                free_q.put(s_idx)
+            ready_q: queue.Queue[tuple[int, np.ndarray] | tuple[str, Any]] = queue.Queue()
+            stop_evt = threading.Event()
+
+            def _eval_prep_worker() -> None:
+                try:
+                    for ch in chunks:
+                        if stop_evt.is_set():
+                            break
+                        s_w = free_q.get()
+                        if s_w is None or stop_evt.is_set():
+                            break
+                        sl_w = grid_slots[s_w]
+                        if sl_w["event"] is not None:
+                            sl_w["event"].synchronize()
+                        self._read_selected_days_into(ch, sl_w["raw_np"][: len(ch), 0])
+                        ready_q.put((s_w, ch))
+                    ready_q.put(("__DONE__", None))
+                except BaseException as exc:
+                    ready_q.put(("__ERR__", exc))
+
+            worker = threading.Thread(target=_eval_prep_worker, daemon=True)
+            worker.start()
+            try:
+                while True:
+                    item = ready_q.get()
+                    tag = item[0]
+                    if tag == "__DONE__":
+                        break
+                    if tag == "__ERR__":
+                        raise item[1]
+                    s_c = int(tag)
+                    ch_c = item[1]
+                    sl_c = grid_slots[s_c]
+                    try:
+                        yield {
+                            "day_idx": torch.as_tensor(ch_c, dtype=torch.int64),
+                            "raw_seq": sl_c["raw"][: len(ch_c)],
+                        }
+                    finally:
+                        if sl_c["event"] is not None:
+                            sl_c["event"].record()
+                        free_q.put(s_c)
+            finally:
+                stop_evt.set()
+                free_q.put(None)
+                worker.join(timeout=5.0)
             return
 
         slab_buckets: dict[int, list[int]] = {}
