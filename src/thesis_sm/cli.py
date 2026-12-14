@@ -12,7 +12,11 @@ from thesis_sm.data.compile_dataset import compile_all, verify_compiled_dataset
 from thesis_sm.data.downscale_dataset import prepare_downscale_dataset, verify_downscale_dataset
 from thesis_sm.data.gee_export import export_all, summarize_tasks, sync_drive
 from thesis_sm.data.ground_compile import compile_total_ground
-from thesis_sm.data.ground_ismn import compile_ismn_to_parquet
+from thesis_sm.data.ground_ismn import (
+    compile_ismn_directory,
+    compile_ismn_to_parquet,
+    extract_ismn_zips,
+)
 from thesis_sm.data.process_satellite import process_all_satellite
 from thesis_sm.data.registry import get_active_sources
 from thesis_sm.grid import MasterGrid
@@ -97,13 +101,96 @@ def _cmd_process_satellite(args: argparse.Namespace) -> None:
 
 
 def _cmd_compile_ismn(args: argparse.Namespace) -> None:
-    cfg = load_config(args.config)
-    compile_ismn_to_parquet(cfg, overwrite=args.overwrite)
+    if args.config is not None:
+        cfg = load_config(args.config)
+        raw_dir = args.raw_dir if args.raw_dir is not None else cfg.ismn_raw_dir
+        out_path = args.out if args.out is not None else cfg.ismn_parquet
+        dataset_label = cfg.region.name
+    else:
+        if args.raw_dir is None or args.out is None:
+            raise ValueError("compile-ismn requires either --config or both --raw-dir and --out.")
+        raw_dir = args.raw_dir
+        out_path = args.out
+        dataset_label = "Shared"
+
+    if args.extract_zips:
+        extracted = extract_ismn_zips(raw_dir)
+        print(f"Extracted {extracted} ISMN zip archive(s) under {raw_dir}")
+
+    variables = ("sm", "ts") if args.surface_only else None
+    max_depth_to_m = 0.15 if args.surface_only else None
+    compile_ismn_directory(
+        ismn_dir=raw_dir,
+        out_path=out_path,
+        dataset_label=dataset_label,
+        variables=variables,
+        max_depth_to_m=max_depth_to_m,
+        workers=args.workers,
+        overwrite=args.overwrite,
+    )
 
 
 def _cmd_compile_ground(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     compile_total_ground(cfg, overwrite=args.overwrite)
+
+
+def _cmd_scrape_texmesonet(args: argparse.Namespace) -> None:
+    import json
+    from thesis_sm.data.ground_texmesonet import probe_texmesonet_schema, scrape_texmesonet_5cm
+
+    if args.probe_only:
+        report = probe_texmesonet_schema(networks=tuple(args.networks))
+        print(json.dumps(report, indent=2, default=str))
+        return
+
+    window = None if args.full_day else (args.overpass_window_utc[0], args.overpass_window_utc[1])
+    out = scrape_texmesonet_5cm(
+        out_dir=args.out_dir,
+        networks=tuple(args.networks),
+        start_date=args.start_date,
+        end_date=args.end_date,
+        overpass_window_utc=window,
+        workers=args.workers,
+        smoke_test=args.smoke_test,
+        overwrite=args.overwrite,
+    )
+    print(f"TexMesonet 5 cm Parquet saved: {out}")
+
+
+def _cmd_audit_ground_coverage(args: argparse.Namespace) -> None:
+    from thesis_sm.data.ground_coverage import (
+        DEFAULT_CANDIDATE_BBOXES,
+        load_shared_ground_catalog,
+        parse_bbox_spec,
+        render_coverage_report,
+    )
+
+    shared_dir: Path = args.shared_dir
+    ismn_pq = args.ismn_parquet or (shared_dir / "ISMN_ground_data.parquet")
+    ok_pq = args.ok_mesonet_parquet or (shared_dir / "Oklahoma_Mesonet" / "mesonet_soil_moisture_derived.parquet")
+    txm_pq = args.texmesonet_parquet or (shared_dir / "TexMesonet" / "texmesonet_5cm.parquet")
+
+    catalog = load_shared_ground_catalog(
+        ismn_parquet=ismn_pq,
+        ok_mesonet_parquet=ok_pq,
+        texmesonet_parquet=txm_pq,
+        excluded_networks=tuple(args.exclude_networks),
+    )
+
+    if args.bbox:
+        candidate_bboxes = dict(parse_bbox_spec(spec) for spec in args.bbox)
+    else:
+        candidate_bboxes = dict(DEFAULT_CANDIDATE_BBOXES)
+
+    summary_path, map_path = render_coverage_report(
+        catalog,
+        candidate_bboxes,
+        args.out_dir,
+        block_size_km=args.block_size_km,
+    )
+    print(f"Ground coverage summary: {summary_path}")
+    print(f"Station map: {map_path}")
 
 
 def _cmd_compile_dataset(args: argparse.Namespace) -> None:
@@ -234,17 +321,21 @@ def _cmd_train_v2(args: argparse.Namespace) -> None:
     from thesis_sm.modeling.train_v2 import run_v2_experiment
 
     exp_cfg = load_experiment_config(args.config)
+    if getattr(args, "region_config", None) is not None:
+        from thesis_sm.modeling.config import apply_region_config_to_experiment
+
+        apply_region_config_to_experiment(exp_cfg, args.region_config)
     if args.use_static_film is not None:
         exp_cfg.v2.use_static_film = bool(args.use_static_film)
     if args.use_spca is not None:
         exp_cfg.v2.use_spca = bool(args.use_spca)
     if args.spca_mode is not None:
         exp_cfg.v2.spca_mode = str(args.spca_mode)
-    if exp_cfg.v2.spca_mode in ("network", "sensor_family"):
+    if exp_cfg.v2.spca_mode in ("network", "sensor_family", "sensor_family_v2"):
         if args.use_spca is None:
             exp_cfg.v2.use_spca = True
         elif args.use_spca == 0:
-            raise ValueError("--spca-mode network/sensor_family cannot be combined with --use-spca 0")
+            raise ValueError("--spca-mode network/sensor_family/sensor_family_v2 cannot be combined with --use-spca 0")
     if args.lambda_mass_raw is not None:
         exp_cfg.v2.lambda_mass_raw = float(args.lambda_mass_raw)
     if args.min_r2_9km is not None:
@@ -453,6 +544,21 @@ def _cmd_pack_colab_bundle(args: argparse.Namespace) -> None:
     print(f"Packed Colab bundle -> {out}", flush=True)
 
 
+def _cmd_pack_colab_step4a(args: argparse.Namespace) -> None:
+    from thesis_sm.config import load_config
+    from thesis_sm.data.extra_sidecars import pack_colab_step4a_bundle
+
+    cfg = load_config(args.config)
+    out = pack_colab_step4a_bundle(
+        cfg,
+        output_path=args.output,
+        rclone_dest=args.rclone_dest,
+        zstd_level=args.zstd_level,
+    )
+    size_mb = out.stat().st_size / (1024 ** 2)
+    print(f"Packed Colab Step 4A bundle -> {out} ({size_mb:.1f} MB)", flush=True)
+
+
 def _cmd_sync_colab_data(args: argparse.Namespace) -> None:
     from thesis_sm.config import load_config
     from thesis_sm.data.extra_sidecars import sync_colab_data_to_drive
@@ -467,9 +573,15 @@ def _cmd_sync_colab_data(args: argparse.Namespace) -> None:
 
 
 def _cmd_train_exp05a_hybrid(args: argparse.Namespace) -> None:
+    from thesis_sm.modeling.config import resolve_region_data_paths
     from thesis_sm.modeling.exp05a_anomaly_lgbm import run_exp05a_anomaly_hybrid
 
-    downscale_dir = args.downscale_dir if str(args.downscale_dir).strip() else None
+    if args.downscale_dir is not None:
+        downscale_dir: str | None = str(args.downscale_dir) if str(args.downscale_dir).strip() else None
+    elif getattr(args, "region_config", None) is not None:
+        downscale_dir = str(resolve_region_data_paths(args.region_config)["downscale_dir"])
+    else:
+        downscale_dir = "Data/Oklahoma/Compiled/downscale"
     rep = run_exp05a_anomaly_hybrid(
         preds_dir=args.preds_dir,
         downscale_dir=downscale_dir,
@@ -505,8 +617,89 @@ def _cmd_batch_run(args: argparse.Namespace) -> None:
         tensorboard_dir=None if args.no_tensorboard else args.tensorboard_dir,
         disable_tensorboard=bool(args.no_tensorboard),
         force_compile=args.compile_override,
+        region_config=args.region_config,
     )
     print(f"Batch queue complete ({len(rows)} experiments)", flush=True)
+
+
+def _cmd_train_step4a(args: argparse.Namespace) -> None:
+    from thesis_sm.config import load_config
+    from thesis_sm.modeling.step4a_lst import Step4ATrainConfig, run_step4a_pipeline
+
+    region_cfg = load_config(args.config)
+    train_cfg = Step4ATrainConfig(
+        folds=tuple(int(f) for f in args.folds),
+        epochs=int(args.epochs),
+        batch_size=args.batch_size,
+        hardware=args.hardware,
+        base_ch=int(args.base_ch),
+        smoke_test=bool(args.smoke_test),
+        infer_only=bool(args.infer_only),
+        run_inference=not bool(args.no_infer),
+        enable_mlflow=not bool(args.no_mlflow),
+        start_mlflow_ui=not bool(args.no_mlflow_ui),
+        mlflow_port=int(args.mlflow_port),
+        force_compile=args.compile_override,
+        ckpt_dir=args.ckpt_dir,
+        output_dir=args.output_dir,
+        device=args.device,
+    )
+    res = run_step4a_pipeline(region_cfg, train_cfg)
+    print(
+        f"Step 4A complete ({res['region']}, grid={res['grid_shape']}, profile={res['hardware_profile']}) -> "
+        f"lst={res['lst_recon_path']} | scalers_4b={res['scalers_4b_path']}",
+        flush=True,
+    )
+
+
+def _cmd_archive_region(args: argparse.Namespace) -> None:
+    from thesis_sm.config import load_config
+    from thesis_sm.data.archive_region import archive_region
+
+    cfg = load_config(args.config)
+    out_dir = args.out_dir or (Path("Archives") / cfg.region.name)
+    res = archive_region(
+        cfg,
+        out_dir=out_dir,
+        tiers=tuple(args.tiers),
+        level=args.level,
+        include_intermediates=bool(args.include_intermediates),
+        include_raw_stm=bool(args.include_raw_stm),
+        keep_checkpoints=tuple(args.keep_checkpoints),
+        dry_run=bool(args.dry_run),
+        overwrite=bool(args.overwrite),
+    )
+    prefix = "[DRY RUN] " if res["dry_run"] else ""
+    print(f"{prefix}Archive summary for {res['region']} -> {res['out_dir']}", flush=True)
+    for fname, meta in res["bundles"].items():
+        if res["dry_run"]:
+            mb = meta["uncompressed_bytes"] / (1024 * 1024)
+            print(f"  {fname} ({meta['tier']}): {meta['member_count']} files, {mb:.2f} MiB raw", flush=True)
+        else:
+            raw_mb = meta["uncompressed_bytes"] / (1024 * 1024)
+            zst_mb = meta["size_bytes"] / (1024 * 1024)
+            print(
+                f"  {fname} ({meta['tier']}): {meta['member_count']} files, "
+                f"{raw_mb:.2f} MiB -> {zst_mb:.2f} MiB zst | sha256={meta['sha256'][:12]}...",
+                flush=True,
+            )
+
+
+def _cmd_restore_region(args: argparse.Namespace) -> None:
+    from thesis_sm.data.archive_region import restore_region
+
+    res = restore_region(
+        archive_dir=args.archive_dir,
+        target_root=args.target_root,
+        tiers=tuple(args.tiers),
+        region_name=args.region,
+    )
+    print(f"Restored {len(res['restored'])} bundle(s) into {res['target_root']}", flush=True)
+    for fname, meta in res["restored"].items():
+        print(
+            f"  {fname} ({meta['tier']}): {meta['member_count']} files | sha256={meta['sha256'][:12]}...",
+            flush=True,
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -548,7 +741,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_proc.set_defaults(func=_cmd_process_satellite)
 
     p_ismn = sub.add_parser("compile-ismn", help="Scan ISMN .stm files -> ISMN_ground_data.parquet")
-    add_cfg(p_ismn)
+    p_ismn.add_argument("--config", type=Path, default=None, help="Path to region YAML config")
+    p_ismn.add_argument("--raw-dir", type=Path, default=None, help="Standalone raw ISMN directory (.stm / .zip)")
+    p_ismn.add_argument("--out", type=Path, default=None, help="Standalone output Parquet path")
+    p_ismn.add_argument(
+        "--surface-only",
+        action="store_true",
+        help="Filter to surface sm/ts probes (depth_to_m <= 0.15)",
+    )
+    p_ismn.add_argument("--workers", type=int, default=4, help="Parallel worker threads for .stm parsing")
+    p_ismn.add_argument(
+        "--extract-zips",
+        action="store_true",
+        help="Safely unpack any .zip archives under the raw directory first",
+    )
     p_ismn.add_argument("--overwrite", action="store_true")
     p_ismn.set_defaults(func=_cmd_compile_ismn)
 
@@ -557,11 +763,82 @@ def build_parser() -> argparse.ArgumentParser:
     p_grd.add_argument("--overwrite", action="store_true")
     p_grd.set_defaults(func=_cmd_compile_ground)
 
+    p_txm = sub.add_parser("scrape-texmesonet", help="Scrape TexMesonet (TWDB + WTM) 5 cm SM/TS from public S3")
+    p_txm.add_argument("--out-dir", type=Path, default=Path("Data/Shared/Ground_SM/TexMesonet"))
+    p_txm.add_argument("--networks", nargs="+", default=["TWDB", "WTM"], choices=["TWDB", "WTM"])
+    p_txm.add_argument("--start-date", default="2016-01-01")
+    p_txm.add_argument("--end-date", default="2025-12-31")
+    p_txm.add_argument("--overpass-window-utc", nargs=2, default=["10:00", "16:00"], metavar=("START", "END"))
+    p_txm.add_argument("--full-day", action="store_true", help="Keep all 24h rows instead of filtering to overpass window")
+    p_txm.add_argument("--workers", type=int, default=6)
+    p_txm.add_argument("--probe-only", action="store_true", help="Inspect S3 folders and 10 KB sample CSVs without scraping")
+    p_txm.add_argument("--smoke-test", action="store_true", help="Scrape a tiny 1-2 file sample per network")
+    p_txm.add_argument("--overwrite", action="store_true")
+    p_txm.set_defaults(func=_cmd_scrape_texmesonet)
+
+    p_aud_cov = sub.add_parser(
+        "audit-ground-coverage",
+        help="Audit shared 5 cm ground station coverage and evaluate candidate bounding boxes",
+    )
+    p_aud_cov.add_argument("--shared-dir", type=Path, default=Path("Data/Shared/Ground_SM"))
+    p_aud_cov.add_argument("--ismn-parquet", type=Path, default=None)
+    p_aud_cov.add_argument("--ok-mesonet-parquet", type=Path, default=None)
+    p_aud_cov.add_argument("--texmesonet-parquet", type=Path, default=None)
+    p_aud_cov.add_argument(
+        "--bbox",
+        nargs="+",
+        default=None,
+        metavar="NAME=W,S,E,N",
+        help="Candidate bounding boxes as name=west,south,east,north",
+    )
+    p_aud_cov.add_argument("--block-size-km", type=int, default=40)
+    p_aud_cov.add_argument("--exclude-networks", nargs="+", default=["PBO_H2O", "COSMOS"])
+    p_aud_cov.add_argument("--out-dir", type=Path, default=Path("Outputs/ground_coverage"))
+    p_aud_cov.set_defaults(func=_cmd_audit_ground_coverage)
+
     p_cmp = sub.add_parser("compile-dataset", help="Compile NetCDFs + ground targets -> Compiled memmaps & scalers")
     add_cfg(p_cmp)
     p_cmp.add_argument("--overwrite", action="store_true")
     p_cmp.add_argument("--recompute-scalers-4b", action="store_true")
     p_cmp.set_defaults(func=_cmd_compile_dataset)
+
+    p_s4a = sub.add_parser(
+        "train-step4a",
+        help="Train/infer region-portable Step 4A Rectified Flow LST reconstruction -> lst_recon_4a.dat & scalers_4b.json",
+    )
+    add_cfg(p_s4a)
+    p_s4a.add_argument("--folds", nargs="+", type=int, default=[0, 1, 2, 3, 4], help="Spatial folds to train/ensemble")
+    p_s4a.add_argument("--epochs", type=int, default=35, help="Max epochs per fold")
+    p_s4a.add_argument("--batch-size", default="auto", help="Micro-batch size or 'auto' for hardware profile")
+    p_s4a.add_argument(
+        "--hardware",
+        choices=["auto", "rtx_4gb", "gpu_12gb", "colab_t4", "colab_l4", "colab_a100_g4", "cpu"],
+        default="auto",
+    )
+    p_s4a.add_argument("--base-ch", type=int, default=64, help="U-Net base channels (default 64)")
+    p_s4a.add_argument("--ckpt-dir", type=Path, default=None, help="Override Step 4A checkpoint directory")
+    p_s4a.add_argument("--output-dir", type=Path, default=None, help="Override Step 4A output/MLflow directory")
+    p_s4a.add_argument("--device", default=None, help="Optional torch device override (e.g. cpu, cuda)")
+    p_s4a.add_argument("--smoke-test", action="store_true", help="Fast 1-fold, 1-epoch smoke test + inference")
+    p_s4a.add_argument("--infer-only", action="store_true", help="Skip training and run full-map inference + scalers_4b")
+    p_s4a.add_argument("--no-infer", action="store_true", help="Train only; skip full-map inference")
+    p_s4a.add_argument("--no-mlflow", action="store_true", help="Disable MLflow logging")
+    p_s4a.add_argument("--no-mlflow-ui", action="store_true", help="Do not auto-start local MLflow UI")
+    p_s4a.add_argument("--mlflow-port", type=int, default=5000, help="MLflow UI port")
+    p_s4a.add_argument(
+        "--compile",
+        dest="compile_override",
+        action="store_true",
+        default=None,
+        help="Force-enable torch.compile on CUDA",
+    )
+    p_s4a.add_argument(
+        "--no-compile",
+        dest="compile_override",
+        action="store_false",
+        help="Force-disable torch.compile",
+    )
+    p_s4a.set_defaults(func=_cmd_train_step4a)
 
     p_run = sub.add_parser("run-local", help="Run full local pipeline: satellite -> ISMN -> ground -> compile -> verify")
     add_cfg(p_run)
@@ -707,7 +984,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_v2.add_argument("--epochs", type=int, default=None)
     p_v2.add_argument("--use-static-film", type=int, choices=[0, 1], default=None)
     p_v2.add_argument("--use-spca", type=int, choices=[0, 1], default=None)
-    p_v2.add_argument("--spca-mode", choices=["binary", "network", "sensor_family"], default=None)
+    p_v2.add_argument("--spca-mode", choices=["binary", "network", "sensor_family", "sensor_family_v2"], default=None)
+    p_v2.add_argument(
+        "--region-config",
+        type=Path,
+        default=None,
+        help="Optional region PipelineConfig YAML to override compiled/downscale/sidecar paths",
+    )
     p_v2.add_argument("--lambda-mass-raw", type=float, default=None)
     p_v2.add_argument("--min-r2-9km", type=float, default=None)
     p_v2.add_argument("--tag", type=str, default="", help="Optional suffix for checkpoint/output/MLflow names")
@@ -865,6 +1148,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--rclone-dest", type=str, default=None)
     p_pack.set_defaults(func=_cmd_pack_colab_bundle)
 
+    p_pack4a = sub.add_parser(
+        "pack-colab-step4a",
+        help="Pack minimal Step 4A Compiled/ inputs (metadata, static, folds, scalers_4a, dynamic_base) into .tar.zst",
+    )
+    add_cfg(p_pack4a)
+    p_pack4a.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output archive path (default: Data/<region>/colab_step4a_bundle.tar.zst)",
+    )
+    p_pack4a.add_argument("--rclone-dest", type=str, default=None)
+    p_pack4a.add_argument("--zstd-level", type=int, default=3)
+    p_pack4a.set_defaults(func=_cmd_pack_colab_step4a)
+
     p_sync_colab = sub.add_parser(
         "sync-colab-data",
         help="Sync uncompressed Compiled/ (excluding downscale/proxies/) directly to Google Drive via rclone",
@@ -879,7 +1177,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Train 5-fold EXP-05A decomposed anomaly LightGBM hybrid",
     )
     p_e05a.add_argument("--preds-dir", type=Path, default=Path("Outputs/Step4B/exp00_v2/local_unet/cv5_film_spca_sfam"))
-    p_e05a.add_argument("--downscale-dir", type=str, default="Data/Oklahoma/Compiled/downscale")
+    p_e05a.add_argument(
+        "--region-config",
+        type=Path,
+        default=None,
+        help="Optional region PipelineConfig YAML to resolve downscale_dir",
+    )
+    p_e05a.add_argument("--downscale-dir", type=str, default=None)
     p_e05a.add_argument("--out-dir", type=Path, default=Path("Outputs/Step4B/exp05a"))
     p_e05a.add_argument("--n-jobs", type=int, default=4)
     p_e05a.set_defaults(func=_cmd_train_exp05a_hybrid)
@@ -889,6 +1193,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run Colab/local Mega-Model sweep queue with Fold 0+1 gate, resume, and Drive sync",
     )
     p_br.add_argument("--config", type=Path, default=Path("configs/colab_mega_sweep.yaml"))
+    p_br.add_argument(
+        "--region-config",
+        type=Path,
+        default=None,
+        help="Optional region PipelineConfig YAML to override compiled/downscale/sidecar paths",
+    )
     p_br.add_argument(
         "--hardware",
         choices=["auto", "rtx_4gb", "gpu_12gb", "colab_t4", "colab_l4", "colab_a100_g4", "cpu", "none"],
@@ -918,6 +1228,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--smoke-test", action="store_true")
     p_br.add_argument("--no-mlflow-ui", action="store_true")
     p_br.set_defaults(func=_cmd_batch_run)
+
+    p_arch = sub.add_parser(
+        "archive-region",
+        help="Pack finished region artifacts into verified .tar.zst master bundles",
+    )
+    add_cfg(p_arch)
+    p_arch.add_argument("--out-dir", type=Path, default=None, help="Output directory (default: Archives/<region>)")
+    p_arch.add_argument(
+        "--tiers",
+        nargs="+",
+        choices=["training", "ground", "raw_satellite", "legacy_checkpoints"],
+        default=["training", "ground", "raw_satellite"],
+    )
+    p_arch.add_argument("--level", type=int, default=6, help="Zstandard compression level (1-22)")
+    p_arch.add_argument("--include-intermediates", action="store_true")
+    p_arch.add_argument("--include-raw-stm", action="store_true")
+    p_arch.add_argument("--keep-checkpoints", nargs="*", default=["P5_mega48_mrms_sar_swir_reg"])
+    p_arch.add_argument("--dry-run", action="store_true")
+    p_arch.add_argument("--overwrite", action="store_true")
+    p_arch.set_defaults(func=_cmd_archive_region)
+
+    p_rest = sub.add_parser(
+        "restore-region",
+        help="Verify SHA-256 and extract .tar.zst master bundles into target root",
+    )
+    p_rest.add_argument("--archive-dir", type=Path, required=True)
+    p_rest.add_argument("--target-root", type=Path, default=Path("."))
+    p_rest.add_argument(
+        "--tiers",
+        nargs="+",
+        choices=["training", "ground", "raw_satellite", "legacy_checkpoints"],
+        default=["training"],
+    )
+    p_rest.add_argument("--region", type=str, default=None, help="Optional region name filter")
+    p_rest.set_defaults(func=_cmd_restore_region)
 
     return parser
 

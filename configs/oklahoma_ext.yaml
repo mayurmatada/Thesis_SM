@@ -1,0 +1,76 @@
+# Expanded Oklahoma region configuration (Phase 5 rollout)
+# Refine bbox / start_date / end_date after running:
+#   thesis-sm audit-ground-coverage --shared-dir Data/Shared/Ground_SM
+
+region:
+  name: Oklahoma_Ext
+  task_prefix: OKEXT
+  # Statewide Oklahoma [west, south, east, north] in WGS84 decimal degrees
+  bbox: [-103.0, 33.6, -94.4, 37.1]
+  crs: auto
+  resolution_m: 1000.0
+  grid_shape: null
+  unet_pad_multiple: 16
+
+time:
+  start_date: "2015-03-31"
+  end_date: "2025-12-31"
+  target_utc_time: "13:30"
+  overpass_window_utc: ["12:00", "15:00"]
+  ismn_match_policy: window_mean
+  nearest_max_offset_min: 90
+
+gee:
+  project_id: thesis-sm
+  drive_folder: Oklahoma_Ext_Satellite_Raw
+  rclone_remote: gdrive
+  max_pixels: 1e13
+  polaris_scale_m: 90
+  jrc_pre_reduce: true
+
+datasets:
+  enabled:
+    - POLARIS
+    - DEM_GLO30
+    - JRC_Water
+    - SMAP_L4_ALL
+    - ERA5_Land_ALL
+    - Daymet_V4
+    - MODIS_MOD11A1
+    - MODIS_MYD11A1
+    - MODIS_MCD43A4_ALL
+    - Sentinel1_SAR
+  extra_sources: []
+
+ground:
+  ismn_parquet: Data/Shared/Ground_SM/ISMN_ground_data.parquet
+  primary_networks: auto
+  cosmos_networks: [COSMOS]
+  excluded_networks: [PBO_H2O, COSMOS]
+  dead_stations:
+    SOILSCAPE: [node104, node109, node110, node113]
+    ARM: [Tyro]
+  surface_max_depth_from_m: 0.05
+  surface_max_depth_to_m: 0.10
+  frozen_temp_thresh_c: 1.5
+  sm_valid_range: [0.0, 0.70]
+  extra_holdouts:
+    - name: oklahoma_mesonet
+      kind: oklahoma_mesonet
+      raw_parquet: Data/Shared/Ground_SM/Oklahoma_Mesonet/mesonet_all.parquet
+      geoinfo_csv: Data/Shared/Ground_SM/Oklahoma_Mesonet/geoinfo.csv
+      derived_parquet: Data/Shared/Ground_SM/Oklahoma_Mesonet/mesonet_soil_moisture_derived.parquet
+      dataset_role: primary_train_eval
+      optional: false
+
+processing:
+  nbar_causal: false
+  overwrite: false
+
+compile:
+  block_size_km: 40
+  n_folds: 5
+  fold_seed: 42
+  chunk_t: 256
+  # POLARIS ksat_0_5 is already stored in log10(cm/hr); keep empty for new regions.
+  log_static_channels: []
