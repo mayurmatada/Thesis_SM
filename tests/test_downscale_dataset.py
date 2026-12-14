@@ -28,7 +28,12 @@ from thesis_sm.config import (
     load_config,
 )
 from thesis_sm.data.audit import audit_smap_timestamps, audit_timestamps
-from thesis_sm.data.downscale_dataset import prepare_downscale_dataset, verify_downscale_dataset
+from thesis_sm.data.downscale_dataset import (
+    _discover_ismn_networks_in_bbox,
+    load_aligned_ground_obs,
+    prepare_downscale_dataset,
+    verify_downscale_dataset,
+)
 from thesis_sm.grid import MasterGrid
 from thesis_sm.progress import ProgressTracker
 
@@ -592,6 +597,203 @@ class TestDownscaleConfigAndCLI(unittest.TestCase):
         a3 = parser.parse_args(["verify-downscale", "--config", "configs/oklahoma.yaml", "--no-progress"])
         self.assertEqual(a3.command, "verify-downscale")
         self.assertTrue(a3.no_progress)
+
+
+class TestMultiNetworkDownscaleIngestion(unittest.TestCase):
+    def _make_multinet_workspace(
+        self,
+        tmp_path: Path,
+        *,
+        primary_networks: str | list[str] = "auto",
+        policy: str = "window_mean",
+        extra_holdout_role: str = "primary_train_eval",
+        excluded_networks: list[str] | None = None,
+    ) -> tuple[PipelineConfig, MasterGrid, np.ndarray, np.ndarray, list[str], np.ndarray]:
+        tex_parquet = tmp_path / "Data" / "Shared" / "TexMesonet" / "texmesonet_5cm.parquet"
+        tex_parquet.parent.mkdir(parents=True, exist_ok=True)
+        cfg = PipelineConfig.model_validate(
+            {
+                "data_root": str(tmp_path / "Data"),
+                "outputs_root": str(tmp_path / "Outputs"),
+                "checkpoints_root": str(tmp_path / "Checkpoints"),
+                "region": {
+                    "name": "TexasTest",
+                    "bbox": [-97.10, 36.00, -97.00, 36.10],
+                    "crs": "EPSG:32614",
+                    "resolution_m": 1000.0,
+                    "grid_shape": [10, 10],
+                },
+                "time": {
+                    "start_date": "2020-06-01",
+                    "end_date": "2020-06-04",
+                    "target_utc_time": "13:30",
+                    "overpass_window_utc": ["12:00", "15:00"],
+                    "ismn_match_policy": policy,
+                    "nearest_max_offset_min": 90,
+                },
+                "ground": {
+                    "primary_networks": primary_networks,
+                    "cosmos_networks": ["COSMOS"],
+                    "excluded_networks": ["PBO_H2O", "COSMOS"] if excluded_networks is None else excluded_networks,
+                    "dead_stations": {"WTM": ["WTM_DEAD"]},
+                    "surface_max_depth_from_m": 0.05,
+                    "surface_max_depth_to_m": 0.10,
+                    "frozen_temp_thresh_c": 1.5,
+                    "sm_valid_range": [0.0, 0.70],
+                    "extra_holdouts": [
+                        {
+                            "name": "texmesonet",
+                            "kind": "standardized_parquet",
+                            "derived_parquet": str(tex_parquet),
+                            "dataset_role": extra_holdout_role,
+                            "optional": False,
+                        }
+                    ],
+                },
+                "compile": {
+                    "block_size_km": 2,
+                    "n_folds": 5,
+                    "fold_seed": 42,
+                    "chunk_t": 2,
+                    "log1p_channels": ["prcp", "prcp_lag1", "API_7d", "API_14d", "API_30d", "days_since_rain"],
+                    "log_static_channels": [],
+                    "step_4b_dyn": list(DEFAULT_STEP_4B_DYN),
+                    "step_4b_static": list(DEFAULT_STEP_4B_STATIC),
+                    "lst_4a_names": list(DEFAULT_LST_4A_NAMES),
+                },
+            }
+        )
+        grid, folds, date_strs, _ = _populate_synthetic_compiled_and_ground(cfg)
+
+        lon_22, lat_22 = _pixel_lonlat(grid, 2, 2)
+        lon_44, lat_44 = _pixel_lonlat(grid, 4, 4)
+        lon_66, lat_66 = _pixel_lonlat(grid, 6, 6)
+        lon_77, lat_77 = _pixel_lonlat(grid, 7, 7)
+
+        # Replace ISMN parquet with TxSON, SCAN, excluded PBO_H2O/COSMOS, and an out-of-bbox network
+        ismn_rows = [
+            (1, "TxSON", "TX1", lat_22, lon_22, 0.05, 0.05, "CS655", "sm", "Soil moisture", "2020-06-01T13:00:00Z", 0.21, "G"),
+            (1, "TxSON", "TX1", lat_22, lon_22, 0.05, 0.05, "CS655", "ts", "Soil temperature", "2020-06-01T13:00:00Z", 20.0, "G"),
+            (2, "SCAN", "SC1", lat_44, lon_44, 0.05, 0.05, "Hydraprobe", "sm", "Soil moisture", "2020-06-01T14:00:00Z", 0.19, "G"),
+            (3, "PBO_H2O", "PB1", lat_22, lon_22, 0.05, 0.05, "GPS", "sm", "Soil moisture", "2020-06-01T13:00:00Z", 0.30, "G"),
+            (4, "COSMOS", "CO1", lat_44, lon_44, 0.0, 0.25, "CRP", "sm", "Soil moisture", "2020-06-01T13:00:00Z", 0.28, "G"),
+            # Out of bbox network should not be discovered
+            (5, "SNOTEL", "SN_FAR", 40.0, -105.0, 0.05, 0.05, "Hydraprobe", "sm", "Soil moisture", "2020-06-01T13:00:00Z", 0.25, "G"),
+        ]
+        ismn_df = pd.DataFrame(
+            ismn_rows,
+            columns=[
+                "file_id", "network", "station", "latitude", "longitude",
+                "depth_from_m", "depth_to_m", "sensor", "variable_code", "variable",
+                "timestamp", "value", "ismn_flag",
+            ],
+        )
+        ismn_df["timestamp"] = pd.to_datetime(ismn_df["timestamp"], utc=True)
+        ismn_df["elevation_m"] = np.float32(300.0)
+        ismn_df["provider_flag"] = "M"
+        ismn_df["gap_before"] = False
+        ismn_df.to_parquet(cfg.ismn_parquet, index=False)
+
+        # Write standardized_parquet (TexMesonet TWDB + WTM) with multiple timestamps, frozen day, QA fail, dead station, and excluded net
+        tex_rows = [
+            # TWDB station on day 0: two samples in 12:00-15:00 window (12:30 -> 0.20, 13:35 -> 0.30)
+            # window_mean = 0.25, nearest to 13:30 = 0.30 (offset +5 min)
+            {"network": "TWDB", "station_id": "TW1", "sensor": "CS655", "latitude": lat_66, "longitude": lon_66, "timestamp": "2020-06-01T12:30:00Z", "depth_from_m": 0.05, "depth_to_m": 0.05, "soil_moisture": 0.20, "soil_temp_c": 18.0, "qa_pass": True},
+            {"network": "TWDB", "station_id": "TW1", "sensor": "CS655", "latitude": lat_66, "longitude": lon_66, "timestamp": "2020-06-01T13:35:00Z", "depth_from_m": 0.05, "depth_to_m": 0.05, "soil_moisture": 0.30, "soil_temp_c": 20.0, "qa_pass": True},
+            # Outside overpass window (16:30) should be ignored by both window_mean and nearest (max_offset=90)
+            {"network": "TWDB", "station_id": "TW1", "sensor": "CS655", "latitude": lat_66, "longitude": lon_66, "timestamp": "2020-06-01T16:30:00Z", "depth_from_m": 0.05, "depth_to_m": 0.05, "soil_moisture": 0.50, "soil_temp_c": 22.0, "qa_pass": True},
+            # Frozen soil day (soil_temp_c = 1.2 < 1.5) -> must be masked out
+            {"network": "TWDB", "station_id": "TW1", "sensor": "CS655", "latitude": lat_66, "longitude": lon_66, "timestamp": "2020-06-02T13:30:00Z", "depth_from_m": 0.05, "depth_to_m": 0.05, "soil_moisture": 0.24, "soil_temp_c": 1.2, "qa_pass": True},
+            # QA failed row -> must be filtered out
+            {"network": "TWDB", "station_id": "TW1", "sensor": "CS655", "latitude": lat_66, "longitude": lon_66, "timestamp": "2020-06-03T13:30:00Z", "depth_from_m": 0.05, "depth_to_m": 0.05, "soil_moisture": 0.27, "soil_temp_c": 16.0, "qa_pass": False},
+            # WTM valid row on day 0 and null soil_temp_c on day 3 at (7, 7) where ERA5 skin_temperature=272K (frozen fallback!)
+            {"network": "WTM", "station_id": "WT1", "sensor": "WTM_Dielectric", "latitude": lat_77, "longitude": lon_77, "timestamp": "2020-06-01T13:20:00Z", "depth_from_m": 0.05, "depth_to_m": 0.05, "soil_moisture": 0.33, "soil_temp_c": 19.0, "qa_pass": True},
+            {"network": "WTM", "station_id": "WT1", "sensor": "WTM_Dielectric", "latitude": lat_77, "longitude": lon_77, "timestamp": "2020-06-04T13:30:00Z", "depth_from_m": 0.05, "depth_to_m": 0.05, "soil_moisture": 0.31, "soil_temp_c": np.nan, "qa_pass": True},
+            # Dead WTM station -> must be excluded
+            {"network": "WTM", "station_id": "WTM_DEAD", "sensor": "WTM_Dielectric", "latitude": lat_66, "longitude": lon_66, "timestamp": "2020-06-01T13:30:00Z", "depth_from_m": 0.05, "depth_to_m": 0.05, "soil_moisture": 0.15, "soil_temp_c": 18.0, "qa_pass": True},
+            # Excluded network sneaking into standardized_parquet -> must be excluded
+            {"network": "PBO_H2O", "station_id": "PB_STD", "sensor": "GPS", "latitude": lat_66, "longitude": lon_66, "timestamp": "2020-06-01T13:30:00Z", "depth_from_m": 0.05, "depth_to_m": 0.05, "soil_moisture": 0.29, "soil_temp_c": 18.0, "qa_pass": True},
+        ]
+        tex_df = pd.DataFrame(tex_rows)
+        tex_df["timestamp"] = pd.to_datetime(tex_df["timestamp"], utc=True)
+        tex_df.to_parquet(tex_parquet, index=False)
+
+        valid_land = np.ones((grid.height, grid.width), dtype=bool)
+        valid_land[0, 0] = False
+        valid_land[0, 9] = False
+        dyn_mm = np.memmap(
+            cfg.compiled_dir / "dynamic_base.dat",
+            dtype=np.float32,
+            mode="r",
+            shape=(len(date_strs), len(DYN_BASE_NAMES), grid.height, grid.width),
+        )
+        return cfg, grid, folds, valid_land, date_strs, dyn_mm
+
+    def test_auto_discovery_ismn_and_standardized_parquet_window_mean_and_nearest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, grid, folds, valid_land, date_strs, dyn_mm = self._make_multinet_workspace(
+                Path(tmp), primary_networks="auto", policy="window_mean"
+            )
+            discovered = _discover_ismn_networks_in_bbox(cfg)
+            self.assertEqual(discovered, ["SCAN", "TxSON"])
+
+            obs_wm = load_aligned_ground_obs(cfg, grid, date_strs, valid_land, folds, DYN_BASE_NAMES, dyn_mm)
+            self.assertEqual(set(obs_wm["network"].unique().to_list()), {"SCAN", "TxSON", "TWDB", "WTM"})
+            self.assertEqual(obs_wm.height, 4)
+
+            tw_wm = obs_wm.filter(pl.col("network") == "TWDB")
+            self.assertEqual(tw_wm.height, 1)
+            self.assertAlmostEqual(float(tw_wm["soil_moisture"][0]), 0.25, places=5)
+            self.assertEqual(tw_wm["sensor"][0], "CS655")
+
+            # Frozen day (2020-06-02 TWDB soil_temp_c=1.2) and ERA5 skin_temperature fallback (2020-06-04 WTM) masked
+            self.assertEqual(obs_wm.filter((pl.col("network") == "TWDB") & (pl.col("time_idx") == 1)).height, 0)
+            self.assertEqual(obs_wm.filter((pl.col("network") == "WTM") & (pl.col("time_idx") == 3)).height, 0)
+
+            # Nearest policy picks 13:35 -> 0.30 (+5 min from 13:30)
+            obs_near = load_aligned_ground_obs(
+                cfg, grid, date_strs, valid_land, folds, DYN_BASE_NAMES, dyn_mm, policy="nearest"
+            )
+            tw_near = obs_near.filter(pl.col("network") == "TWDB")
+            self.assertEqual(tw_near.height, 1)
+            self.assertAlmostEqual(float(tw_near["soil_moisture"][0]), 0.30, places=5)
+            self.assertAlmostEqual(float(tw_near["minutes_from_target"][0]), 5.0, places=4)
+
+            del dyn_mm
+            # Full prepare + verify round-trip with primary_networks="auto"
+            with redirect_stdout(io.StringIO()):
+                meta_ds = prepare_downscale_dataset(cfg, overwrite=True, show_progress=False)
+                ver = verify_downscale_dataset(cfg, show_progress=False)
+            self.assertEqual(meta_ds["primary_networks"], ["SCAN", "TWDB", "TxSON", "WTM"])
+            self.assertEqual(ver["ground_summary"]["total_station_obs"], 4)
+
+    def test_explicit_primary_networks_and_non_primary_holdout_role_and_exclusions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Explicit list filters both ISMN (TxSON kept, SCAN dropped) and standardized_parquet (TWDB kept, WTM dropped)
+            # Even if PBO_H2O/COSMOS are listed in primary_networks or omitted from excluded_networks, they stay excluded
+            cfg, grid, folds, valid_land, date_strs, dyn_mm = self._make_multinet_workspace(
+                Path(tmp),
+                primary_networks=["TxSON", "TWDB", "PBO_H2O", "COSMOS"],
+                excluded_networks=[],
+            )
+            obs = load_aligned_ground_obs(cfg, grid, date_strs, valid_land, folds, DYN_BASE_NAMES, dyn_mm)
+            self.assertEqual(set(obs["network"].unique().to_list()), {"TxSON", "TWDB"})
+            self.assertEqual(obs.height, 2)
+            del dyn_mm
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # In auto mode, extra_holdouts with dataset_role != "primary_train_eval" are skipped
+            cfg, grid, folds, valid_land, date_strs, dyn_mm = self._make_multinet_workspace(
+                Path(tmp),
+                primary_networks="auto",
+                extra_holdout_role="unseen_holdout",
+                excluded_networks=[],
+            )
+            obs = load_aligned_ground_obs(cfg, grid, date_strs, valid_land, folds, DYN_BASE_NAMES, dyn_mm)
+            self.assertEqual(set(obs["network"].unique().to_list()), {"SCAN", "TxSON"})
+            self.assertNotIn("PBO_H2O", obs["network"].to_list())
+            self.assertNotIn("COSMOS", obs["network"].to_list())
+            del dyn_mm
 
 
 if __name__ == "__main__":

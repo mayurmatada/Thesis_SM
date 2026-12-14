@@ -82,12 +82,19 @@ def process_water_mask(cfg: PipelineConfig, grid: MasterGrid, overwrite: bool = 
             dst.write(water_mask.astype("uint8")[None, :, :])
         return water_mask
 
-    jrc_files = find_raw_tifs(cfg.raw_sat_dir, "*jrc_gsw_occurrence_30m*.tif")
-    if not jrc_files:
+    jrc_frac_files = find_raw_tifs(cfg.raw_sat_dir, "*jrc_gsw_water_frac_*m*.tif")
+    jrc_occ_files = find_raw_tifs(cfg.raw_sat_dir, "*jrc_gsw_occurrence_30m*.tif")
+    if cfg.gee.jrc_pre_reduce and jrc_frac_files:
+        jrc_path, is_pre_reduced = jrc_frac_files[0], True
+    elif jrc_occ_files:
+        jrc_path, is_pre_reduced = jrc_occ_files[0], False
+    elif jrc_frac_files:
+        jrc_path, is_pre_reduced = jrc_frac_files[0], True
+    else:
         raise FileNotFoundError(f"Missing JRC Water GeoTIFF in {cfg.raw_sat_dir}")
 
     water_frac_1km = np.full((grid.height, grid.width), np.nan, dtype="float32")
-    with rasterio.open(jrc_files[0]) as src:
+    with rasterio.open(jrc_path) as src:
         n_strips = max(1, cfg.processing.strip_count)
         step = max(1, int(np.ceil(src.height / n_strips)))
         pad = cfg.processing.strip_pad
@@ -97,7 +104,7 @@ def process_water_mask(cfg: PipelineConfig, grid: MasterGrid, overwrite: bool = 
             r1_p = min(src.height, r1 + pad)
             win = Window(0, r0_p, src.width, r1_p - r0_p)
             occ = src.read(1, window=win).astype("float32")
-            w30 = (occ > cfg.processing.water_occurrence_thresh).astype("float32")
+            w30 = occ.copy() if is_pre_reduced else (occ > cfg.processing.water_occurrence_thresh).astype("float32")
             if src.nodata is not None:
                 w30[occ == src.nodata] = np.nan
             s1k = grid.reproject_2d(
@@ -297,7 +304,9 @@ def process_polaris(
         print(f"[SKIP] {pol_out.name} already exists.")
         return
 
-    polaris_files = find_raw_tifs(cfg.raw_sat_dir, "*polaris_0_5_30m*.tif")
+    polaris_files = find_raw_tifs(cfg.raw_sat_dir, f"*polaris_0_5_{cfg.gee.polaris_scale_m}m*.tif")
+    if not polaris_files:
+        polaris_files = find_raw_tifs(cfg.raw_sat_dir, "*polaris_0_5_*m*.tif")
     if not polaris_files:
         raise FileNotFoundError(f"Missing POLARIS GeoTIFF in {cfg.raw_sat_dir}")
 
@@ -349,10 +358,22 @@ def process_smap(
 ) -> None:
     """Process yearly SMAP L4 GeoTIFFs -> 1 km NetCDFs (sm_surface, dSMAP_1d)."""
     prev_last_smap: np.ndarray | None = None
+    prefer_all = "SMAP_L4_ALL" in cfg.datasets.enabled
     for yr in cfg.time.years():
         out_nc = cfg.proc_sat_dir / "SMAP" / f"smap_l4_1km_{yr}.nc"
-        tif_matches = find_raw_tifs(cfg.raw_sat_dir, f"*smap_l4_{yr}*.tif")
-        if not tif_matches:
+        all_tifs = find_raw_tifs(cfg.raw_sat_dir, f"*smap_l4_all_{yr}*.tif")
+        leg_tifs = [
+            p
+            for p in find_raw_tifs(cfg.raw_sat_dir, f"*smap_l4_{yr}*.tif")
+            if "fluxes" not in p.name.lower() and "all" not in p.name.lower()
+        ]
+        if prefer_all and all_tifs:
+            tif_path, manifest_csv = all_tifs[0], cfg.manifest_dir / f"SMAP_L4_ALL_{yr}.csv"
+        elif leg_tifs:
+            tif_path, manifest_csv = leg_tifs[0], cfg.manifest_dir / f"SMAP_L4_{yr}.csv"
+        elif all_tifs:
+            tif_path, manifest_csv = all_tifs[0], cfg.manifest_dir / f"SMAP_L4_ALL_{yr}.csv"
+        else:
             print(f"SMAP {yr}: missing raw file, skipping.")
             continue
         if not overwrite and is_valid_nc(out_nc, "sm_surface"):
@@ -362,10 +383,10 @@ def process_smap(
             continue
 
         t0 = time.time()
-        bdf = index_geotiff_bands(tif_matches[0], ["sm_surface"], cfg.manifest_dir / f"SMAP_L4_{yr}.csv")
+        bdf = index_geotiff_bands(tif_path, ["sm_surface"], manifest_csv)
         dates, stack = stream_reproject_variable(
             grid,
-            tif_matches[0],
+            tif_path,
             bdf,
             "sm_surface",
             water_mask,
@@ -400,10 +421,22 @@ def process_era5(
     overwrite: bool = False,
 ) -> None:
     """Process yearly ERA5-Land Hourly GeoTIFFs -> 1 km NetCDFs."""
+    prefer_all = "ERA5_Land_ALL" in cfg.datasets.enabled
     for yr in cfg.time.years():
         out_nc = cfg.proc_sat_dir / "ERA5_Land" / f"era5_land_1km_{yr}.nc"
-        tif_matches = find_raw_tifs(cfg.raw_sat_dir, f"*era5_land_{yr}*.tif")
-        if not tif_matches:
+        all_tifs = find_raw_tifs(cfg.raw_sat_dir, f"*era5_land_all_{yr}*.tif")
+        leg_tifs = [
+            p
+            for p in find_raw_tifs(cfg.raw_sat_dir, f"*era5_land_{yr}*.tif")
+            if "fluxes" not in p.name.lower() and "all" not in p.name.lower()
+        ]
+        if prefer_all and all_tifs:
+            tif_path, manifest_csv = all_tifs[0], cfg.manifest_dir / f"ERA5_Land_ALL_{yr}.csv"
+        elif leg_tifs:
+            tif_path, manifest_csv = leg_tifs[0], cfg.manifest_dir / f"ERA5_Land_{yr}.csv"
+        elif all_tifs:
+            tif_path, manifest_csv = all_tifs[0], cfg.manifest_dir / f"ERA5_Land_ALL_{yr}.csv"
+        else:
             print(f"ERA5_Land {yr}: missing raw file, skipping.")
             continue
         if not overwrite and is_valid_nc(out_nc, "skin_temperature"):
@@ -412,13 +445,13 @@ def process_era5(
 
         t0 = time.time()
         bdf = index_geotiff_bands(
-            tif_matches[0], ["skin_temperature", "snow_cover"], cfg.manifest_dir / f"ERA5_Land_{yr}.csv"
+            tif_path, ["skin_temperature", "snow_cover"], manifest_csv
         )
         dates, skin_t = stream_reproject_variable(
-            grid, tif_matches[0], bdf, "skin_temperature", water_mask, cfg.processing.batch_size, Resampling.bilinear
+            grid, tif_path, bdf, "skin_temperature", water_mask, cfg.processing.batch_size, Resampling.bilinear
         )
         _, snow_c = stream_reproject_variable(
-            grid, tif_matches[0], bdf, "snow_cover", water_mask, cfg.processing.batch_size, Resampling.bilinear
+            grid, tif_path, bdf, "snow_cover", water_mask, cfg.processing.batch_size, Resampling.bilinear
         )
         ds = make_xr_dataset(
             grid,
@@ -749,15 +782,33 @@ def process_modis_nbar(
         evi_parts: list[np.ndarray] = []
 
         part_specs: list[tuple[Path, Path | None]] = []
+        prefer_all_nbar = "MODIS_MCD43A4_ALL" in cfg.datasets.enabled
         for half in ("H1", "H2"):
-            tifs = find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_{yr}_{half}*.tif")
-            if tifs:
-                part_specs.append((tifs[0], cfg.manifest_dir / f"MODIS_MCD43A4_{yr}_{half}.csv"))
+            all_h = find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_all_{yr}_{half}*.tif")
+            leg_h = [
+                p
+                for p in find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_{yr}_{half}*.tif")
+                if "swir" not in p.name.lower() and "all" not in p.name.lower()
+            ]
+            if prefer_all_nbar and all_h:
+                part_specs.append((all_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
+            elif leg_h:
+                part_specs.append((leg_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_{yr}_{half}.csv"))
+            elif all_h:
+                part_specs.append((all_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
         if not part_specs:
-            # Fallback if user stored single-year MCD43A4 GeoTIFF
-            single_tifs = find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_{yr}*.tif")
-            if single_tifs:
-                part_specs.append((single_tifs[0], cfg.manifest_dir / f"MODIS_MCD43A4_{yr}.csv"))
+            all_y = find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_all_{yr}*.tif")
+            leg_y = [
+                p
+                for p in find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_{yr}*.tif")
+                if "swir" not in p.name.lower() and "all" not in p.name.lower()
+            ]
+            if prefer_all_nbar and all_y:
+                part_specs.append((all_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
+            elif leg_y:
+                part_specs.append((leg_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_{yr}.csv"))
+            elif all_y:
+                part_specs.append((all_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
 
         for tif_path, manifest_csv in part_specs:
             bdf = index_geotiff_bands(tif_path, nbar_vars, manifest_csv)
@@ -977,9 +1028,9 @@ def process_all_satellite(
         process_dem_and_twi(cfg, grid, water_mask, overwrite=ow)
     if "POLARIS" in enabled and "POLARIS" in wanted:
         process_polaris(cfg, grid, water_mask, overwrite=ow)
-    if "SMAP_L4" in enabled and "SMAP_L4" in wanted:
+    if ("SMAP_L4" in enabled and "SMAP_L4" in wanted) or ("SMAP_L4_ALL" in enabled and "SMAP_L4_ALL" in wanted):
         process_smap(cfg, grid, water_mask, overwrite=ow)
-    if "ERA5_Land" in enabled and "ERA5_Land" in wanted:
+    if ("ERA5_Land" in enabled and "ERA5_Land" in wanted) or ("ERA5_Land_ALL" in enabled and "ERA5_Land_ALL" in wanted):
         process_era5(cfg, grid, water_mask, overwrite=ow)
     if "Daymet_V4" in enabled and "Daymet_V4" in wanted:
         process_daymet(cfg, grid, water_mask, overwrite=ow)
@@ -987,7 +1038,9 @@ def process_all_satellite(
         "MODIS_MOD11A1" in wanted or "MODIS_MYD11A1" in wanted
     ):
         process_modis_lst(cfg, grid, water_mask, overwrite=ow)
-    if "MODIS_MCD43A4" in enabled and "MODIS_MCD43A4" in wanted:
+    if ("MODIS_MCD43A4" in enabled and "MODIS_MCD43A4" in wanted) or (
+        "MODIS_MCD43A4_ALL" in enabled and "MODIS_MCD43A4_ALL" in wanted
+    ):
         process_modis_nbar(cfg, grid, water_mask, overwrite=ow)
 
     for extra in cfg.datasets.extra_sources:

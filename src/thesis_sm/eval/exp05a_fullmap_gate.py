@@ -19,7 +19,13 @@ import yaml
 from thesis_sm.eval.baselines import Streaming9kmAccumulator
 from thesis_sm.eval.blend_screen import ubrmse, within_ubrmse
 from thesis_sm.modeling.batch_runner import _apply_experiment_overrides
-from thesis_sm.modeling.config import ExperimentConfig, load_experiment_config
+from thesis_sm.modeling.config import (
+    ExperimentConfig,
+    _rebase_extra_path,
+    apply_region_config_to_experiment,
+    load_experiment_config,
+    resolve_region_data_paths,
+)
 from thesis_sm.modeling.dataset import PixelZGPUInputPreprocessor, PixelZTemporalDataset
 from thesis_sm.modeling.exp05a_anomaly_lgbm import EWM_SPANS
 from thesis_sm.modeling.runtime import EMA, amp_autocast, bootstrap_environment, get_device, load_checkpoint
@@ -50,6 +56,7 @@ def _resolve_exp_config(
     sweep_config: Path | None,
     compiled_dir: Path,
     downscale_dir: Path,
+    region_config: str | Path | None = None,
 ) -> ExperimentConfig:
     if sweep_config is not None and sweep_config.exists():
         raw = yaml.safe_load(sweep_config.read_text(encoding="utf-8")) or {}
@@ -63,8 +70,18 @@ def _resolve_exp_config(
                 merged_v2.update(exp_spec.get("v2", {}) or {})
                 merged["v2"] = merged_v2
                 cfg = _apply_experiment_overrides(base_cfg, merged)
+                if region_config is not None:
+                    apply_region_config_to_experiment(cfg, region_config)
                 cfg.data.compiled_dir = compiled_dir
                 cfg.data.downscale_dir = downscale_dir
+                if region_config is not None or downscale_dir != Path("Data/Oklahoma/Compiled/downscale"):
+                    extra_root = downscale_dir / "extra_features"
+                    if cfg.v2.extra_feature_dir is not None:
+                        cfg.v2.extra_feature_dir = _rebase_extra_path(cfg.v2.extra_feature_dir, extra_root)
+                    for sc in cfg.v2.extra_sidecars:
+                        sc.dir = _rebase_extra_path(sc.dir, extra_root)
+                    if cfg.v2.extra_static_path is not None:
+                        cfg.v2.extra_static_path = _rebase_extra_path(cfg.v2.extra_static_path, extra_root)
                 return cfg
         if exp_id != "exp00_v2":
             raise KeyError(f"Experiment '{exp_id}' not found in {sweep_config}")
@@ -73,6 +90,8 @@ def _resolve_exp_config(
     cfg.v2.use_static_film = True
     cfg.v2.use_spca = True
     cfg.v2.spca_mode = "sensor_family"
+    if region_config is not None:
+        apply_region_config_to_experiment(cfg, region_config)
     cfg.data.compiled_dir = compiled_dir
     cfg.data.downscale_dir = downscale_dir
     return cfg
@@ -209,7 +228,11 @@ def _evaluate_six_gates(
     ref_col = "pred_cal" if "pred_cal" in df_ref.columns else "pred"
     net_metrics: dict[str, dict[str, float]] = {}
     gate5 = True
-    for net in ("Mesonet", "ARM", "USCRN", "SOILSCAPE"):
+    all_nets = sorted(
+        set(df_new["network"].dropna().astype(str).unique())
+        | set(df_ref["network"].dropna().astype(str).unique())
+    )
+    for net in all_nets:
         sn = df_new[df_new["network"] == net]
         sr = df_ref[df_ref["network"] == net]
         if sn.empty or sr.empty:
@@ -256,8 +279,9 @@ def run_fullmap_promotion_gate(
     exp_id: str,
     ckpt_root: str | Path,
     sweep_config: str | Path | None = Path("configs/colab_pruned_sweep.yaml"),
-    compiled_dir: str | Path = Path("Data/Oklahoma/Compiled"),
-    downscale_dir: str | Path = Path("Data/Oklahoma/Compiled/downscale"),
+    compiled_dir: str | Path | None = None,
+    downscale_dir: str | Path | None = None,
+    region_config: str | Path | None = None,
     locked_champ_dir: str | Path = DEFAULT_LOCKED_CHAMP_PREDS,
     stride: int = 5,
     batch_size: int = 16,
@@ -273,8 +297,13 @@ def run_fullmap_promotion_gate(
     bootstrap_environment()
     t0 = time.perf_counter()
     hdir = Path(hybrid_dir)
-    cdir = Path(compiled_dir)
-    ddir = Path(downscale_dir)
+    if region_config is not None:
+        rpaths = resolve_region_data_paths(region_config)
+        cdir = Path(compiled_dir) if compiled_dir is not None else rpaths["compiled_dir"]
+        ddir = Path(downscale_dir) if downscale_dir is not None else rpaths["downscale_dir"]
+    else:
+        cdir = Path(compiled_dir) if compiled_dir is not None else Path("Data/Oklahoma/Compiled")
+        ddir = Path(downscale_dir) if downscale_dir is not None else Path("Data/Oklahoma/Compiled/downscale")
     ckpt_dir = Path(ckpt_root)
     plog = Path(progress_log_path)
 
@@ -292,7 +321,13 @@ def run_fullmap_promotion_gate(
             raise FileNotFoundError(f"Missing saved LightGBM booster {bp}. Re-run train-exp05a-hybrid first.")
         boosters[k] = lgb.Booster(model_file=str(bp))
 
-    exp_cfg = _resolve_exp_config(exp_id, Path(sweep_config) if sweep_config else None, cdir, ddir)
+    exp_cfg = _resolve_exp_config(
+        exp_id,
+        Path(sweep_config) if sweep_config else None,
+        cdir,
+        ddir,
+        region_config=region_config,
+    )
     dev = get_device(None if device in (None, "", "auto") else device)
     use_amp = bool(exp_cfg.runtime.use_amp and dev.type == "cuda")
 
@@ -593,8 +628,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--exp-id", type=str, required=True)
     ap.add_argument("--ckpt-root", type=Path, required=True)
     ap.add_argument("--sweep-config", type=Path, default=Path("configs/colab_pruned_sweep.yaml"))
-    ap.add_argument("--compiled-dir", type=Path, default=Path("Data/Oklahoma/Compiled"))
-    ap.add_argument("--downscale-dir", type=Path, default=Path("Data/Oklahoma/Compiled/downscale"))
+    ap.add_argument("--region-config", type=Path, default=None, help="Optional region PipelineConfig YAML to resolve compiled/downscale/sidecar paths")
+    ap.add_argument("--compiled-dir", type=Path, default=None)
+    ap.add_argument("--downscale-dir", type=Path, default=None)
     ap.add_argument("--locked-champ-dir", type=Path, default=DEFAULT_LOCKED_CHAMP_PREDS)
     ap.add_argument("--stride", type=int, default=5)
     ap.add_argument("--batch-size", type=int, default=16)
@@ -610,6 +646,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         sweep_config=args.sweep_config,
         compiled_dir=args.compiled_dir,
         downscale_dir=args.downscale_dir,
+        region_config=args.region_config,
         locked_champ_dir=args.locked_champ_dir,
         stride=args.stride,
         batch_size=args.batch_size,

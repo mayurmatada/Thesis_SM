@@ -931,24 +931,45 @@ def build_swir_flux_sidecar(
             r7_by_day: dict[int, np.ndarray] = {}
 
             swir_specs: list[tuple[Path, Path | None]] = []
+            prefer_all_mcd = "MODIS_MCD43A4_ALL" in cfg.datasets.enabled
             for half in ("H1", "H2"):
-                tifs_h = _find_source_tifs(
+                tifs_all_h = _find_source_tifs(
+                    cfg.raw_sat_dir,
+                    "MODIS_MCD43A4_ALL",
+                    f"*mcd43a4_all_{yr}_{half}*.tif",
+                    f"*{yr}_{half}*.tif",
+                )
+                tifs_swir_h = _find_source_tifs(
                     cfg.raw_sat_dir,
                     "MODIS_MCD43A4_SWIR",
                     f"*mcd43a4_swir_{yr}_{half}*.tif",
                     f"*{yr}_{half}*.tif",
                 )
-                if tifs_h:
-                    swir_specs.append((tifs_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_SWIR_{yr}_{half}.csv"))
+                if prefer_all_mcd and tifs_all_h:
+                    swir_specs.append((tifs_all_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
+                elif tifs_swir_h:
+                    swir_specs.append((tifs_swir_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_SWIR_{yr}_{half}.csv"))
+                elif tifs_all_h:
+                    swir_specs.append((tifs_all_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
             if not swir_specs:
-                tifs_y = _find_source_tifs(
+                tifs_all_y = _find_source_tifs(
+                    cfg.raw_sat_dir,
+                    "MODIS_MCD43A4_ALL",
+                    f"*mcd43a4_all_{yr}*.tif",
+                    f"*{yr}*.tif",
+                )
+                tifs_swir_y = _find_source_tifs(
                     cfg.raw_sat_dir,
                     "MODIS_MCD43A4_SWIR",
                     f"*mcd43a4_swir_{yr}*.tif",
                     f"*{yr}*.tif",
                 )
-                if tifs_y:
-                    swir_specs.append((tifs_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_SWIR_{yr}.csv"))
+                if prefer_all_mcd and tifs_all_y:
+                    swir_specs.append((tifs_all_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
+                elif tifs_swir_y:
+                    swir_specs.append((tifs_swir_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_SWIR_{yr}.csv"))
+                elif tifs_all_y:
+                    swir_specs.append((tifs_all_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
 
             for tif_path, manifest_csv in swir_specs:
                 bdf = index_geotiff_bands(tif_path, swir_vars, manifest_csv)
@@ -1015,21 +1036,41 @@ def build_swir_flux_sidecar(
             if r6_by_day:
                 nir_specs: list[tuple[Path, Path | None]] = []
                 for half in ("H1", "H2"):
+                    tifs_all_nh = _find_source_tifs(
+                        cfg.raw_sat_dir,
+                        "MODIS_MCD43A4_ALL",
+                        f"*mcd43a4_all_{yr}_{half}*.tif",
+                        f"*{yr}_{half}*.tif",
+                    )
                     tifs_n = [
                         p
                         for p in find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_{yr}_{half}*.tif")
-                        if "swir" not in p.name.lower()
+                        if "swir" not in p.name.lower() and "all" not in p.name.lower()
                     ]
-                    if tifs_n:
+                    if prefer_all_mcd and tifs_all_nh:
+                        nir_specs.append((tifs_all_nh[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
+                    elif tifs_n:
                         nir_specs.append((tifs_n[0], cfg.manifest_dir / f"MODIS_MCD43A4_{yr}_{half}.csv"))
+                    elif tifs_all_nh:
+                        nir_specs.append((tifs_all_nh[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
                 if not nir_specs:
+                    tifs_all_ny = _find_source_tifs(
+                        cfg.raw_sat_dir,
+                        "MODIS_MCD43A4_ALL",
+                        f"*mcd43a4_all_{yr}*.tif",
+                        f"*{yr}*.tif",
+                    )
                     tifs_ny = [
                         p
                         for p in find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_{yr}*.tif")
-                        if "swir" not in p.name.lower()
+                        if "swir" not in p.name.lower() and "all" not in p.name.lower()
                     ]
-                    if tifs_ny:
+                    if prefer_all_mcd and tifs_all_ny:
+                        nir_specs.append((tifs_all_ny[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
+                    elif tifs_ny:
                         nir_specs.append((tifs_ny[0], cfg.manifest_dir / f"MODIS_MCD43A4_{yr}.csv"))
+                    elif tifs_all_ny:
+                        nir_specs.append((tifs_all_ny[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
 
                 for nir_tif, nir_manifest in nir_specs:
                     nbdf = index_geotiff_bands(nir_tif, nir_vars, nir_manifest)
@@ -1078,12 +1119,21 @@ def build_swir_flux_sidecar(
             r7_by_day.clear()
 
             # (b) SMAP L4 Fluxes (channels 4..10)
-            smap_tifs = _find_source_tifs(
+            smap_all_tifs = _find_source_tifs(
+                cfg.raw_sat_dir, "SMAP_L4_ALL", f"*smap_l4_all_{yr}*.tif", f"*{yr}*.tif"
+            )
+            smap_flux_tifs = _find_source_tifs(
                 cfg.raw_sat_dir, "SMAP_L4_Fluxes", f"*smap_l4_fluxes_{yr}*.tif", f"*{yr}*.tif"
             )
+            if "SMAP_L4_ALL" in cfg.datasets.enabled and smap_all_tifs:
+                smap_tifs, smap_manifest = smap_all_tifs, cfg.manifest_dir / f"SMAP_L4_ALL_{yr}.csv"
+            elif smap_flux_tifs:
+                smap_tifs, smap_manifest = smap_flux_tifs, cfg.manifest_dir / f"SMAP_L4_Fluxes_{yr}.csv"
+            else:
+                smap_tifs, smap_manifest = smap_all_tifs, cfg.manifest_dir / f"SMAP_L4_ALL_{yr}.csv"
             for smap_tif in smap_tifs:
                 sbdf = index_geotiff_bands(
-                    smap_tif, list(smap_map.keys()), cfg.manifest_dir / f"SMAP_L4_Fluxes_{yr}.csv"
+                    smap_tif, list(smap_map.keys()), smap_manifest
                 )
                 if sbdf.empty:
                     continue
@@ -1113,14 +1163,23 @@ def build_swir_flux_sidecar(
                         mm[d_i, ch_i] = warped[k].astype(np.float16)
 
             # (c) ERA5-Land Fluxes (channels 11..14)
-            era5_tifs = _find_source_tifs(
+            era5_all_tifs = _find_source_tifs(
+                cfg.raw_sat_dir, "ERA5_Land_ALL", f"*era5_land_all_{yr}*.tif", f"*{yr}*.tif"
+            )
+            era5_flux_tifs = _find_source_tifs(
                 cfg.raw_sat_dir, "ERA5_Land_Fluxes", f"*era5_land_fluxes_{yr}*.tif", f"*{yr}*.tif"
             )
+            if "ERA5_Land_ALL" in cfg.datasets.enabled and era5_all_tifs:
+                era5_tifs, era5_manifest = era5_all_tifs, cfg.manifest_dir / f"ERA5_Land_ALL_{yr}.csv"
+            elif era5_flux_tifs:
+                era5_tifs, era5_manifest = era5_flux_tifs, cfg.manifest_dir / f"ERA5_Land_Fluxes_{yr}.csv"
+            else:
+                era5_tifs, era5_manifest = era5_all_tifs, cfg.manifest_dir / f"ERA5_Land_ALL_{yr}.csv"
             u10_by_day: dict[int, np.ndarray] = {}
             v10_by_day: dict[int, np.ndarray] = {}
             for era5_tif in era5_tifs:
                 ebdf = index_geotiff_bands(
-                    era5_tif, era5_vars, cfg.manifest_dir / f"ERA5_Land_Fluxes_{yr}.csv"
+                    era5_tif, era5_vars, era5_manifest
                 )
                 if ebdf.empty:
                     continue
@@ -1416,6 +1475,25 @@ def build_all_extra_sidecars(
     return built
 
 
+STEP4A_BUNDLE_FILES: tuple[str, ...] = (
+    "metadata.json",
+    "scalers_4a.json",
+    "static_1km.npy",
+    "spatial_folds.npy",
+    "dynamic_base.dat",
+)
+
+
+def _try_import_zstd() -> Any | None:
+    """Return Python 3.14+ stdlib `compression.zstd` module if available."""
+    try:
+        from compression import zstd
+
+        return zstd
+    except ImportError:  # pragma: no cover
+        return None
+
+
 def _exclude_proxies(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
     """Filter out `downscale/proxies/` from Colab archives."""
     norm = tarinfo.name.lstrip("./")
@@ -1424,46 +1502,111 @@ def _exclude_proxies(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
     return tarinfo
 
 
+def _write_tar_archive(
+    src_dir: Path,
+    rel_paths: Sequence[str],
+    output_path: str | Path,
+    tar_filter: Any | None = None,
+    rclone_dest: str | None = None,
+    zstd_level: int = 3,
+) -> Path:
+    """Write `.tar`, `.tar.zst` (external `zstd` or Python 3.14 `compression.zstd`), or `.tar.gz` atomically."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out.with_name(f".{out.name}.tmp")
+    lvl = max(1, int(zstd_level))
+
+    zstd_bin = shutil.which("zstd")
+    zstd_mod = _try_import_zstd()
+    try:
+        if out.suffix == ".tar":
+            with tarfile.open(tmp_out, "w") as tf:
+                for rel in rel_paths:
+                    tf.add(src_dir / rel, arcname=rel, filter=tar_filter)
+        elif out.suffix == ".zst" and zstd_bin is not None:
+            tar_tmp = out.with_name(f".{out.stem}.tar.tmp")
+            try:
+                with tarfile.open(tar_tmp, "w") as tf:
+                    for rel in rel_paths:
+                        tf.add(src_dir / rel, arcname=rel, filter=tar_filter)
+                subprocess.run([zstd_bin, "-T0", f"-{lvl}", "-f", str(tar_tmp), "-o", str(tmp_out)], check=True)
+            finally:
+                tar_tmp.unlink(missing_ok=True)
+        elif out.suffix == ".zst" and zstd_mod is not None:
+            workers = min(4, os.cpu_count() or 1)
+            zstd_opts = {
+                zstd_mod.CompressionParameter.compression_level: lvl,
+                zstd_mod.CompressionParameter.nb_workers: workers,
+            }
+            try:
+                tf = tarfile.open(tmp_out, "w:zst", options=zstd_opts)
+            except (TypeError, ValueError):
+                tf = tarfile.open(tmp_out, "w:zst", level=lvl)
+            with tf:
+                for rel in rel_paths:
+                    tf.add(src_dir / rel, arcname=rel, filter=tar_filter)
+        else:
+            if out.suffix == ".zst":
+                out = out.with_suffix(".gz")
+                tmp_out = out.with_name(f".{out.name}.tmp")
+            with tarfile.open(tmp_out, "w:gz") as tf:
+                for rel in rel_paths:
+                    tf.add(src_dir / rel, arcname=rel, filter=tar_filter)
+
+        os.replace(tmp_out, out)
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        raise
+
+    if rclone_dest:
+        subprocess.run(["rclone", "copyto", str(out), rclone_dest, "--progress"], check=True)
+    return out
+
+
 def pack_colab_bundle(
     cfg: PipelineConfig,
     output_path: str | Path,
     rclone_dest: str | None = None,
+    zstd_level: int = 1,
 ) -> Path:
     """Pack `downscale/` (excluding `proxies/`), `static_1km.npy`, `spatial_folds.npy`, and `metadata.json` into `.tar`, `.tar.zst`, or `.tar.gz`."""
     cdir = Path(cfg.compiled_dir)
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = out.with_name(f".{out.name}.tmp")
-
     include_rel = ["downscale", "static_1km.npy", "spatial_folds.npy", "metadata.json", "meta.json"]
     present = [rel for rel in include_rel if (cdir / rel).exists()]
     if not present:
         raise FileNotFoundError(f"No compiled bundle files found under {cdir}")
+    return _write_tar_archive(
+        cdir,
+        present,
+        output_path=output_path,
+        tar_filter=_exclude_proxies,
+        rclone_dest=rclone_dest,
+        zstd_level=zstd_level,
+    )
 
-    zstd_bin = shutil.which("zstd")
-    if out.suffix == ".tar":
-        with tarfile.open(tmp_out, "w") as tf:
-            for rel in present:
-                tf.add(cdir / rel, arcname=rel, filter=_exclude_proxies)
-    elif out.suffix == ".zst" and zstd_bin is not None:
-        tar_tmp = out.with_name(f".{out.stem}.tar.tmp")
-        with tarfile.open(tar_tmp, "w") as tf:
-            for rel in present:
-                tf.add(cdir / rel, arcname=rel, filter=_exclude_proxies)
-        subprocess.run([zstd_bin, "-T0", "-1", "-f", str(tar_tmp), "-o", str(tmp_out)], check=True)
-        tar_tmp.unlink(missing_ok=True)
-    else:
-        if out.suffix == ".zst":
-            out = out.with_suffix(".gz")
-            tmp_out = out.with_name(f".{out.name}.tmp")
-        with tarfile.open(tmp_out, "w:gz") as tf:
-            for rel in present:
-                tf.add(cdir / rel, arcname=rel, filter=_exclude_proxies)
 
-    os.replace(tmp_out, out)
-    if rclone_dest:
-        subprocess.run(["rclone", "copyto", str(out), rclone_dest, "--progress"], check=True)
-    return out
+def pack_colab_step4a_bundle(
+    cfg: PipelineConfig,
+    output_path: str | Path | None = None,
+    rclone_dest: str | None = None,
+    zstd_level: int = 3,
+) -> Path:
+    """Pack minimal Step 4A Compiled/ inputs into `.tar.zst` (or `.tar`/`.tar.gz`) for Colab L4 training."""
+    cdir = Path(cfg.compiled_dir)
+    missing = [rel for rel in STEP4A_BUNDLE_FILES if not (cdir / rel).exists()]
+    if missing:
+        raise FileNotFoundError(
+            f"Missing required Step 4A compiled files under {cdir}: {missing}"
+        )
+    out = Path(output_path) if output_path is not None else (cfg.region_dir / "colab_step4a_bundle.tar.zst")
+    return _write_tar_archive(
+        cdir,
+        STEP4A_BUNDLE_FILES,
+        output_path=out,
+        tar_filter=None,
+        rclone_dest=rclone_dest,
+        zstd_level=zstd_level,
+    )
 
 
 def sync_colab_data_to_drive(

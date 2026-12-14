@@ -403,12 +403,16 @@ class V2TrainConfig:
         if self.static_lr_scale <= 0.0:
             raise ValueError(f"static_lr_scale must be > 0, got {self.static_lr_scale}")
         self.spca_mode = str(self.spca_mode).strip().lower()
-        if self.spca_mode not in ("binary", "network", "sensor_family"):
+        if self.spca_mode not in ("binary", "network", "sensor_family", "sensor_family_v2"):
             raise ValueError(
-                f"spca_mode must be 'binary', 'network', or 'sensor_family', got {self.spca_mode!r}"
+                f"spca_mode must be 'binary', 'network', 'sensor_family', or 'sensor_family_v2', got {self.spca_mode!r}"
             )
-        if self.pixel_day_average_loss and (not self.use_spca or self.spca_mode != "sensor_family"):
-            raise ValueError("pixel_day_average_loss requires use_spca=true and spca_mode='sensor_family'")
+        if self.pixel_day_average_loss and (
+            not self.use_spca or self.spca_mode not in ("sensor_family", "sensor_family_v2")
+        ):
+            raise ValueError(
+                "pixel_day_average_loss requires use_spca=true and spca_mode in ('sensor_family', 'sensor_family_v2')"
+            )
         self.film_mode = str(self.film_mode).strip().lower()
         if self.film_mode not in ("pre_norm", "post_norm_dual"):
             raise ValueError(f"film_mode must be 'pre_norm' or 'post_norm_dual', got {self.film_mode!r}")
@@ -522,6 +526,50 @@ class ExperimentConfig:
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain JSON/YAML-compatible dictionary."""
         return _serialize_value(self)
+
+
+def _rebase_extra_path(path: Path, extra_features_dir: Path) -> Path:
+    """Rebase a legacy/default extra_features path onto `extra_features_dir` preserving subpath."""
+    parts = path.parts
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i] == "extra_features" and i + 1 < len(parts):
+            return extra_features_dir.joinpath(*parts[i + 1 :])
+    return extra_features_dir / path.name
+
+
+def resolve_region_data_paths(region_config: str | Path) -> dict[str, Path]:
+    """Resolve compiled, downscale, proxies, and extra_features paths from a PipelineConfig YAML."""
+    from thesis_sm.config import load_config
+
+    pipe_cfg = load_config(region_config)
+    compiled_dir = pipe_cfg.compiled_dir
+    downscale_dir = pipe_cfg.downscale_dir
+    return {
+        "pipeline_config": Path(region_config),
+        "region_dir": pipe_cfg.region_dir,
+        "compiled_dir": compiled_dir,
+        "downscale_dir": downscale_dir,
+        "proxies_dir": downscale_dir / "proxies",
+        "extra_features_dir": downscale_dir / "extra_features",
+    }
+
+
+def apply_region_config_to_experiment(exp_cfg: ExperimentConfig, region_config: str | Path) -> ExperimentConfig:
+    """Override data and extra sidecar directories on `exp_cfg` from a region PipelineConfig YAML."""
+    paths = resolve_region_data_paths(region_config)
+    exp_cfg.data.pipeline_config = paths["pipeline_config"]
+    exp_cfg.data.compiled_dir = paths["compiled_dir"]
+    exp_cfg.data.downscale_dir = paths["downscale_dir"]
+    exp_cfg.data.proxies_dir = paths["proxies_dir"]
+
+    extra_root = paths["extra_features_dir"]
+    if exp_cfg.v2.extra_feature_dir is not None:
+        exp_cfg.v2.extra_feature_dir = _rebase_extra_path(exp_cfg.v2.extra_feature_dir, extra_root)
+    for sc in exp_cfg.v2.extra_sidecars:
+        sc.dir = _rebase_extra_path(sc.dir, extra_root)
+    if exp_cfg.v2.extra_static_path is not None:
+        exp_cfg.v2.extra_static_path = _rebase_extra_path(exp_cfg.v2.extra_static_path, extra_root)
+    return exp_cfg
 
 
 def load_experiment_config(path: str | Path) -> ExperimentConfig:

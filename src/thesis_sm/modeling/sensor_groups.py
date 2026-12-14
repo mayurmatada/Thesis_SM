@@ -7,12 +7,21 @@ from typing import Any
 
 import numpy as np
 
-SPCA_MODES: tuple[str, ...] = ("binary", "network", "sensor_family")
+SPCA_MODES: tuple[str, ...] = ("binary", "network", "sensor_family", "sensor_family_v2")
 
 GROUP_SCHEMAS: dict[str, tuple[str, ...]] = {
     "binary": ("dielectric", "matric"),
     "network": ("ARM", "Mesonet", "USCRN", "SOILSCAPE"),
     "sensor_family": ("hydraprobe", "mesonet_csi229l", "arm_smp1", "arm_c229", "soilscape_ec5"),
+    "sensor_family_v2": (
+        "hydraprobe",       # 0: USCRN, SCAN, SNOTEL, HydraProbe / Hydra-Probe II
+        "mesonet_csi229l",  # 1: Oklahoma Mesonet CSI-229L (matric potential)
+        "arm_smp1",         # 2: ARM SMP1
+        "arm_c229",         # 3: ARM 229
+        "soilscape_ec5",    # 4: Decagon/METER EC-5, 5TM, 5TE, TEROS-10/12
+        "cs655_tdr",        # 5: Campbell Scientific CS655, CS616, CS650 (TWDB TexMesonet, TxSON)
+        "other_dielectric", # 6: Other 5 cm dielectric probes (WTM / ThetaProbe / Acclima / fallback)
+    ),
 }
 
 _CANONICAL_SFAM_PROFILES: tuple[tuple[str, tuple[int, ...]], ...] = (
@@ -58,6 +67,41 @@ def _parse_obs_group_tuple(network: Any, sensor: Any, mode: str) -> tuple[int, .
     if mode == "network":
         net_map = {name: i for i, name in enumerate(GROUP_SCHEMAS["network"])}
         return (net_map.get(net, 0),)
+
+    if mode == "sensor_family_v2":
+        matched_v2: list[int] = []
+        for tok in sens.split("+"):
+            tl = tok.strip().lower()
+            if not tl:
+                continue
+            if net == "Mesonet" or "csi-229" in tl:
+                matched_v2.append(1)
+            elif "hydraprobe" in tl or "hydra-probe" in tl:
+                matched_v2.append(0)
+            elif "smp1" in tl:
+                matched_v2.append(2)
+            elif "229" in tl:
+                matched_v2.append(3)
+            elif any(k in tl for k in ("ec5", "ec-5", "5tm", "5te", "teros")) or net == "SOILSCAPE":
+                matched_v2.append(4)
+            elif any(k in tl for k in ("cs655", "cs616", "cs650")) or net in ("TxSON", "TWDB"):
+                matched_v2.append(5)
+            else:
+                matched_v2.append(6)
+
+        if not matched_v2:
+            if net == "Mesonet":
+                matched_v2.append(1)
+            elif net == "SOILSCAPE":
+                matched_v2.append(4)
+            elif net in ("TxSON", "TWDB"):
+                matched_v2.append(5)
+            elif net in ("USCRN", "SCAN", "SNOTEL"):
+                matched_v2.append(0)
+            else:
+                matched_v2.append(6)
+
+        return tuple(sorted(set(matched_v2)))
 
     # sensor_family mode
     matched: list[int] = []

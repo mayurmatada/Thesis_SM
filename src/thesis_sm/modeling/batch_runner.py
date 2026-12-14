@@ -11,7 +11,12 @@ from typing import Any, Callable, Sequence
 import pandas as pd
 import yaml
 
-from thesis_sm.modeling.config import ExperimentConfig, ExtraSidecarConfig, load_experiment_config
+from thesis_sm.modeling.config import (
+    ExperimentConfig,
+    ExtraSidecarConfig,
+    apply_region_config_to_experiment,
+    load_experiment_config,
+)
 from thesis_sm.modeling.runtime import flush_drive_sync, sync_artifacts_to_drive
 from thesis_sm.modeling.train_v2 import compute_error_decomposition, train_v2_fold
 
@@ -150,6 +155,7 @@ def run_batch_queue(
     tensorboard_dir: str | Path | None = None,
     disable_tensorboard: bool = False,
     force_compile: bool | None = None,
+    region_config: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Execute a YAML sweep queue with Fold 0+1 screening, resume, and post-fold Drive sync."""
     sweep_path = Path(sweep_yaml)
@@ -183,6 +189,8 @@ def run_batch_queue(
                 merged_rt.update(exp_spec.get("runtime") or {})
                 merged_spec["runtime"] = merged_rt
             exp_cfg = _apply_experiment_overrides(base_cfg, merged_spec)
+            if region_config is not None:
+                apply_region_config_to_experiment(exp_cfg, region_config)
             exp_cfg.runtime.hardware_profile = hardware
             if sync_root is not None:
                 exp_cfg.runtime.drive_sync_dir = sync_root

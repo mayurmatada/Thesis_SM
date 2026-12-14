@@ -348,7 +348,7 @@ BUILTIN_SOURCES: dict[str, SatelliteSource] = {
     "Sentinel1_SAR": SatelliteSource(
         name="Sentinel1_SAR",
         kind="dynamic",
-        gee_collection="COPERNICUS/S1_GRD",
+        gee_collection="COPERNICUS/S1_GRD_FLOAT",
         bands=("VV_asc", "VH_asc", "VV_desc", "VH_desc"),
         scale=1000,
         dtype="float32",
@@ -361,6 +361,114 @@ BUILTIN_SOURCES: dict[str, SatelliteSource] = {
         nc_pattern="s1_sar_1km_{year}.nc",
         output_vars=("s1_vv_anom", "s1_vh_anom", "s1_vh_vv_rvi", "s1_days_since", "s1_valid_today"),
         compile_into_base=False,
+    ),
+    "MODIS_MCD43A4_ALL": SatelliteSource(
+        name="MODIS_MCD43A4_ALL",
+        kind="dynamic",
+        gee_collection="MODIS/061/MCD43A4",
+        bands=(
+            "Nadir_Reflectance_Band1",
+            "Nadir_Reflectance_Band2",
+            "Nadir_Reflectance_Band3",
+            "Nadir_Reflectance_Band6",
+            "Nadir_Reflectance_Band7",
+            "BRDF_Albedo_Band_Mandatory_Quality_Band1",
+            "BRDF_Albedo_Band_Mandatory_Quality_Band2",
+            "BRDF_Albedo_Band_Mandatory_Quality_Band3",
+            "BRDF_Albedo_Band_Mandatory_Quality_Band6",
+            "BRDF_Albedo_Band_Mandatory_Quality_Band7",
+        ),
+        scale=463,
+        dtype="int16",
+        batching="half_yearly",
+        resampling="average",
+        raw_subdir="MODIS_MCD43A4_ALL",
+        file_prefix_stem="mcd43a4_all",
+        task_stem="MCD43A4_ALL",
+        nc_folder="MODIS_NBAR",
+        nc_pattern="modis_nbar_1km_{year}.nc",
+        output_vars=(
+            "NDVI",
+            "EVI",
+            "NDVI_smooth",
+            "EVI_smooth",
+            "optram_str",
+            "ndmi",
+            "nmdi",
+            "swir_valid",
+        ),
+        compile_into_base=True,
+    ),
+    "SMAP_L4_ALL": SatelliteSource(
+        name="SMAP_L4_ALL",
+        kind="dynamic",
+        gee_collection="NASA/SMAP/SPL4SMGP/008",
+        bands=(
+            "sm_surface",
+            "sm_rootzone",
+            "sm_profile",
+            "land_evapotranspiration_flux",
+            "soil_temp_layer1",
+            "heat_flux_latent",
+            "heat_flux_sensible",
+            "leaf_area_index",
+        ),
+        scale=10600,
+        dtype="float32",
+        batching="yearly",
+        hour_range=(12, 14),
+        resampling="bilinear",
+        nodata_lte=-9000.0,
+        raw_subdir="SMAP_L4_ALL",
+        file_prefix_stem="smap_l4_all",
+        task_stem="SMAP_L4_ALL",
+        nc_folder="SMAP",
+        nc_pattern="smap_l4_1km_{year}.nc",
+        output_vars=(
+            "sm_surface",
+            "dSMAP_1d",
+            "sm_rootzone",
+            "sm_profile",
+            "smap_et_flux",
+            "soil_temp_l1",
+            "lh_flux",
+            "sh_flux",
+            "smap_lai",
+        ),
+        compile_into_base=True,
+    ),
+    "ERA5_Land_ALL": SatelliteSource(
+        name="ERA5_Land_ALL",
+        kind="dynamic",
+        gee_collection="ECMWF/ERA5_LAND/HOURLY",
+        bands=(
+            "skin_temperature",
+            "snow_cover",
+            "volumetric_soil_water_layer_1",
+            "volumetric_soil_water_layer_2",
+            "u_component_of_wind_10m",
+            "v_component_of_wind_10m",
+            "total_evaporation_hourly",
+        ),
+        scale=11132,
+        dtype="float32",
+        batching="yearly",
+        hour_range=(12, 12),
+        resampling="bilinear",
+        raw_subdir="ERA5_Land_ALL",
+        file_prefix_stem="era5_land_all",
+        task_stem="ERA5_Land_ALL",
+        nc_folder="ERA5_Land",
+        nc_pattern="era5_land_1km_{year}.nc",
+        output_vars=(
+            "skin_temperature",
+            "snow_cover",
+            "era5_swvl1",
+            "era5_swvl2",
+            "era5_wind10m",
+            "era5_et",
+        ),
+        compile_into_base=True,
     ),
 }
 
@@ -410,7 +518,7 @@ def get_dynamic_compile_specs(cfg: PipelineConfig) -> list[tuple[str, str, str]]
     enabled_set = set(cfg.datasets.enabled)
     specs: list[tuple[str, str, str]] = []
 
-    if "SMAP_L4" in enabled_set:
+    if "SMAP_L4" in enabled_set or "SMAP_L4_ALL" in enabled_set:
         specs.extend([
             ("SMAP", "smap_l4_1km_{year}.nc", "sm_surface"),
             ("SMAP", "smap_l4_1km_{year}.nc", "dSMAP_1d"),
@@ -432,13 +540,13 @@ def get_dynamic_compile_specs(cfg: PipelineConfig) -> list[tuple[str, str, str]]
             "swe",
         ):
             specs.append(("Daymet", "daymet_1km_{year}.nc", var))
-    if "MODIS_MCD43A4" in enabled_set:
+    if "MODIS_MCD43A4" in enabled_set or "MODIS_MCD43A4_ALL" in enabled_set:
         for var in ("NDVI", "EVI", "NDVI_smooth", "EVI_smooth"):
             specs.append(("MODIS_NBAR", "modis_nbar_1km_{year}.nc", var))
     if "MODIS_MOD11A1" in enabled_set and "MODIS_MYD11A1" in enabled_set:
         for var in ("LST_Day_1km", "LST_Night_1km", "lst_imputed_mask"):
             specs.append(("MODIS_LST", "modis_lst_1km_{year}.nc", var))
-    if "ERA5_Land" in enabled_set:
+    if "ERA5_Land" in enabled_set or "ERA5_Land_ALL" in enabled_set:
         for var in ("skin_temperature", "snow_cover"):
             specs.append(("ERA5_Land", "era5_land_1km_{year}.nc", var))
 

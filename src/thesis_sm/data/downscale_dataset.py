@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from thesis_sm.config import PipelineConfig, _parse_hhmm_minutes
+from thesis_sm.config import ExtraGroundHoldoutConfig, PipelineConfig, _parse_hhmm_minutes
 from thesis_sm.data.compile_dataset import _atomic_write_json, _streaming_fold_stats
 from thesis_sm.data.ground_compile import _collect_streaming, _ts_parse_expr
 from thesis_sm.data.ground_mesonet import derive_mesonet_parquet
@@ -128,25 +128,36 @@ def _load_master_grid(cfg: PipelineConfig) -> MasterGrid:
     return MasterGrid.from_config(cfg)
 
 
+def _resolve_single_mesonet_holdout(
+    holdout: ExtraGroundHoldoutConfig,
+    overwrite: bool = False,
+) -> Path | None:
+    derived = holdout.derived_parquet
+    if derived is None:
+        return None
+    if derived.exists():
+        return derived
+    if (
+        holdout.raw_parquet is not None
+        and holdout.geoinfo_csv is not None
+        and holdout.raw_parquet.exists()
+        and holdout.geoinfo_csv.exists()
+    ):
+        return derive_mesonet_parquet(
+            holdout.raw_parquet, holdout.geoinfo_csv, derived, overwrite=overwrite
+        )
+    if not holdout.optional:
+        raise FileNotFoundError(f"Missing required Mesonet parquet: {derived}")
+    return None
+
+
 def _resolve_mesonet_parquet(cfg: PipelineConfig, overwrite: bool = False) -> Path | None:
     for holdout in cfg.ground.extra_holdouts:
         if holdout.kind == "oklahoma_mesonet" or holdout.name.lower() == "mesonet":
-            derived = holdout.derived_parquet
-            if derived is not None:
-                if derived.exists():
-                    return derived
-                if (
-                    holdout.raw_parquet is not None
-                    and holdout.geoinfo_csv is not None
-                    and holdout.raw_parquet.exists()
-                    and holdout.geoinfo_csv.exists()
-                ):
-                    return derive_mesonet_parquet(
-                        holdout.raw_parquet, holdout.geoinfo_csv, derived, overwrite=overwrite
-                    )
-                if not holdout.optional:
-                    raise FileNotFoundError(f"Missing required Mesonet parquet: {derived}")
-                return None
+            resolved = _resolve_single_mesonet_holdout(holdout, overwrite=overwrite)
+            if resolved is not None:
+                return resolved
+            return None
 
     fallback = cfg.ground_dir / "mesonet_soil_moisture_derived.parquet"
     return fallback if fallback.exists() else None
@@ -559,6 +570,229 @@ def _build_mesonet_aligned(
     )
 
 
+ALIGNED_OBS_SCHEMA: dict[str, pl.DataType] = {
+    "utc_day": pl.Date,
+    "network": pl.String,
+    "station_id": pl.String,
+    "sensor": pl.String,
+    "latitude": pl.Float32,
+    "longitude": pl.Float32,
+    "soil_moisture": pl.Float32,
+    "soil_temp_c": pl.Float32,
+    "minutes_from_target": pl.Float32,
+}
+
+
+def _empty_aligned_df() -> pl.DataFrame:
+    return pl.DataFrame(schema=ALIGNED_OBS_SCHEMA)
+
+
+def _discover_ismn_networks_in_bbox(
+    cfg: PipelineConfig,
+    excluded_networks: set[str] | None = None,
+) -> list[str]:
+    """Discover distinct non-excluded ISMN network names within cfg.region.bbox."""
+    if not cfg.ismn_parquet.exists():
+        return []
+
+    west, south, east, north = cfg.region.bbox
+    excl = (
+        set(cfg.ground.excluded_networks)
+        if excluded_networks is None
+        else set(excluded_networks)
+    )
+    excl |= set(cfg.ground.cosmos_networks)
+    excl |= {"PBO_H2O", "COSMOS"}
+
+    lf = (
+        pl.scan_parquet(cfg.ismn_parquet)
+        .select(["network", "latitude", "longitude"])
+        .filter(
+            pl.col("network").is_not_null()
+            & pl.col("latitude").is_between(south, north)
+            & pl.col("longitude").is_between(west, east)
+        )
+        .select(pl.col("network").cast(pl.String).str.strip_chars().alias("network"))
+        .unique()
+    )
+    nets = _collect_streaming(lf)["network"].to_list()
+    return sorted(n for n in nets if n and n not in excl)
+
+
+def _build_standardized_holdout_aligned(
+    cfg: PipelineConfig,
+    parquet_path: Path,
+    target_min: int,
+    win_start_min: int,
+    win_end_min: int,
+    policy: str,
+    nearest_max_offset_min: int,
+    allowed_networks: list[str] | set[str] | None = None,
+    excluded_networks: set[str] | None = None,
+) -> pl.DataFrame:
+    """Align any standardized_parquet ground dataset (e.g., TexMesonet) to daily SMAP overpass."""
+    if not parquet_path.exists():
+        return _empty_aligned_df()
+    if allowed_networks is not None and len(allowed_networks) == 0:
+        return _empty_aligned_df()
+
+    schema = pl.scan_parquet(parquet_path).collect_schema()
+    schema_names = set(schema.names())
+    required_cols = {"network", "station_id", "latitude", "longitude", "timestamp", "soil_moisture"}
+    missing_cols = sorted(required_cols - schema_names)
+    if missing_cols:
+        raise KeyError(f"standardized_parquet {parquet_path} missing required columns: {missing_cols}")
+
+    select_cols = list(required_cols)
+    for opt_col in ("sensor", "soil_temp_c", "qa_pass", "depth_from_m", "depth_to_m"):
+        if opt_col in schema_names:
+            select_cols.append(opt_col)
+
+    west, south, east, north = cfg.region.bbox
+    start_dt = cfg.time.start_dt()
+    end_dt = cfg.time.end_dt()
+    sm_lo, sm_hi = cfg.ground.sm_valid_range
+    target_hh, target_mm = divmod(target_min, 60)
+    dead_expr = _dead_station_filter(cfg.ground.dead_stations, "network", "station_id")
+
+    with_cols: list[pl.Expr] = [
+        pl.col("network").cast(pl.String).str.strip_chars().alias("network"),
+        pl.col("station_id").cast(pl.String).str.strip_chars().alias("station_id"),
+        _ts_parse_expr(schema["timestamp"]).alias("timestamp"),
+        pl.col("latitude").cast(pl.Float32).alias("latitude"),
+        pl.col("longitude").cast(pl.Float32).alias("longitude"),
+        pl.col("soil_moisture").cast(pl.Float32).alias("soil_moisture"),
+        (
+            pl.col("sensor").cast(pl.String).str.strip_chars().fill_null("unknown").alias("sensor")
+            if "sensor" in schema_names
+            else pl.lit("unknown").cast(pl.String).alias("sensor")
+        ),
+        (
+            pl.col("soil_temp_c").cast(pl.Float32).fill_nan(None).alias("soil_temp_c")
+            if "soil_temp_c" in schema_names
+            else pl.lit(None).cast(pl.Float32).alias("soil_temp_c")
+        ),
+        (
+            pl.col("qa_pass").fill_null(False).cast(pl.Boolean).alias("_qa_pass")
+            if "qa_pass" in schema_names
+            else pl.lit(True).cast(pl.Boolean).alias("_qa_pass")
+        ),
+    ]
+
+    filter_expr = (
+        pl.col("timestamp").is_not_null()
+        & pl.col("_qa_pass")
+        & pl.col("network").is_not_null()
+        & (pl.col("network") != "")
+        & (~dead_expr)
+        & pl.col("soil_moisture").is_not_null()
+        & pl.col("soil_moisture").is_finite()
+        & (pl.col("soil_moisture") >= sm_lo)
+        & (pl.col("soil_moisture") <= sm_hi)
+        & pl.col("latitude").is_between(south, north)
+        & pl.col("longitude").is_between(west, east)
+        & pl.col("timestamp").dt.date().is_between(start_dt, end_dt)
+    )
+    if "depth_from_m" in schema_names:
+        filter_expr = filter_expr & (
+            pl.col("depth_from_m").is_null() | (pl.col("depth_from_m") <= cfg.ground.surface_max_depth_from_m)
+        )
+    if "depth_to_m" in schema_names:
+        filter_expr = filter_expr & (
+            pl.col("depth_to_m").is_null() | (pl.col("depth_to_m") <= cfg.ground.surface_max_depth_to_m)
+        )
+    if allowed_networks is not None:
+        filter_expr = filter_expr & pl.col("network").is_in(list(allowed_networks))
+    if excluded_networks:
+        filter_expr = filter_expr & (~pl.col("network").is_in(list(excluded_networks)))
+
+    std_lf = (
+        pl.scan_parquet(parquet_path)
+        .select(select_cols)
+        .with_columns(with_cols)
+        .filter(filter_expr)
+        .with_columns(
+            [
+                pl.col("timestamp").dt.date().alias("utc_day"),
+                (
+                    pl.col("timestamp").dt.hour().cast(pl.Int32) * 60
+                    + pl.col("timestamp").dt.minute().cast(pl.Int32)
+                ).alias("_tod_min"),
+                (
+                    (
+                        pl.col("timestamp")
+                        - (pl.col("timestamp").dt.truncate("1d") + pl.duration(hours=target_hh, minutes=target_mm))
+                    )
+                    .dt.total_seconds()
+                    .cast(pl.Float32)
+                    / 60.0
+                ).alias("minutes_from_target"),
+            ]
+        )
+        .with_columns([pl.col("minutes_from_target").abs().alias("_abs_diff")])
+    )
+
+    if policy == "window_mean":
+        agg_lf = (
+            std_lf.filter((pl.col("_tod_min") >= win_start_min) & (pl.col("_tod_min") <= win_end_min))
+            .group_by(["network", "station_id", "utc_day"])
+            .agg(
+                [
+                    pl.col("sensor").drop_nulls().unique().sort().str.join("+").cast(pl.String).alias("sensor"),
+                    pl.col("latitude").first().cast(pl.Float32),
+                    pl.col("longitude").first().cast(pl.Float32),
+                    pl.col("soil_moisture").mean().cast(pl.Float32),
+                    pl.col("soil_temp_c").mean().cast(pl.Float32),
+                    pl.col("minutes_from_target").mean().cast(pl.Float32),
+                ]
+            )
+        )
+    else:
+        agg_lf = (
+            std_lf.filter(pl.col("_abs_diff") <= float(nearest_max_offset_min))
+            .group_by(["network", "station_id", "utc_day"])
+            .agg(
+                [
+                    pl.col("sensor")
+                    .sort_by(["_abs_diff", "minutes_from_target"], descending=[False, False])
+                    .first()
+                    .cast(pl.String)
+                    .alias("sensor"),
+                    pl.col("latitude").first().cast(pl.Float32),
+                    pl.col("longitude").first().cast(pl.Float32),
+                    pl.col("soil_moisture")
+                    .sort_by(["_abs_diff", "minutes_from_target"], descending=[False, False])
+                    .first()
+                    .cast(pl.Float32),
+                    pl.col("soil_temp_c")
+                    .sort_by(["_abs_diff", "minutes_from_target"], descending=[False, False])
+                    .first()
+                    .cast(pl.Float32),
+                    pl.col("minutes_from_target")
+                    .sort_by(["_abs_diff", "minutes_from_target"], descending=[False, False])
+                    .first()
+                    .cast(pl.Float32),
+                ]
+            )
+        )
+
+    return _collect_streaming(
+        agg_lf.select(
+            [
+                pl.col("utc_day").cast(pl.Date),
+                pl.col("network").cast(pl.String),
+                pl.col("station_id").cast(pl.String),
+                pl.col("sensor").cast(pl.String),
+                pl.col("latitude").cast(pl.Float32),
+                pl.col("longitude").cast(pl.Float32),
+                pl.col("soil_moisture").cast(pl.Float32),
+                pl.col("soil_temp_c").cast(pl.Float32),
+                pl.col("minutes_from_target").cast(pl.Float32),
+            ]
+        )
+    )
+
+
 def load_aligned_ground_obs(
     cfg: PipelineConfig,
     grid: MasterGrid,
@@ -576,14 +810,11 @@ def load_aligned_ground_obs(
     nearest_max_offset_min: int | None = None,
 ) -> pl.DataFrame:
     """Load, temporally align, QA/snow/frozen-filter, and grid primary 5 cm ground observations."""
-    raw_nets = (
-        ["ARM", "USCRN", "SOILSCAPE", "Mesonet"]
-        if (networks is None and cfg.ground.primary_networks == "auto")
-        else list(networks if networks is not None else cfg.ground.primary_networks)
-    )
     excl_set = set(cfg.ground.excluded_networks if excluded_networks is None else excluded_networks)
     excl_set |= set(cfg.ground.cosmos_networks)
-    active_nets = [n for n in raw_nets if n not in excl_set]
+    excl_set |= {"PBO_H2O", "COSMOS"}
+
+    is_auto = networks is None and cfg.ground.primary_networks == "auto"
 
     t_utc = target_utc_time or cfg.time.target_utc_time
     win_utc = overpass_window_utc or cfg.time.overpass_window_utc
@@ -597,18 +828,83 @@ def load_aligned_ground_obs(
     win_end_min = _parse_hhmm_minutes(win_utc[1])
 
     frames: list[pl.DataFrame] = []
-    ismn_nets = [n for n in active_nets if n != "Mesonet"]
-    if ismn_nets:
-        ismn_df = _build_ismn_aligned(cfg, ismn_nets, target_min, win_start_min, win_end_min, pol, max_off)
-        if ismn_df.height > 0:
-            frames.append(ismn_df)
+    if is_auto:
+        ismn_nets = _discover_ismn_networks_in_bbox(cfg, excluded_networks=excl_set)
+        if ismn_nets:
+            ismn_df = _build_ismn_aligned(cfg, ismn_nets, target_min, win_start_min, win_end_min, pol, max_off)
+            if ismn_df.height > 0:
+                frames.append(ismn_df)
 
-    if "Mesonet" in active_nets:
-        meso_path = _resolve_mesonet_parquet(cfg, overwrite=False)
-        if meso_path is not None and meso_path.exists():
-            meso_df = _build_mesonet_aligned(cfg, meso_path, target_min, win_start_min, win_end_min, pol, max_off)
-            if meso_df.height > 0:
-                frames.append(meso_df)
+        for holdout in cfg.ground.extra_holdouts:
+            if holdout.dataset_role != "primary_train_eval":
+                continue
+            if holdout.kind == "oklahoma_mesonet":
+                if "Mesonet" in excl_set:
+                    continue
+                meso_path = _resolve_single_mesonet_holdout(holdout, overwrite=False)
+                if meso_path is not None and meso_path.exists():
+                    meso_df = _build_mesonet_aligned(cfg, meso_path, target_min, win_start_min, win_end_min, pol, max_off)
+                    if meso_df.height > 0:
+                        frames.append(meso_df)
+            elif holdout.kind == "standardized_parquet":
+                std_path = holdout.derived_parquet
+                if std_path is not None and std_path.exists():
+                    std_df = _build_standardized_holdout_aligned(
+                        cfg,
+                        std_path,
+                        target_min,
+                        win_start_min,
+                        win_end_min,
+                        pol,
+                        max_off,
+                        allowed_networks=None,
+                        excluded_networks=excl_set,
+                    )
+                    if std_df.height > 0:
+                        frames.append(std_df)
+                elif not holdout.optional:
+                    raise FileNotFoundError(
+                        f"Missing required standardized holdout parquet ({holdout.name}): {std_path}"
+                    )
+    else:
+        raw_nets = list(networks if networks is not None else cfg.ground.primary_networks)
+        active_nets = [n for n in raw_nets if n not in excl_set]
+
+        ismn_nets = [n for n in active_nets if n != "Mesonet"]
+        if ismn_nets:
+            ismn_df = _build_ismn_aligned(cfg, ismn_nets, target_min, win_start_min, win_end_min, pol, max_off)
+            if ismn_df.height > 0:
+                frames.append(ismn_df)
+
+        if "Mesonet" in active_nets:
+            meso_path = _resolve_mesonet_parquet(cfg, overwrite=False)
+            if meso_path is not None and meso_path.exists():
+                meso_df = _build_mesonet_aligned(cfg, meso_path, target_min, win_start_min, win_end_min, pol, max_off)
+                if meso_df.height > 0:
+                    frames.append(meso_df)
+
+        for holdout in cfg.ground.extra_holdouts:
+            if holdout.kind != "standardized_parquet":
+                continue
+            std_path = holdout.derived_parquet
+            if std_path is not None and std_path.exists():
+                std_df = _build_standardized_holdout_aligned(
+                    cfg,
+                    std_path,
+                    target_min,
+                    win_start_min,
+                    win_end_min,
+                    pol,
+                    max_off,
+                    allowed_networks=active_nets,
+                    excluded_networks=excl_set,
+                )
+                if std_df.height > 0:
+                    frames.append(std_df)
+            elif not holdout.optional and holdout.dataset_role == "primary_train_eval":
+                raise FileNotFoundError(
+                    f"Missing required standardized holdout parquet ({holdout.name}): {std_path}"
+                )
 
     if not frames:
         return _empty_obs_df()
@@ -807,7 +1103,7 @@ def prepare_downscale_dataset(
         valid_land_mask, mask_summary = compute_valid_land_mask(cfg, meta, static_arr, folds, dyn_mm, tracker=tracker)
         _atomic_save_npy(out_dir / "valid_land_mask.npy", valid_land_mask)
 
-        tracker.stage(2, "Aligning ground station observations (ISMN + Mesonet)")
+        tracker.stage(2, "Aligning ground station observations (ISMN + configured holdouts)")
         obs_df = load_aligned_ground_obs(cfg, grid, date_strs, valid_land_mask, folds, dyn_names, dyn_mm)
         _atomic_write_parquet(obs_df, out_dir / "ground_station_obs.parquet")
 
@@ -906,7 +1202,7 @@ def prepare_downscale_dataset(
             "ismn_match_policy": cfg.time.ismn_match_policy,
             "nearest_max_offset_min": int(cfg.time.nearest_max_offset_min),
             "primary_networks": (
-                ["ARM", "USCRN", "SOILSCAPE", "Mesonet"]
+                sorted(obs_summary["by_network"].keys())
                 if cfg.ground.primary_networks == "auto"
                 else list(cfg.ground.primary_networks)
             ),

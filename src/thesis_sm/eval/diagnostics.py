@@ -350,7 +350,7 @@ def check_promotion_gate(
     cand_nets = candidate_report.get("by_network", {})
     ref_nets = reference_report.get("by_network", {})
     net_regressions: dict[str, float] = {}
-    for net in PRIMARY_NETWORKS:
+    for net in sorted(set(cand_nets.keys()) | set(ref_nets.keys())):
         if net in cand_nets and net in ref_nets:
             delta = float(cand_nets[net]["ubrmse"]) - float(ref_nets[net]["ubrmse"])
             if delta > 0.0:
@@ -1003,16 +1003,19 @@ def build_v2_comparison_report(
             f"{ca_f.get('ubrmse', float('nan')):.4f} / {ca_f.get('r', float('nan')):.4f} / {ca_f.get('bias', float('nan')):+.4f} |"
         )
 
+    all_nets = sorted({net for m in models.values() if isinstance(m, dict) for net in m.get("by_network", {}).keys()})
+    net_hdr = ", ".join(f"`{n}`" for n in all_nets)
+    net_section_title = f"## 3. Per-Network Breakdown ({net_hdr})" if net_hdr else "## 3. Per-Network Breakdown"
     lines.extend(
         [
             "",
-            "## 3. Per-Network Breakdown (`Mesonet`, `ARM`, `USCRN`, `SOILSCAPE`)",
+            net_section_title,
             "",
             "| Network | Model | n | ubRMSE | RMSE | Bias | R | R² |",
             "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
-    for net in PRIMARY_NETWORKS:
+    for net in all_nets:
         for m_key in ("raw_smap_l4_clean", "pixelz_lgbm_1d", "pixelz_lgbm_14d", "exp00_v2_theta_phys", "exp00_v2_pred_cal"):
             m = models.get(m_key)
             if not m or net not in m.get("by_network", {}):

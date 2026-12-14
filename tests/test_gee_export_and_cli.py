@@ -212,6 +212,8 @@ class TestGeeExport(unittest.TestCase):
     def test_extra_builders_preserve_projection_and_high_max_pixels(self) -> None:
         reduce_calls: list[dict[str, object]] = []
         image_ctor_args: list[object] = []
+        collection_names: list[str] = []
+        exp_called = False
 
         class _TrackingImage:
             def select(self, *args):
@@ -230,6 +232,8 @@ class TestGeeExport(unittest.TestCase):
                 return self
 
             def exp(self):
+                nonlocal exp_called
+                exp_called = True
                 return self
 
             def max(self, *args):
@@ -247,9 +251,52 @@ class TestGeeExport(unittest.TestCase):
             def copyProperties(self, *args):
                 return self
 
+            def set(self, *args):
+                return self
+
+            def get(self, key):
+                return 1717200000000 if key == "system:time_start" else "ASCENDING"
+
+            def projection(self):
+                return "proj_10m"
+
+            def setDefaultProjection(self, proj):
+                return self
+
             def reduceResolution(self, **kwargs):
                 reduce_calls.append(kwargs)
                 return self
+
+        class _FakeEEString:
+            def __init__(self, val: str):
+                self._val = str(val)
+
+            def cat(self, suffix: str):
+                return _FakeEEString(self._val + str(suffix))
+
+            def __str__(self) -> str:
+                return self._val
+
+        class _FakeEEDate:
+            def __init__(self, ts):
+                self._ts = ts
+
+            def format(self, fmt: str):
+                return "2024-06-01"
+
+        class _FakeEEList:
+            def __init__(self, items):
+                self._items = list(items)
+
+            def distinct(self):
+                seen = []
+                for x in self._items:
+                    if x not in seen:
+                        seen.append(x)
+                return _FakeEEList(seen)
+
+            def map(self, fn):
+                return _FakeEEList([fn(x) for x in self._items])
 
         class _TrackingCollection(_FakeEECollection):
             def first(self):
@@ -258,6 +305,14 @@ class TestGeeExport(unittest.TestCase):
             def map(self, fn):
                 fn(_TrackingImage())
                 return self
+
+            def mosaic(self):
+                return _TrackingImage()
+
+            def aggregate_array(self, prop: str):
+                if prop == "acq_date":
+                    return _FakeEEList(["2024-06-01"])
+                return super().aggregate_array(prop)
 
             def merge(self, other):
                 return self
@@ -274,11 +329,21 @@ class TestGeeExport(unittest.TestCase):
             def cat(bands):
                 return _TrackingImage()
 
-        ts_20240601 = int(pd.Timestamp("2024-06-01", tz="UTC").value // 10**6)
+        class _ImageCollectionAPI:
+            def __call__(self, name: str):
+                collection_names.append(name)
+                return _TrackingCollection(["2024-06-01_asc"], [1717200000000])
+
+            @staticmethod
+            def fromImages(imgs):
+                return _TrackingCollection(["2024-06-01_asc"], [1717200000000])
+
         fake_ee = SimpleNamespace(
             Geometry=SimpleNamespace(Rectangle=lambda b: b),
-            ImageCollection=lambda name: _TrackingCollection(["img1"], [ts_20240601]),
+            ImageCollection=_ImageCollectionAPI(),
             Image=_ImageAPI(),
+            Date=lambda ts: _FakeEEDate(ts),
+            String=lambda s: _FakeEEString(s),
             Reducer=SimpleNamespace(mean=lambda: "mean", mode=lambda: "mode"),
             Filter=SimpleNamespace(
                 eq=lambda k, v: (k, v),
@@ -304,6 +369,8 @@ class TestGeeExport(unittest.TestCase):
 
         self.assertEqual([p["status"] for p in planned], ["submitted", "submitted", "submitted"])
         self.assertIn("USGS/NLCD_RELEASES/2021_REL/NLCD/2021", image_ctor_args)
+        self.assertIn("COPERNICUS/S1_GRD_FLOAT", collection_names)
+        self.assertFalse(exp_called)
         self.assertNotIn(10, image_ctor_args)
         self.assertGreaterEqual(len(reduce_calls), 4)
         for call in reduce_calls:
