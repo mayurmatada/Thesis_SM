@@ -722,6 +722,8 @@ def _cmd_stream_process(args: argparse.Namespace) -> None:
         mrms_workers=int(args.mrms_workers),
         prune_intermediate=bool(args.prune_intermediate),
         upload_dest=args.upload_dest,
+        compress_upload=bool(args.compress_upload),
+        zstd_level=int(args.zstd_level),
         rclone_transfers=int(args.rclone_transfers),
         overwrite=bool(args.overwrite),
         dry_run=bool(args.dry_run),
@@ -1343,6 +1345,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional rclone destination root (e.g. gdrive:Thesis_SM_Regions) to upload Compiled/ bundles",
     )
+    p_sp.add_argument(
+        "--compress-upload",
+        dest="compress_upload",
+        action="store_true",
+        default=True,
+        help="Stream-compress .dat files with zstd during upload and skip all-NaN lst_recon_4a.dat (default: on)",
+    )
+    p_sp.add_argument("--no-compress-upload", dest="compress_upload", action="store_false")
+    p_sp.add_argument("--zstd-level", type=int, default=3, help="zstd compression level for streaming upload (default: 3)")
     p_sp.add_argument("--rclone-transfers", type=int, default=8)
     p_sp.add_argument("--overwrite", action="store_true")
     p_sp.add_argument("--dry-run", action="store_true")

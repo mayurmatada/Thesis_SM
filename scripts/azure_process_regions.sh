@@ -99,17 +99,21 @@ discover_skus() {
   local list_only="$3"
   local requested_sku="$4"
 
-  local usage_json skus_json
-  if ! usage_json="$(az vm list-usage --location "${loc}" --output json 2>/dev/null)"; then
+  local usage_file skus_file
+  usage_file="$(mktemp)"
+  skus_file="$(mktemp)"
+  trap 'rm -f "${usage_file:-}" "${skus_file:-}"' RETURN
+
+  if ! az vm list-usage --location "${loc}" --output json > "${usage_file}" 2>/dev/null; then
     echo "ERROR: Failed to query Azure quota for location '${loc}'. Check 'az login'." >&2
     return 1
   fi
-  if ! skus_json="$(az vm list-skus --location "${loc}" --resource-type virtualMachines --output json 2>/dev/null)"; then
+  if ! az vm list-skus --location "${loc}" --resource-type virtualMachines --output json > "${skus_file}" 2>/dev/null; then
     echo "ERROR: Failed to query Azure VM SKUs for location '${loc}'." >&2
     return 1
   fi
 
-  python3 - "${loc}" "${spot}" "${list_only}" "${requested_sku}" "${usage_json}" "${skus_json}" <<'PY'
+  python3 - "${loc}" "${spot}" "${list_only}" "${requested_sku}" "${usage_file}" "${skus_file}" <<'PY'
 import json
 import sys
 import urllib.parse
@@ -119,8 +123,10 @@ loc = sys.argv[1]
 use_spot = int(sys.argv[2]) == 1
 list_only = int(sys.argv[3]) == 1
 requested_sku = sys.argv[4]
-usage_rows = json.loads(sys.argv[5])
-sku_rows = json.loads(sys.argv[6])
+with open(sys.argv[5], encoding="utf-8") as f:
+    usage_rows = json.load(f)
+with open(sys.argv[6], encoding="utf-8") as f:
+    sku_rows = json.load(f)
 
 usage = {}
 for r in usage_rows:
@@ -165,8 +171,18 @@ def fetch_retail_price(sku_name: str, is_spot: bool) -> float | None:
 
 candidates = []
 for s in sku_rows:
-    if s.get("restrictions"):
-        # Skip SKUs restricted at location/subscription level
+    restr = s.get("restrictions", [])
+    if any(r.get("type") == "Location" for r in restr):
+        continue
+    # Only skip zone restrictions if EVERY listed zone in the location is restricted
+    loc_zones = set()
+    for li in s.get("locationInfo", []):
+        loc_zones.update(li.get("zones", []) or [])
+    restr_zones = set()
+    for r in restr:
+        if r.get("type") == "Zone":
+            restr_zones.update((r.get("restrictionInfo") or {}).get("zones", []) or [])
+    if loc_zones and loc_zones.issubset(restr_zones):
         continue
     caps = {c["name"]: c["value"] for c in s.get("capabilities", []) if "name" in c and "value" in c}
     arch = caps.get("CpuArchitectureType", "x64")

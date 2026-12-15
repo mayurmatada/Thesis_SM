@@ -30,6 +30,20 @@ from thesis_sm.io_utils import (
 )
 
 
+_PROGRESS_LOG_PATH = Path("/tmp/thesis_sm_progress.log")
+
+
+def _log_sat(msg: str) -> None:
+    """Print flushed progress to stdout and append a timestamped line to /tmp/thesis_sm_progress.log."""
+    print(msg, flush=True)
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        with _PROGRESS_LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except OSError:
+        pass
+
+
 def stream_reproject_variable(
     grid: MasterGrid,
     tif_path: Path,
@@ -49,7 +63,11 @@ def stream_reproject_variable(
         return dates, out
 
     with rasterio.open(tif_path) as src:
-        for start in range(0, len(idxs), batch_size):
+        total_b = len(idxs)
+        n_batches = (total_b + batch_size - 1) // batch_size
+        report_every = max(1, n_batches // 4)
+        t_v = time.monotonic()
+        for b_i, start in enumerate(range(0, total_b, batch_size), start=1):
             chunk_idxs = idxs[start : start + batch_size]
             chunk = src.read(chunk_idxs).astype("float32")
             if src.nodata is not None:
@@ -62,6 +80,14 @@ def stream_reproject_variable(
             warped[:, water_mask] = np.nan
             out[start : start + len(chunk_idxs)] = warped
             del chunk, warped
+            if b_i % report_every == 0 or b_i == n_batches:
+                done_b = min(start + len(chunk_idxs), total_b)
+                el = time.monotonic() - t_v
+                eta = (el / done_b) * (total_b - done_b) if done_b > 0 else 0.0
+                _log_sat(
+                    f"  [{tif_path.name}:{var_name}] [{done_b}/{total_b} | {100.0 * done_b / total_b:.0f}%] "
+                    f"elapsed={el:.1f}s ETA={eta:.1f}s"
+                )
     return dates, out
 
 
@@ -98,7 +124,11 @@ def process_water_mask(cfg: PipelineConfig, grid: MasterGrid, overwrite: bool = 
         n_strips = max(1, cfg.processing.strip_count)
         step = max(1, int(np.ceil(src.height / n_strips)))
         pad = cfg.processing.strip_pad
-        for r0 in range(0, src.height, step):
+        strip_starts = list(range(0, src.height, step))
+        total_strips = len(strip_starts)
+        t_wm = time.time()
+        _log_sat(f"[{cfg.region.name}][water_mask] Processing {src.height}x{src.width} in {total_strips} strips...")
+        for s_idx, r0 in enumerate(strip_starts, start=1):
             r1 = min(r0 + step, src.height)
             r0_p = max(0, r0 - pad)
             r1_p = min(src.height, r1 + pad)
@@ -113,6 +143,10 @@ def process_water_mask(cfg: PipelineConfig, grid: MasterGrid, overwrite: bool = 
             valid_s = ~np.isnan(s1k)
             water_frac_1km[valid_s] = s1k[valid_s]
             del occ, w30, s1k
+            _log_sat(
+                f"[{cfg.region.name}][water_mask] strip {s_idx}/{total_strips} "
+                f"({100.0 * s_idx / total_strips:.0f}%) elapsed={time.time() - t_wm:.1f}s"
+            )
 
     water_mask = (water_frac_1km > cfg.processing.water_frac_thresh) | np.isnan(water_frac_1km)
     prof_mask = grid.profile(dtype="uint8", nodata=255)
@@ -171,8 +205,15 @@ def process_dem_and_twi(
             n_strips = max(1, cfg.processing.dem_strip_count)
             step = max(3, ((int(np.ceil(src.height / n_strips)) + 2) // 3) * 3)
             pad = cfg.processing.strip_pad
+            dem_starts = list(range(0, h90 * 3, step))
+            total_dem_strips = len(dem_starts)
+            t_dem = time.time()
+            _log_sat(
+                f"[{cfg.region.name}][dem_twi] Processing 30m DEM ({src.height}x{src.width} -> 90m {h90}x{w90}) "
+                f"in {total_dem_strips} strips..."
+            )
 
-            for r0 in range(0, h90 * 3, step):
+            for s_idx, r0 in enumerate(dem_starts, start=1):
                 r1 = min(r0 + step, h90 * 3)
                 r0_pad = max(0, r0 - pad)
                 r1_pad = min(src.height, r1 + pad)
@@ -207,6 +248,10 @@ def process_dem_and_twi(
                 ).astype("float32")
                 del dem_pad, slope_pad, dem_c
                 gc.collect()
+                _log_sat(
+                    f"[{cfg.region.name}][dem_twi] 30m strip {s_idx}/{total_dem_strips} "
+                    f"({100.0 * s_idx / total_dem_strips:.0f}%) elapsed={time.time() - t_dem:.1f}s"
+                )
 
             dem_1km = grid.reproject_2d(
                 dem_90m, dem_crs, tf_90m, src_nodata=np.nan, resampling=Resampling.average
@@ -237,19 +282,27 @@ def process_dem_and_twi(
                 del dem_90m
                 gc.collect()
 
+                t_ps = time.time()
+                _log_sat(f"[{cfg.region.name}][dem_twi] pysheds 1/6: read_raster ({h90}x{w90})...")
                 ps_grid = Grid.from_raster(str(tmp_tif))
                 dem_g = ps_grid.read_raster(str(tmp_tif))
+                _log_sat(f"[{cfg.region.name}][dem_twi] pysheds 2/6: fill_pits... (elapsed={time.time() - t_ps:.1f}s)")
                 pit_filled = ps_grid.fill_pits(dem_g)
                 del dem_g
+                _log_sat(f"[{cfg.region.name}][dem_twi] pysheds 3/6: fill_depressions... (elapsed={time.time() - t_ps:.1f}s)")
                 flooded = ps_grid.fill_depressions(pit_filled)
                 del pit_filled
+                _log_sat(f"[{cfg.region.name}][dem_twi] pysheds 4/6: resolve_flats... (elapsed={time.time() - t_ps:.1f}s)")
                 inflated = ps_grid.resolve_flats(flooded)
                 del flooded
+                _log_sat(f"[{cfg.region.name}][dem_twi] pysheds 5/6: flowdir... (elapsed={time.time() - t_ps:.1f}s)")
                 fdir = ps_grid.flowdir(inflated)
                 del inflated
+                _log_sat(f"[{cfg.region.name}][dem_twi] pysheds 6/6: accumulation... (elapsed={time.time() - t_ps:.1f}s)")
                 acc = ps_grid.accumulation(fdir)
                 del fdir, ps_grid
                 gc.collect()
+                _log_sat(f"[{cfg.region.name}][dem_twi] pysheds complete in {time.time() - t_ps:.1f}s; reprojecting TWI...")
 
                 sca = (np.asarray(acc, dtype="float32") + 1.0) * dx_90
                 del acc
@@ -318,8 +371,12 @@ def process_polaris(
         n_strips = max(1, cfg.processing.strip_count)
         step = max(1, int(np.ceil(src.height / n_strips)))
         pad = cfg.processing.strip_pad
+        strip_starts = list(range(0, src.height, step))
+        total_strips = len(strip_starts)
+        t_pol = time.time()
+        _log_sat(f"[{cfg.region.name}][polaris] Processing 4 bands ({src.height}x{src.width}) in {total_strips} strips each...")
         for b_idx, name in enumerate(polaris_names, start=1):
-            for r0 in range(0, src.height, step):
+            for s_idx, r0 in enumerate(strip_starts, start=1):
                 r1 = min(r0 + step, src.height)
                 r0_p = max(0, r0 - pad)
                 r1_p = min(src.height, r1 + pad)
@@ -335,6 +392,10 @@ def process_polaris(
                 del arr, s1k
             polaris_1km[name][water_mask] = np.nan
             gc.collect()
+            _log_sat(
+                f"[{cfg.region.name}][polaris] band {b_idx}/{len(polaris_names)} ({name}) done "
+                f"elapsed={time.time() - t_pol:.1f}s"
+            )
 
     polaris_1km["theta_sat"] = np.where(
         valid_land, 1.0 - (polaris_1km["bd_0_5"] / 2.65), np.nan
@@ -411,7 +472,7 @@ def process_smap(
         save_nc(ds, out_nc)
         del stack, dsmap, ds
         gc.collect()
-        print(f"Saved SMAP {yr} in {time.time() - t0:.1f}s")
+        _log_sat(f"[{cfg.region.name}] Saved SMAP {yr} in {time.time() - t0:.1f}s")
 
 
 def process_era5(
@@ -462,7 +523,7 @@ def process_era5(
         save_nc(ds, out_nc)
         del skin_t, snow_c, ds
         gc.collect()
-        print(f"Saved ERA5_Land {yr} in {time.time() - t0:.1f}s")
+        _log_sat(f"[{cfg.region.name}] Saved ERA5_Land {yr} in {time.time() - t0:.1f}s")
 
 
 def process_daymet(
@@ -595,7 +656,7 @@ def process_daymet(
         save_nc(ds_yr, out_nc)
         del arrays, vpd, vpd_3d, prcp_lag1, prcp_clean, dsr, ds_yr
         gc.collect()
-        print(f"Saved Daymet {yr} ({len(dates)} days) in {time.time() - t0:.1f}s")
+        _log_sat(f"[{cfg.region.name}] Saved Daymet {yr} ({len(dates)} days) in {time.time() - t0:.1f}s")
 
 
 def _batch_warp_modis_lst(
@@ -698,7 +759,7 @@ def process_modis_lst(
         save_nc(ds_lst, out_nc)
         del mod_day, myd_day, mod_ngt, myd_ngt, lst_day, lst_night, lst_imputed_mask, ds_lst
         gc.collect()
-        print(f"Saved MODIS LST {yr} ({n_t} days) in {time.time() - t0:.1f}s")
+        _log_sat(f"[{cfg.region.name}] Saved MODIS LST {yr} ({n_t} days) in {time.time() - t0:.1f}s")
 
 
 def fast_linear_interp_3d(arr: np.ndarray, max_gap: int = 15) -> np.ndarray:
@@ -923,7 +984,7 @@ def process_modis_nbar(
                 del arr
 
         save_nc(ds_yr, out_nc)
-        print(f"Saved MODIS NBAR {yr} ({ds_yr.sizes['time']} days) in {time.time() - t0:.1f}s")
+        _log_sat(f"[{cfg.region.name}] Saved MODIS NBAR {yr} ({ds_yr.sizes['time']} days) in {time.time() - t0:.1f}s")
         del ds_yr
         gc.collect()
 

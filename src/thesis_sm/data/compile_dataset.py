@@ -30,6 +30,20 @@ except ImportError:
     HAS_NC4 = False
 
 
+_PROGRESS_LOG_PATH = Path("/tmp/thesis_sm_progress.log")
+
+
+def _log_compile(msg: str) -> None:
+    """Print flushed compile progress to stdout and append to /tmp/thesis_sm_progress.log."""
+    print(msg, flush=True)
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        with _PROGRESS_LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except OSError:
+        pass
+
+
 def _study_date_series(cfg: PipelineConfig) -> tuple[pl.Series, list[str]]:
     s = cfg.time.start_dt()
     e = cfg.time.end_dt()
@@ -200,7 +214,10 @@ def compile_dynamic_base(
     for ch_idx, (folder, pattern, var) in enumerate(dyn_specs):
         file_groups[(folder, pattern)].append((ch_idx, var))
 
-    for year in cfg.time.years():
+    years = cfg.time.years()
+    t_yr0 = time.monotonic()
+    _log_compile(f"[{cfg.region.name}][compile_dynamic] Writing {len(years)} years into dynamic_base.dat...")
+    for y_idx, year in enumerate(years, start=1):
         for (folder, pattern), ch_vars in file_groups.items():
             nc_path = cfg.proc_sat_dir / folder / pattern.format(year=year)
             if not nc_path.exists():
@@ -208,6 +225,12 @@ def compile_dynamic_base(
             _read_nc_into_memmap(nc_path, ch_vars, dyn_mm, date_to_idx, h, w)
         dyn_mm.flush()
         gc.collect()
+        elapsed = time.monotonic() - t_yr0
+        eta = (elapsed / y_idx) * (len(years) - y_idx)
+        _log_compile(
+            f"[{cfg.region.name}][compile_dynamic] [{y_idx}/{len(years)} | {100.0 * y_idx / len(years):.0f}%] "
+            f"year={year} elapsed={elapsed:.1f}s ETA={eta:.1f}s"
+        )
 
     del dyn_mm
     gc.collect()
@@ -461,15 +484,22 @@ def compute_fold_scalers(
 
     scalers: dict[str, dict[str, dict[str, float]]] = {f"fold_{f}": {} for f in range(n_folds)}
 
-    for name in dyn_channels:
-        if name not in dynamic_names:
-            continue
+    active_dyn = [n for n in dyn_channels if n in dynamic_names]
+    t_sc0 = time.monotonic()
+    _log_compile(f"[{cfg.region.name}][scalers] Computing 5-fold scalers for {len(active_dyn)} dynamic channels...")
+    for ch_i, name in enumerate(active_dyn, start=1):
         c_idx = dynamic_names.index(name)
         stats = _streaming_fold_stats(
             dyn_mm, c_idx, name, folds, t_len, n_folds, chunk_t, log1p_set, log_static_set, apply_skew=True
         )
         for f in range(n_folds):
             scalers[f"fold_{f}"][name] = stats[f]
+        elapsed = time.monotonic() - t_sc0
+        eta = (elapsed / ch_i) * (len(active_dyn) - ch_i)
+        _log_compile(
+            f"[{cfg.region.name}][scalers] [{ch_i}/{len(active_dyn)} | {100.0 * ch_i / len(active_dyn):.0f}%] "
+            f"ch={name} elapsed={elapsed:.1f}s ETA={eta:.1f}s"
+        )
 
     if use_4a_lst and lst_mm is not None:
         for name in lst_4a_names:

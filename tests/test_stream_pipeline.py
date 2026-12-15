@@ -278,6 +278,60 @@ class TestStreamPipeline(unittest.TestCase):
                 )
             mock_run.assert_not_called()
 
+    def test_compress_upload_skips_empty_lst_and_streams_zst(self) -> None:
+        from thesis_sm.data.stream_pipeline import _is_all_nan_fp16_or_fp32_placeholder, stream_process_regions
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _make_region_cfg(root, "ParentReg", (-100.0, 34.0, -98.0, 36.0))
+            cdir = cfg.compiled_dir
+            (cdir / "downscale" / "extra_features" / "mrms_precip").mkdir(parents=True, exist_ok=True)
+            (cdir / "downscale" / "proxies").mkdir(parents=True, exist_ok=True)
+
+            # Empty all-NaN lst_recon_4a.dat placeholder -> must be skipped
+            lst_p = cdir / "lst_recon_4a.dat"
+            np.full((8, 5, 4, 4), np.nan, dtype=np.float16).tofile(lst_p)
+            self.assertTrue(_is_all_nan_fp16_or_fp32_placeholder(lst_p))
+
+            # Populated dynamic_base.dat & sidecar -> must be streamed via zstd
+            dyn_p = cdir / "dynamic_base.dat"
+            np.ones((4, 2, 4, 4), dtype=np.float16).tofile(dyn_p)
+            self.assertFalse(_is_all_nan_fp16_or_fp32_placeholder(dyn_p))
+
+            mrms_p = cdir / "downscale" / "extra_features" / "mrms_precip" / "mrms_precip_fp16.dat"
+            np.zeros((4, 2, 4, 4), dtype=np.float16).tofile(mrms_p)
+
+            # Proxy dat -> must be ignored
+            (cdir / "downscale" / "proxies" / "proxy.dat").write_bytes(b"\x00" * 16)
+
+            uploaded_zst: list[tuple[str, str]] = []
+
+            def _fake_zst(src_path: Path, remote_zst_path: str, zstd_level: int = 3) -> None:
+                uploaded_zst.append((src_path.name, remote_zst_path))
+
+            with (
+                patch("thesis_sm.data.stream_pipeline.subprocess.run") as mock_run,
+                patch("thesis_sm.data.stream_pipeline._stream_upload_zst", side_effect=_fake_zst),
+            ):
+                stream_process_regions(
+                    primary_cfg=cfg,
+                    stages=["upload"],
+                    upload_dest="gdrive:Thesis_SM_Regions",
+                    compress_upload=True,
+                )
+
+            mock_run.assert_called_once()
+            rclone_cmd = mock_run.call_args[0][0]
+            self.assertIn("--exclude", rclone_cmd)
+            self.assertIn("*.dat", rclone_cmd)
+            self.assertEqual(
+                uploaded_zst,
+                [
+                    ("mrms_precip_fp16.dat", "gdrive:Thesis_SM_Regions/ParentReg/Compiled/downscale/extra_features/mrms_precip/mrms_precip_fp16.dat.zst"),
+                    ("dynamic_base.dat", "gdrive:Thesis_SM_Regions/ParentReg/Compiled/dynamic_base.dat.zst"),
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

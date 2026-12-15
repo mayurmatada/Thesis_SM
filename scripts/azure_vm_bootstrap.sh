@@ -37,26 +37,54 @@ log() {
 }
 
 export KMP_DUPLICATE_LIB_OK="TRUE"
+export PYTHONUNBUFFERED="1"
 unset PYTORCH_CUDA_ALLOC_CONF || true
 
 log "=== Starting Azure VM Bootstrap ==="
 
-# 1. Prepare /mnt/work (prefer attached data disk if present, else /mnt NVMe temp disk)
+# 1. Prepare /mnt/work (detect Azure NVMe v6/v7 or SCSI v4/v5 data disk, else /mnt temp disk)
 WORK_ROOT="/mnt/work"
-if [[ -b /dev/disk/azure/scsi1/lun0 ]]; then
-  log "Detected attached Azure data disk at /dev/disk/azure/scsi1/lun0; preparing /datadrive..."
+DATA_DEV=""
+for cand in /dev/disk/azure/data/by-lun/0 /dev/disk/azure/scsi1/lun0; do
+  if [[ -b "${cand}" ]]; then
+    DATA_DEV="${cand}"
+    break
+  fi
+done
+if [[ -z "${DATA_DEV}" ]]; then
+  # Fallback: find any unmounted whole disk >= 400 GiB (handles NVMe devices without udev symlinks)
+  DATA_DEV="$(lsblk -dpno NAME,SIZE,TYPE,MOUNTPOINT -b | awk '$3=="disk" && $2>=400000000000 && $4=="" {print $1; exit}')"
+fi
+
+if [[ -n "${DATA_DEV}" && -b "${DATA_DEV}" ]]; then
+  log "Detected attached Azure data disk at ${DATA_DEV}; preparing /datadrive..."
   if ! mountpoint -q /datadrive; then
     sudo mkdir -p /datadrive
-    if ! sudo blkid /dev/disk/azure/scsi1/lun0 >/dev/null 2>&1; then
-      sudo mkfs.ext4 -F -m 1 /dev/disk/azure/scsi1/lun0
+    if ! sudo blkid "${DATA_DEV}" >/dev/null 2>&1; then
+      sudo mkfs.ext4 -F -m 1 "${DATA_DEV}"
     fi
-    sudo mount -o discard,defaults /dev/disk/azure/scsi1/lun0 /datadrive
+    sudo mount -o discard,defaults "${DATA_DEV}" /datadrive
     sudo chown -R "$(id -u):$(id -g)" /datadrive
   fi
   sudo mkdir -p /datadrive/work /mnt
   sudo chown -R "$(id -u):$(id -g)" /datadrive/work
+  if [[ -d /mnt/work && ! -L /mnt/work ]]; then
+    sudo rmdir /mnt/work 2>/dev/null || true
+  fi
   if [[ ! -e /mnt/work ]]; then
     sudo ln -s /datadrive/work /mnt/work
+  fi
+
+  # Ensure 32 GB swapfile on /datadrive so 16 GB RAM VMs do not OOM during pysheds/raster steps
+  if [[ ! -f /datadrive/swapfile ]]; then
+    log "Creating 32 GB swapfile on /datadrive/swapfile..."
+    sudo fallocate -l 32G /datadrive/swapfile
+    sudo chmod 600 /datadrive/swapfile
+    sudo mkswap /datadrive/swapfile >/dev/null
+  fi
+  if ! swapon --show | grep -q '/datadrive/swapfile'; then
+    sudo swapon /datadrive/swapfile
+    log "Activated 32 GB swapfile (/datadrive/swapfile)."
   fi
 else
   sudo mkdir -p /mnt/work
@@ -99,6 +127,8 @@ if [[ ! -d ".venv" ]]; then
   python3 -m venv .venv
 fi
 .venv/bin/pip install --upgrade pip -q
+.venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch -q
+.venv/bin/pip install numba requests scikit-learn -q
 .venv/bin/pip install -e . -q
 
 # 4. Pull shared ground data (595 MB)

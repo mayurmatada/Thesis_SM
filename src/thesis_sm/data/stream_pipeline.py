@@ -144,19 +144,70 @@ def _build_rclone_upload_cmd(
     compiled_dir: Path,
     dest: str,
     transfers: int,
+    exclude_dat: bool = False,
 ) -> list[str]:
-    return [
+    cmd = [
         "rclone",
         "copy",
         str(compiled_dir),
         dest,
         "--exclude",
         "downscale/proxies/**",
+    ]
+    if exclude_dat:
+        cmd.extend(["--exclude", "*.dat"])
+    cmd.extend([
         "--transfers",
         str(int(transfers)),
         "--fast-list",
         "--progress",
-    ]
+    ])
+    return cmd
+
+
+def _is_all_nan_fp16_or_fp32_placeholder(path: Path) -> bool:
+    """Fast spot-check whether a pre-allocated .dat file (e.g. lst_recon_4a.dat) is all NaNs."""
+    try:
+        size = path.stat().st_size
+        if size == 0:
+            return True
+        sample_bytes = min(size, 4 * 1024 * 1024)
+        offsets = sorted({0, max(0, (size // 2) - (sample_bytes // 2)), max(0, size - sample_bytes)})
+        with path.open("rb") as f:
+            for off in offsets:
+                off_aligned = (off // 4) * 4
+                f.seek(off_aligned)
+                raw = f.read(sample_bytes)
+                if len(raw) >= 2:
+                    arr16 = np.frombuffer(raw[: (len(raw) // 2) * 2], dtype=np.float16)
+                    arr32 = np.frombuffer(raw[: (len(raw) // 4) * 4], dtype=np.float32)
+                    # A genuine all-NaN file is all NaN in its native dtype (fp16 or fp32).
+                    if not (np.isnan(arr16).all() or np.isnan(arr32).all()):
+                        return False
+        return True
+    except OSError:
+        return False
+
+
+def _stream_upload_zst(src_path: Path, remote_zst_path: str, zstd_level: int = 3) -> None:
+    """Stream-compress ``src_path`` via zstd directly into ``rclone rcat`` (0 extra disk space)."""
+    zstd_cmd = ["zstd", f"-{int(zstd_level)}", "-T0", "-c", str(src_path)]
+    rcat_cmd = ["rclone", "rcat", remote_zst_path, "--stats=30s", "--stats-one-line"]
+    zstd_proc = subprocess.Popen(zstd_cmd, stdout=subprocess.PIPE)
+    try:
+        rcat_proc = subprocess.Popen(rcat_cmd, stdin=zstd_proc.stdout)
+        assert zstd_proc.stdout is not None
+        zstd_proc.stdout.close()
+        rcat_rc = rcat_proc.wait()
+        zstd_rc = zstd_proc.wait()
+    except Exception:
+        zstd_proc.kill()
+        zstd_proc.wait()
+        raise
+    if zstd_rc != 0:
+        raise subprocess.CalledProcessError(zstd_rc, zstd_cmd)
+    if rcat_rc != 0:
+        raise subprocess.CalledProcessError(rcat_rc, rcat_cmd)
 
 
 def _cleanup_matching_tifs(scratch_raw_dir: Path, patterns: Sequence[str]) -> int:
@@ -282,6 +333,8 @@ def stream_process_regions(
     mrms_workers: int = 8,
     prune_intermediate: bool = True,
     upload_dest: str | None = None,
+    compress_upload: bool = True,
+    zstd_level: int = 3,
     rclone_transfers: int = 8,
     overwrite: bool = False,
     dry_run: bool = False,
@@ -303,7 +356,9 @@ def stream_process_regions(
         elif st == "upload" and upload_dest:
             for cfg in all_cfgs:
                 dest = f"{upload_dest.rstrip('/')}/{cfg.region.name}/Compiled"
-                planned_rclone_cmds.append(_build_rclone_upload_cmd(cfg.compiled_dir, dest, rclone_transfers))
+                planned_rclone_cmds.append(
+                    _build_rclone_upload_cmd(cfg.compiled_dir, dest, rclone_transfers, exclude_dat=compress_upload)
+                )
 
     if dry_run:
         for cmd in planned_rclone_cmds:
@@ -349,6 +404,7 @@ def stream_process_regions(
                 subprocess.run(cmd, check=True)
                 executed_rclone_cmds.append(cmd)
                 for cfg in all_cfgs:
+                    _log_progress(f"STEP stage=static region={cfg.region.name} op=water_mask+dem_twi+polaris+folds")
                     (cfg.proc_sat_dir / "Static").mkdir(parents=True, exist_ok=True)
                     configure_gdal(cfg.processing.gdal_cache_mb, cfg.processing.gdal_num_threads)
                     grid = MasterGrid.from_config(cfg)
@@ -404,12 +460,14 @@ def stream_process_regions(
 
             elif stage == "compile":
                 for cfg in all_cfgs:
+                    _log_progress(f"STEP stage=compile region={cfg.region.name} op=ground+compile_all+verify")
                     compile_total_ground(cfg, overwrite=overwrite)
                     compile_all(cfg, overwrite=overwrite, prune_processed_nc=prune_intermediate)
                     verify_compiled_dataset(cfg, check_4b=False)
 
             elif stage == "mrms":
                 for cfg in all_cfgs:
+                    _log_progress(f"STEP stage=mrms region={cfg.region.name} op=ingest+cache+verify")
                     _ensure_valid_land_mask(cfg)
                     ingest_mrms_qpe(cfg, workers=mrms_workers, overwrite=overwrite)
                     build_mrms_feature_cache(cfg, overwrite=overwrite)
@@ -426,10 +484,44 @@ def stream_process_regions(
                 for cfg in all_cfgs:
                     dest = f"{upload_dest.rstrip('/')}/{cfg.region.name}/Compiled"
                     n_bytes = _dir_size_bytes(cfg.compiled_dir)
-                    cmd = _build_rclone_upload_cmd(cfg.compiled_dir, dest, rclone_transfers)
+                    cmd = _build_rclone_upload_cmd(
+                        cfg.compiled_dir, dest, rclone_transfers, exclude_dat=compress_upload
+                    )
                     subprocess.run(cmd, check=True)
                     executed_rclone_cmds.append(cmd)
-                    _log_progress(f"UPLOAD region={cfg.region.name} dest={dest} bytes={n_bytes}")
+                    if compress_upload and cfg.compiled_dir.exists():
+                        dat_files = sorted(
+                            p
+                            for p in cfg.compiled_dir.rglob("*.dat")
+                            if p.is_file() and "downscale/proxies/" not in p.relative_to(cfg.compiled_dir).as_posix()
+                        )
+                        for idx, dat_p in enumerate(dat_files, start=1):
+                            rel = dat_p.relative_to(cfg.compiled_dir).as_posix()
+                            if dat_p.name == "lst_recon_4a.dat" and _is_all_nan_fp16_or_fp32_placeholder(dat_p):
+                                msg = f"UPLOAD_SKIP region={cfg.region.name} file={rel} reason=all_nan_placeholder"
+                                print(f"[stream-process] {msg}", flush=True)
+                                _log_progress(msg)
+                                continue
+                            remote_zst = f"{dest}/{rel}.zst"
+                            raw_gb = dat_p.stat().st_size / 1e9
+                            t_up = time.monotonic()
+                            start_msg = (
+                                f"UPLOAD_ZST_START [{idx}/{len(dat_files)}] region={cfg.region.name} "
+                                f"file={rel} raw_gb={raw_gb:.2f} -> {remote_zst}"
+                            )
+                            print(f"[stream-process] {start_msg}", flush=True)
+                            _log_progress(start_msg)
+                            _stream_upload_zst(dat_p, remote_zst, zstd_level=zstd_level)
+                            executed_rclone_cmds.append(["zstd+rcat", str(dat_p), remote_zst])
+                            done_msg = (
+                                f"UPLOAD_ZST_DONE [{idx}/{len(dat_files)}] region={cfg.region.name} "
+                                f"file={rel} elapsed_s={time.monotonic() - t_up:.1f}"
+                            )
+                            print(f"[stream-process] {done_msg}", flush=True)
+                            _log_progress(done_msg)
+                    _log_progress(
+                        f"UPLOAD region={cfg.region.name} dest={dest} raw_bytes={n_bytes} compress={compress_upload}"
+                    )
 
             elapsed = time.monotonic() - t0
             _mark_stage_completed(state, stage, region_names, elapsed)
