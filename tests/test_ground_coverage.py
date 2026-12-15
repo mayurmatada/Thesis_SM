@@ -113,7 +113,7 @@ class TestGroundCoverage(unittest.TestCase):
             ismn_p, ok_p, txm_p = _write_synthetic_parquets(Path(tmp))
             cat = load_shared_ground_catalog(ismn_p, ok_p, txm_p)
 
-            ev_ref = evaluate_candidate_bbox(cat, NORTHERN_OK_REF_BBOX)
+            ev_ref = evaluate_candidate_bbox(cat, NORTHERN_OK_REF_BBOX, snap_to_smap_9km=False)
             self.assertEqual(ev_ref["grid_shape"], (173, 282))
             self.assertAlmostEqual(ev_ref["gee_area_multiplier"], (173 * 282) / (167 * 278), places=2)
             self.assertAlmostEqual(ev_ref["overlap_pct"], 100.0, places=2)
@@ -121,6 +121,16 @@ class TestGroundCoverage(unittest.TestCase):
             self.assertEqual(ev_ref["n_populated_blocks"], 1)
             self.assertTrue(any("10" in w for w in ev_ref["warnings"]))
             self.assertEqual(ev_ref["yearly_station_days"], {2020: 1, 2021: 1})
+
+            ev_snapped = evaluate_candidate_bbox(cat, NORTHERN_OK_REF_BBOX, snap_to_smap_9km=True)
+            sw, ss, se, sn = ev_snapped["bbox"]
+            rw, rs, re_, rn = NORTHERN_OK_REF_BBOX
+            self.assertLessEqual(sw, rw + 1e-7)
+            self.assertLessEqual(ss, rs + 1e-7)
+            self.assertGreaterEqual(se, re_ - 1e-7)
+            self.assertGreaterEqual(sn, rn - 1e-7)
+            self.assertGreater(ev_snapped["smap_9km_cells"][0], 0)
+            self.assertGreater(ev_snapped["smap_9km_cells"][1], 0)
 
             ev_tx = evaluate_candidate_bbox(cat, (-102.5, 32.0, -96.0, 35.0))
             self.assertAlmostEqual(ev_tx["overlap_pct"], 0.0, places=2)
@@ -142,6 +152,11 @@ class TestGroundCoverage(unittest.TestCase):
             self.assertTrue(summary_p.exists())
             self.assertTrue(map_p.exists())
             self.assertGreater(map_p.stat().st_size, 1000)
+            html_p = out_dir / "station_map.html"
+            self.assertTrue(html_p.exists())
+            html_text = html_p.read_text(encoding="utf-8")
+            self.assertIn("snapBBoxOutwardSmap9km", html_text)
+            self.assertIn("SMAP 9 km Grid (EPSG:6933)", html_text)
             text = summary_p.read_text(encoding="utf-8")
             self.assertIn("Candidate Bounding Boxes", text)
             self.assertIn("tx", text)
