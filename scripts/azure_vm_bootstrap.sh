@@ -92,10 +92,17 @@ else
 fi
 
 FREE_KB="$(df -Pk /mnt/work | awk 'NR==2 {print $4}')"
+TOTAL_KB="$(df -Pk /mnt/work | awk 'NR==2 {print $2}')"
 FREE_GB="$(( FREE_KB / 1024 / 1024 ))"
-log "Scratch workspace /mnt/work has ${FREE_GB} GB free (minimum required: ${MIN_FREE_GB} GB)."
-if (( FREE_GB < MIN_FREE_GB )); then
-  log "ERROR: Insufficient disk space at /mnt/work (${FREE_GB} GB < ${MIN_FREE_GB} GB)."
+TOTAL_GB="$(( TOTAL_KB / 1024 / 1024 ))"
+if [[ -f /mnt/work/Thesis_SM/Data/Full_Upper/stream_state.json ]]; then
+  REQ_FREE_GB=100
+else
+  REQ_FREE_GB="${MIN_FREE_GB}"
+fi
+log "Scratch workspace /mnt/work has ${FREE_GB} GB free / ${TOTAL_GB} GB total (required free: ${REQ_FREE_GB} GB)."
+if (( FREE_GB < REQ_FREE_GB )); then
+  log "ERROR: Insufficient disk space at /mnt/work (${FREE_GB} GB < ${REQ_FREE_GB} GB)."
   exit 1
 fi
 
