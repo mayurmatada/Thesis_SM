@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from thesis_sm.io_utils import open_dynamic_base_memmap, open_lst_4a_memmap, resolve_memmap_dtype
 from thesis_sm.modeling.runtime import (
     EMA,
     MLflowRunLogger,
@@ -479,12 +480,7 @@ class Step4AContext:
         # 3-day window + static + 2 valid masks + 2 obs_res + 2 sm_res + 4 neighbor residuals
         self.cond_ch = 3 * len(self.step_4a_dyn) + len(self.step_4a_static) + 10
 
-        self.dyn_mm_ro = np.memmap(
-            self.compiled_dir / "dynamic_base.dat",
-            dtype=np.float32,
-            mode="r",
-            shape=(self.t_len, len(self.dyn_names), self.h, self.w),
-        )
+        self.dyn_mm_ro = open_dynamic_base_memmap(self.compiled_dir, self.meta, mode="r")
 
         # Unit sanity check between ERA5 skin_temperature and MODIS LST
         stride = max(1, self.t_len // 40)
@@ -1638,7 +1634,8 @@ def run_step4a_inference(
 
     lst_path = ctx.compiled_dir / "lst_recon_4a.dat"
     mm_mode = "r+" if (lst_path.exists() and start_day > 0) else "w+"
-    lst_mm = np.memmap(lst_path, dtype=np.float32, mode=mm_mode, shape=(ctx.t_len, 5, ctx.h, ctx.w))
+    lst_dtype = resolve_memmap_dtype(ctx.meta, "lst_recon_4a_dtype", "float32")
+    lst_mm = np.memmap(lst_path, dtype=lst_dtype, mode=mm_mode, shape=(ctx.t_len, 5, ctx.h, ctx.w))
     gen = torch.Generator(device=device.type)
     gen.manual_seed(cfg.seed + start_day)
 
@@ -1719,7 +1716,7 @@ def run_step4a_inference(
 
             out_batch = np.stack([lst_day, lst_night, dtr, lst_unc, imp_mask], axis=1).astype(np.float32)
             out_batch[:, :, ctx.water_mask] = np.nan
-            lst_mm[t_cursor : t_cursor + b] = out_batch
+            lst_mm[t_cursor : t_cursor + b] = out_batch.astype(lst_mm.dtype, copy=False)
             t_cursor += b
 
             if t_cursor % 128 == 0:
@@ -1813,7 +1810,7 @@ def compute_step4b_scalers(ctx: Step4AContext, chunk_t: int = 256) -> dict[str, 
     if not lst_path.exists():
         raise FileNotFoundError(f"Missing {lst_path}; run Step 4A inference first.")
 
-    lst_mm = np.memmap(lst_path, dtype=np.float32, mode="r", shape=(ctx.t_len, len(ctx.lst_4a_names), ctx.h, ctx.w))
+    lst_mm = open_lst_4a_memmap(ctx.compiled_dir, ctx.meta, mode="r")
     # Verify zero land NaNs across all 5 reconstructed LST channels
     for i, name in enumerate(ctx.lst_4a_names):
         land_nans = sum(

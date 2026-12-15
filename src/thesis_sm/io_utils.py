@@ -142,3 +142,34 @@ def apply_skew_transform(
     if name in log_static_channels:
         return np.log(np.clip(arr, 1e-6, None))
     return arr
+
+
+def resolve_memmap_dtype(meta: dict, key: str, default: str = "float32") -> np.dtype:
+    """Resolve numpy dtype from metadata.json key, defaulting to float32 for legacy datasets."""
+    return np.dtype(str(meta.get(key, default)))
+
+
+def open_dynamic_base_memmap(
+    compiled_dir: Path | str,
+    meta: dict,
+    mode: str = "r",
+) -> np.memmap:
+    """Open Compiled/dynamic_base.dat with the dtype recorded in metadata.json."""
+    h, w = int(meta["grid_shape"][0]), int(meta["grid_shape"][1])
+    t_len = int(meta["n_days"])
+    c_base = len(meta["dynamic_base_names"])
+    dtype = resolve_memmap_dtype(meta, "dynamic_base_dtype", "float32")
+    return np.memmap(Path(compiled_dir) / "dynamic_base.dat", dtype=dtype, mode=mode, shape=(t_len, c_base, h, w))
+
+
+def open_lst_4a_memmap(
+    compiled_dir: Path | str,
+    meta: dict,
+    mode: str = "r",
+) -> np.memmap:
+    """Open Compiled/lst_recon_4a.dat with the dtype recorded in metadata.json."""
+    h, w = int(meta["grid_shape"][0]), int(meta["grid_shape"][1])
+    t_len = int(meta["n_days"])
+    c_lst = len(meta["lst_recon_4a_names"])
+    dtype = resolve_memmap_dtype(meta, "lst_recon_4a_dtype", "float32")
+    return np.memmap(Path(compiled_dir) / "lst_recon_4a.dat", dtype=dtype, mode=mode, shape=(t_len, c_lst, h, w))

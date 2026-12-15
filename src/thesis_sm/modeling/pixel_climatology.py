@@ -10,6 +10,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from thesis_sm.io_utils import open_dynamic_base_memmap, open_lst_4a_memmap
 from thesis_sm.modeling.runtime import FileProgressLogger
 
 PIXEL_Z_DYN_CHANNELS: tuple[str, ...] = (
@@ -101,18 +102,8 @@ def build_pixel_climatology(
     sumsq_arr = np.zeros((n_ch, h, w), dtype=np.float64)
     cnt_arr = np.zeros((n_ch, h, w), dtype=np.float64)
 
-    dyn_mm = np.memmap(
-        cdir / "dynamic_base.dat",
-        dtype=np.float32,
-        mode="r",
-        shape=(n_days, len(dyn_base), h, w),
-    )
-    lst_mm = np.memmap(
-        cdir / "lst_recon_4a.dat",
-        dtype=np.float32,
-        mode="r",
-        shape=(n_days, len(lst_base), h, w),
-    )
+    dyn_mm = open_dynamic_base_memmap(cdir, base_meta, mode="r")
+    lst_mm = open_lst_4a_memmap(cdir, base_meta, mode="r")
 
     step = max(1, int(chunk_t))
     n_chunks = int(math.ceil(len(selected_days) / step))

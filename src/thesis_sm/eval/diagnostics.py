@@ -18,6 +18,7 @@ from thesis_sm.eval.metrics import (
     compute_psd1,
     compute_psd2,
 )
+from thesis_sm.io_utils import open_dynamic_base_memmap, open_lst_4a_memmap
 
 SMAP_OUTAGE_WINDOWS: tuple[tuple[str, str], ...] = (
     ("2019-06-19", "2019-07-23"),
@@ -465,7 +466,7 @@ def run_eval_4b(
             if "lst_imputed_mask" in lst_names:
                 t_len = int(meta["n_days"])
                 h, w = map(int, meta["grid_shape"])
-                lst_mm = np.memmap(compiled_dir / "lst_recon_4a.dat", dtype=np.float32, mode="r", shape=(t_len, len(lst_names), h, w))
+                lst_mm = open_lst_4a_memmap(compiled_dir, meta, mode="r")
                 imp_idx = lst_names.index("lst_imputed_mask")
                 df["lst_imputed_mask"] = lst_mm[
                     df["time_idx"].to_numpy(dtype=np.int64),
@@ -639,7 +640,7 @@ def compute_annual_hydro_regimes(
 
     i_sm = dyn_names.index("sm_surface")
     i_pr = dyn_names.index("prcp")
-    dyn_mm = np.memmap(cdir / "dynamic_base.dat", dtype=np.float32, mode="r", shape=(t_len, len(dyn_names), h, w))
+    dyn_mm = open_dynamic_base_memmap(cdir, meta, mode="r")
     sm_daily = np.empty(t_len, dtype=np.float64)
     pr_daily = np.empty(t_len, dtype=np.float64)
     try:
@@ -1279,7 +1280,7 @@ def export_v2_diagnostic_maps(
     static_arr = np.load(cdir / "static_1km.npy").astype(np.float32)
     theta_sat = np.where(valid_mask, static_arr[static_names.index("theta_sat")], np.nan).astype(np.float32)
 
-    dyn_mm = np.memmap(cdir / "dynamic_base.dat", dtype=np.float32, mode="r", shape=(t_len, len(dyn_names), h, w))
+    dyn_mm = open_dynamic_base_memmap(cdir, meta, mode="r")
     daily_sm = np.empty(t_len, dtype=np.float64)
     daily_prcp = np.empty(t_len, dtype=np.float64)
     try:

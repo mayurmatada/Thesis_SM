@@ -17,7 +17,7 @@ from thesis_sm.modeling.config import ExperimentConfig
 from thesis_sm.modeling.pixel_climatology import build_pixel_climatology
 from thesis_sm.modeling.pixelz_lgbm import FORCING_CHANNELS
 from thesis_sm.modeling.runtime import FileProgressLogger, MLflowRunLogger, ensure_mlflow_ui_running
-from thesis_sm.io_utils import apply_skew_transform
+from thesis_sm.io_utils import apply_skew_transform, open_dynamic_base_memmap, open_lst_4a_memmap
 
 
 FEATURE_TEMPORAL_SUPPORT = (
@@ -126,18 +126,8 @@ def build_temporal_scalers(
             raise ValueError(f"Existing temporal scalers do not match the requested train dates: {target_path}")
         return target_path
 
-    dyn_mm = np.memmap(
-        cdir / "dynamic_base.dat",
-        dtype=np.float32,
-        mode="r",
-        shape=(n_days, len(dynamic_names), h, w),
-    )
-    lst_mm = np.memmap(
-        cdir / "lst_recon_4a.dat",
-        dtype=np.float32,
-        mode="r",
-        shape=(n_days, len(lst_names), h, w),
-    )
+    dyn_mm = open_dynamic_base_memmap(cdir, meta, mode="r")
+    lst_mm = open_lst_4a_memmap(cdir, meta, mode="r")
     n_chunks = int(math.ceil(index_arr.size / chunk_days))
     totals: dict[str, list[float]] = {
         name: [0.0, 0.0, 0.0] for name in FORCING_CHANNELS if name != "lst_imputed_mask"

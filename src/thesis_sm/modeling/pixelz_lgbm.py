@@ -14,6 +14,7 @@ import pandas as pd
 
 from thesis_sm.eval.baselines import atomic_write_parquet, load_enriched_ground_obs
 from thesis_sm.eval.diagnostics import _atomic_write_json, evaluate_predictions_table
+from thesis_sm.io_utils import open_dynamic_base_memmap, open_lst_4a_memmap
 from thesis_sm.modeling.config import ExperimentConfig
 from thesis_sm.modeling.pixel_climatology import (
     PIXEL_Z_CHANNELS,
@@ -88,8 +89,8 @@ def _extract_station_pixel_series(
     D_pix = np.empty((n_days, n_pix, len(needed_dyn)), dtype=np.float32)
     L_pix = np.empty((n_days, n_pix, len(needed_lst)), dtype=np.float32)
 
-    dyn_mm = np.memmap(compiled_dir / "dynamic_base.dat", dtype=np.float32, mode="r", shape=(n_days, len(dyn_base), h, w))
-    lst_mm = np.memmap(compiled_dir / "lst_recon_4a.dat", dtype=np.float32, mode="r", shape=(n_days, len(lst_base), h, w))
+    dyn_mm = open_dynamic_base_memmap(compiled_dir, base_meta, mode="r")
+    lst_mm = open_lst_4a_memmap(compiled_dir, base_meta, mode="r")
 
     chunk_t = 256
     n_chunks = int(np.ceil(n_days / chunk_t))

@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 
 from thesis_sm.eval.diagnostics import _atomic_write_json, evaluate_predictions_table
+from thesis_sm.io_utils import open_dynamic_base_memmap, open_lst_4a_memmap
 from thesis_sm.modeling.config import ExperimentConfig
 from thesis_sm.modeling.runtime import FileProgressLogger
 from thesis_sm.modeling.spatial_ops import aggregate_9km_numpy
@@ -250,12 +251,7 @@ def load_enriched_ground_obs(compiled_dir: str | Path, downscale_dir: str | Path
         finally:
             del fp16_mm
     else:
-        dyn_mm = np.memmap(
-            cdir / "dynamic_base.dat",
-            dtype=np.float32,
-            mode="r",
-            shape=(n_days, len(dyn_names), h, w),
-        )
+        dyn_mm = open_dynamic_base_memmap(cdir, base_meta, mode="r")
         try:
             smap_vals = np.asarray(dyn_mm[t_idx, sm_idx, rows, cols], dtype=np.float32)
             if "prcp" in dyn_names and "daymet_prcp" not in df.columns:
@@ -282,12 +278,7 @@ def load_enriched_ground_obs(compiled_dir: str | Path, downscale_dir: str | Path
     lst_names = list(base_meta.get("lst_recon_4a_names", []))
     lst_path = cdir / "lst_recon_4a.dat"
     if "lst_imputed_mask" in lst_names and lst_path.exists() and "lst_imputed_mask" not in df.columns:
-        lst_mm = np.memmap(
-            lst_path,
-            dtype=np.float32,
-            mode="r",
-            shape=(n_days, len(lst_names), h, w),
-        )
+        lst_mm = open_lst_4a_memmap(cdir, base_meta, mode="r")
         try:
             imp_idx = lst_names.index("lst_imputed_mask")
             df["lst_imputed_mask"] = np.asarray(lst_mm[t_idx, imp_idx, rows, cols], dtype=np.float32)
@@ -371,12 +362,7 @@ def evaluate_raw_smap_baseline(
     )
     acc_por = StreamingPorosityAccumulator()
 
-    dyn_mm = np.memmap(
-        cdir / "dynamic_base.dat",
-        dtype=np.float32,
-        mode="r",
-        shape=(n_days, len(dyn_names), h, w),
-    )
+    dyn_mm = open_dynamic_base_memmap(cdir, base_meta, mode="r")
     try:
         with FileProgressLogger(
             "eval-smap-baseline",

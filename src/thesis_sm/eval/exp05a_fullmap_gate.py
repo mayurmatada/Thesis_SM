@@ -18,6 +18,7 @@ import yaml
 
 from thesis_sm.eval.baselines import Streaming9kmAccumulator
 from thesis_sm.eval.blend_screen import ubrmse, within_ubrmse
+from thesis_sm.io_utils import open_dynamic_base_memmap
 from thesis_sm.modeling.batch_runner import _apply_experiment_overrides
 from thesis_sm.modeling.config import (
     ExperimentConfig,
@@ -349,7 +350,7 @@ def run_fullmap_promotion_gate(
     n_samp = len(sampled_days)
 
     # 1. Load SMAP 9 km reference for sampled days
-    dyn_mm = np.memmap(cdir / "dynamic_base.dat", dtype=np.float32, mode="r", shape=(t_total, len(dyn_names), h, w))
+    dyn_mm = open_dynamic_base_memmap(cdir, meta, mode="r")
     smap_sampled = np.empty((n_samp, h, w), dtype=np.float32)
     try:
         for idx_t, t_val in enumerate(sampled_days.tolist()):

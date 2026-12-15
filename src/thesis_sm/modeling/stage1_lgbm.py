@@ -23,6 +23,7 @@ from thesis_sm.eval.baselines import (
     load_enriched_ground_obs,
 )
 from thesis_sm.eval.diagnostics import _atomic_write_json, build_run_manifest, evaluate_predictions_table
+from thesis_sm.io_utils import open_dynamic_base_memmap, open_lst_4a_memmap
 from thesis_sm.eval.metrics import compute_core_metrics
 from thesis_sm.modeling.config import ExperimentConfig, Stage1LGBMConfig
 from thesis_sm.modeling.runtime import FileProgressLogger, bootstrap_environment, peak_vram_gb
@@ -324,18 +325,8 @@ def aggregate_9km_training_table(
     X_9km = np.empty((t_len, n_blk, n_feat), dtype=np.float32)
     y_9km = np.empty((t_len, n_blk), dtype=np.float32)
 
-    dyn_mm = np.memmap(
-        cdir / "dynamic_base.dat",
-        dtype=np.float32,
-        mode="r",
-        shape=(n_days_total, int(feat_spec["n_dyn_base"]), h, w),
-    )
-    lst_mm = np.memmap(
-        cdir / "lst_recon_4a.dat",
-        dtype=np.float32,
-        mode="r",
-        shape=(n_days_total, int(feat_spec["n_lst_base"]), h, w),
-    )
+    dyn_mm = open_dynamic_base_memmap(cdir, base_meta, mode="r")
+    lst_mm = open_lst_4a_memmap(cdir, base_meta, mode="r")
 
     dyn_plus_sm = dyn_idx + [sm_idx]
     try:
@@ -657,18 +648,8 @@ def cache_multi_fold_proxies(
             "interior_samples": [],
         }
 
-    dyn_mm = np.memmap(
-        cdir / "dynamic_base.dat",
-        dtype=np.float32,
-        mode="r",
-        shape=(n_days_total, int(feat_spec["n_dyn_base"]), h, w),
-    )
-    lst_mm = np.memmap(
-        cdir / "lst_recon_4a.dat",
-        dtype=np.float32,
-        mode="r",
-        shape=(n_days_total, int(feat_spec["n_lst_base"]), h, w),
-    )
+    dyn_mm = open_dynamic_base_memmap(cdir, base_meta, mode="r")
+    lst_mm = open_lst_4a_memmap(cdir, base_meta, mode="r")
 
     t_stream_start = time.monotonic()
     try:
@@ -984,7 +965,7 @@ def generate_stage1_lgbm_sanity_maps(
     dates = list(base_meta["dates"])
 
     valid_mask = np.load(ddir / "valid_land_mask.npy").astype(bool)
-    dyn_mm = np.memmap(cdir / "dynamic_base.dat", dtype=np.float32, mode="r", shape=(n_days_total, len(dyn_names), h, w))
+    dyn_mm = open_dynamic_base_memmap(cdir, base_meta, mode="r")
     np_dt = np.float16 if proxy_dtype == "float16" else np.float32
     delta_mm = np.memmap(Path(proxy_path), dtype=np_dt, mode="r", shape=(t_len, h, w))
 

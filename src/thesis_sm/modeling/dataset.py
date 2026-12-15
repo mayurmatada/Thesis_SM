@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from thesis_sm.io_utils import apply_skew_transform
+from thesis_sm.io_utils import apply_skew_transform, open_dynamic_base_memmap, open_lst_4a_memmap
 from thesis_sm.modeling.pixel_climatology import (
     PIXEL_Z_CHANNELS,
     default_pixel_clim_path,
@@ -337,18 +337,8 @@ class DownscaleDataset:
             for name in self.lst_channels
         ]
 
-        self.dyn_mm = np.memmap(
-            self.compiled_dir / "dynamic_base.dat",
-            dtype=np.float32,
-            mode="r",
-            shape=(self.n_days, len(self.dyn_base_names), h, w),
-        )
-        self.lst_mm = np.memmap(
-            self.compiled_dir / "lst_recon_4a.dat",
-            dtype=np.float32,
-            mode="r",
-            shape=(self.n_days, len(self.lst_base_names), h, w),
-        )
+        self.dyn_mm = open_dynamic_base_memmap(self.compiled_dir, self.base_meta, mode="r")
+        self.lst_mm = open_lst_4a_memmap(self.compiled_dir, self.base_meta, mode="r")
 
         self.ground_mm: np.memmap | None = None
         self.proxy_mm: np.memmap | None = None
@@ -821,8 +811,8 @@ def build_v2_raw_fp16_cache(
     land_rr, land_cc = np.where(land_mask)
     r_ref, c_ref = (int(land_rr[0]), int(land_cc[0])) if len(land_rr) > 0 else (0, 0)
 
-    dyn_mm = np.memmap(cdir / "dynamic_base.dat", dtype=np.float32, mode="r", shape=(n_days, len(dyn_names), h, w))
-    lst_mm = np.memmap(cdir / "lst_recon_4a.dat", dtype=np.float32, mode="r", shape=(n_days, len(lst_names), h, w))
+    dyn_mm = open_dynamic_base_memmap(cdir, base_meta, mode="r")
+    lst_mm = open_lst_4a_memmap(cdir, base_meta, mode="r")
 
     tmp_dat = dat_path.with_name(dat_path.name + ".tmp")
     tmp_doy = doy_path.with_name(doy_path.name + ".tmp.npy")
@@ -1117,18 +1107,8 @@ class PixelZTemporalDataset:
                 for c in FORCING_CHANNELS
             ]
             self.raw_mm = None
-            self.dyn_mm = np.memmap(
-                self.compiled_dir / "dynamic_base.dat",
-                dtype=np.float32,
-                mode="r",
-                shape=(self.n_days, len(self.dyn_base_names), h, w),
-            )
-            self.lst_mm = np.memmap(
-                self.compiled_dir / "lst_recon_4a.dat",
-                dtype=np.float32,
-                mode="r",
-                shape=(self.n_days, len(self.lst_base_names), h, w),
-            )
+            self.dyn_mm = open_dynamic_base_memmap(self.compiled_dir, self.base_meta, mode="r")
+            self.lst_mm = open_lst_4a_memmap(self.compiled_dir, self.base_meta, mode="r")
 
         self.z_log1p_flags = [c in self.clim_log1p_set for c in PIXEL_Z_CHANNELS]
         self.frc_log1p_flags = [c in FORCING_LOG1P_SET for c in FORCING_CHANNELS]
