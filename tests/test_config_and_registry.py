@@ -84,6 +84,28 @@ class TestRegionConfig(unittest.TestCase):
         self.assertGreaterEqual(h, 10)
         self.assertGreaterEqual(w, 8)
 
+    def test_smap_9km_outward_snap_and_idempotence(self) -> None:
+        from thesis_sm.grid import snap_bbox_to_smap_9km
+
+        raw = (-98.8, 35.8, -95.7, 37.3)
+        cfg = RegionConfig(name="Snapped", bbox=raw)
+        w, s, e, n = cfg.bbox
+        self.assertLessEqual(w, raw[0] + 1e-7)
+        self.assertLessEqual(s, raw[1] + 1e-7)
+        self.assertGreaterEqual(e, raw[2] - 1e-7)
+        self.assertGreaterEqual(n, raw[3] - 1e-7)
+
+        # Strictly idempotent
+        snapped_twice = snap_bbox_to_smap_9km(cfg.bbox)
+        for a, b in zip(cfg.bbox, snapped_twice):
+            self.assertAlmostEqual(a, b, places=7)
+
+        # Legacy Oklahoma config preserves exact locked bbox & grid_shape
+        ok_cfg = load_config("configs/oklahoma.yaml")
+        self.assertFalse(ok_cfg.region.snap_to_smap_9km)
+        self.assertEqual(ok_cfg.region.bbox, (-98.8, 35.8, -95.7, 37.3))
+        self.assertEqual(ok_cfg.region.resolved_grid_shape(), (167, 278))
+
 
 class TestTimeConfig(unittest.TestCase):
     def test_invalid_dates_and_times_rejected(self) -> None:

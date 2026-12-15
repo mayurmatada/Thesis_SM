@@ -609,7 +609,8 @@ def _batch_warp_modis_lst(
 ) -> dict[str, np.ndarray]:
     v_df = bdf[bdf["var"] == val_var].set_index("date")
     q_df = bdf[bdf["var"] == qc_var].set_index("date")
-    common_dates = sorted(v_df.index.intersection(q_df.index))
+    has_qc = not q_df.empty
+    common_dates = sorted(v_df.index.intersection(q_df.index)) if has_qc else sorted(v_df.index)
     out: dict[str, np.ndarray] = {}
     if not common_dates:
         return out
@@ -618,10 +619,14 @@ def _batch_warp_modis_lst(
         for start in range(0, len(common_dates), batch_size):
             d_chunk = common_dates[start : start + batch_size]
             v_idxs = [int(v_df.loc[d, "band_idx"]) for d in d_chunk]
-            q_idxs = [int(q_df.loc[d, "band_idx"]) for d in d_chunk]
             vals = src.read(v_idxs).astype("float32")
-            qcs = src.read(q_idxs).astype("uint16")
-            valid = ((qcs & 0b11) <= 1) & (vals > 0)
+            if has_qc:
+                q_idxs = [int(q_df.loc[d, "band_idx"]) for d in d_chunk]
+                qcs = src.read(q_idxs).astype("uint16")
+                valid = ((qcs & 0b11) <= 1) & (vals > 0)
+                del qcs
+            else:
+                valid = vals > 0
             vals = np.where(valid, vals * 0.02, np.nan).astype("float32")
             warped = grid.reproject_batch(
                 vals, src.crs, src.transform, src_nodata=np.nan, resampling=Resampling.bilinear
@@ -629,7 +634,7 @@ def _batch_warp_modis_lst(
             warped[:, water_mask] = np.nan
             for j, d in enumerate(d_chunk):
                 out[d] = warped[j]
-            del vals, qcs, valid, warped
+            del vals, valid, warped
     return out
 
 
@@ -760,14 +765,17 @@ def process_modis_nbar(
     overwrite: bool = False,
 ) -> None:
     """Process MODIS MCD43A4 NBAR 500 m NDVI & EVI -> 1 km smoothed/causal NetCDFs."""
-    nbar_vars = [
+    ref_vars = [
         "Nadir_Reflectance_Band1",
         "Nadir_Reflectance_Band2",
         "Nadir_Reflectance_Band3",
+    ]
+    qa_vars = [
         "BRDF_Albedo_Band_Mandatory_Quality_Band1",
         "BRDF_Albedo_Band_Mandatory_Quality_Band2",
         "BRDF_Albedo_Band_Mandatory_Quality_Band3",
     ]
+    nbar_vars = ref_vars + qa_vars
     nbar_batch = cfg.processing.nbar_batch_size
 
     for yr in cfg.time.years():
@@ -814,7 +822,12 @@ def process_modis_nbar(
             bdf = index_geotiff_bands(tif_path, nbar_vars, manifest_csv)
             if bdf.empty:
                 continue
-            piv = bdf.pivot(index="date", columns="var", values="band_idx").dropna()
+            has_qa = set(qa_vars).issubset(set(bdf["var"].unique()))
+            active_vars = nbar_vars if has_qa else ref_vars
+            piv = bdf.pivot(index="date", columns="var", values="band_idx")
+            if not set(active_vars).issubset(set(piv.columns)):
+                continue
+            piv = piv.dropna(subset=active_vars)
             dates = sorted(piv.index.tolist())
             if not dates:
                 continue
@@ -827,14 +840,17 @@ def process_modis_nbar(
                     d_chunk = dates[start : start + nbar_batch]
                     m = len(d_chunk)
                     idx_list = []
-                    for v in nbar_vars:
+                    for v in active_vars:
                         idx_list.extend(int(piv.loc[d, v]) for d in d_chunk)
-                    raw_blk = src.read(idx_list).reshape(6, m, src.height, src.width)
+                    raw_blk = src.read(idx_list).reshape(len(active_vars), m, src.height, src.width)
 
                     b1 = raw_blk[0].astype("float32")
                     b2 = raw_blk[1].astype("float32")
                     b3 = raw_blk[2].astype("float32")
-                    good = (raw_blk[3] <= 1) & (raw_blk[4] <= 1) & (raw_blk[5] <= 1)
+                    if has_qa:
+                        good = (raw_blk[3] <= 1) & (raw_blk[4] <= 1) & (raw_blk[5] <= 1)
+                    else:
+                        good = (b1 > 0) & (b2 > 0) & (b3 > 0)
                     del raw_blk
 
                     red = np.where(good & (b1 > 0), b1 * 0.0001, np.nan)

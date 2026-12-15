@@ -306,12 +306,20 @@ class TestGeeExport(unittest.TestCase):
                 fn(_TrackingImage())
                 return self
 
+            def distinct(self, props):
+                return self
+
+            def sort(self, prop):
+                return self
+
             def mosaic(self):
                 return _TrackingImage()
 
             def aggregate_array(self, prop: str):
                 if prop == "acq_date":
                     return _FakeEEList(["2024-06-01"])
+                if prop == "orbitProperties_pass":
+                    return SimpleNamespace(getInfo=lambda: ["ASCENDING"])
                 return super().aggregate_array(prop)
 
             def merge(self, other):
@@ -319,6 +327,10 @@ class TestGeeExport(unittest.TestCase):
 
             def toBands(self):
                 return _TrackingImage()
+
+        class _TrackingJoin:
+            def apply(self, primary, secondary, condition):
+                return _TrackingCollection(["2024-06-01_asc"], [1717200000000])
 
         class _ImageAPI:
             def __call__(self, arg):
@@ -345,8 +357,10 @@ class TestGeeExport(unittest.TestCase):
             Date=lambda ts: _FakeEEDate(ts),
             String=lambda s: _FakeEEString(s),
             Reducer=SimpleNamespace(mean=lambda: "mean", mode=lambda: "mode"),
+            Join=SimpleNamespace(saveAll=lambda key: _TrackingJoin()),
             Filter=SimpleNamespace(
                 eq=lambda k, v: (k, v),
+                equals=lambda **kw: kw,
                 listContains=lambda k, v: (k, v),
                 calendarRange=lambda a, b, u: (a, b, u),
                 stringContains=lambda k, v: (k, v),
@@ -374,10 +388,10 @@ class TestGeeExport(unittest.TestCase):
         self.assertNotIn(10, image_ctor_args)
         self.assertGreaterEqual(len(reduce_calls), 4)
         for call in reduce_calls:
-            self.assertIn(call.get("maxPixels"), (1024, 16384))
+            self.assertIn(call.get("maxPixels"), (256, 650))
             self.assertTrue(call.get("bestEffort"))
-        self.assertIn(16384, [c.get("maxPixels") for c in reduce_calls])
-        self.assertIn(1024, [c.get("maxPixels") for c in reduce_calls])
+        self.assertIn(650, [c.get("maxPixels") for c in reduce_calls])
+        self.assertIn(256, [c.get("maxPixels") for c in reduce_calls])
 
     def test_save_collection_manifest_skips_when_existing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -391,6 +405,59 @@ class TestGeeExport(unittest.TestCase):
             # Passing None as col proves it never contacts GEE when file already exists
             n = save_collection_manifest(None, csv_path, ["b1"])
             self.assertEqual(n, 2)
+
+    def test_smap_snap_uses_gee_compatible_wkt(self) -> None:
+        recorded_exports: list[dict] = []
+
+        class _FakeCol:
+            def filterDate(self, *args):
+                return self
+
+            def select(self, *args):
+                return self
+
+            def filter(self, *args):
+                return self
+
+            def aggregate_array(self, prop: str):
+                vals = [1717200000000] if prop == "system:time_start" else ["img_0"]
+                return SimpleNamespace(getInfo=lambda: vals)
+
+            def toBands(self):
+                return SimpleNamespace(toFloat=lambda: "smap_img")
+
+        fake_ee = SimpleNamespace(
+            Geometry=SimpleNamespace(Rectangle=lambda b: b),
+            ImageCollection=lambda name: _FakeCol(),
+            Filter=SimpleNamespace(calendarRange=lambda a, b, u: (a, b, u)),
+            batch=SimpleNamespace(
+                Task=SimpleNamespace(list=lambda: []),
+                Export=SimpleNamespace(
+                    image=SimpleNamespace(
+                        toDrive=lambda **kw: (recorded_exports.append(kw), MagicMock())[1]
+                    )
+                ),
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(
+                Path(tmp),
+                start="2024-06-01",
+                end="2024-06-05",
+                enabled=["SMAP_L4", "SMAP_L4_Fluxes"],
+            )
+            cfg.region.snap_to_smap_9km = True
+            with patch("thesis_sm.data.gee_export.init_gee", return_value=fake_ee), redirect_stdout(io.StringIO()):
+                planned = export_all(cfg, dry_run=False)
+
+        self.assertEqual([p["status"] for p in planned], ["submitted", "submitted"])
+        self.assertEqual(len(recorded_exports), 2)
+        for kw in recorded_exports:
+            self.assertNotEqual(kw["crs"], "EPSG:6933")
+            self.assertTrue(kw["crs"].startswith("PROJCS["))
+            self.assertIn('AUTHORITY["EPSG","6933"]', kw["crs"])
+            self.assertEqual(len(kw["crsTransform"]), 6)
 
 
 class TestCLI(unittest.TestCase):

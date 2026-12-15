@@ -18,7 +18,7 @@ import rasterio
 from thesis_sm.config import PipelineConfig
 from thesis_sm.data.registry import get_dynamic_compile_specs
 from thesis_sm.grid import MasterGrid
-from thesis_sm.io_utils import apply_skew_transform
+from thesis_sm.io_utils import apply_skew_transform, open_dynamic_base_memmap, open_lst_4a_memmap
 
 try:
     import netCDF4 as nc4
@@ -142,7 +142,7 @@ def _read_nc_into_memmap(
                 arr = v[nc_idx, :, :]
                 if np.ma.isMaskedArray(arr):
                     arr = arr.filled(np.nan)
-                arr = np.asarray(arr, dtype=np.float32)
+                arr = np.asarray(arr, dtype=dyn_mm.dtype)
                 assert arr.shape[1:] == (h, w), f"{nc_path} {var} shape mismatch: {arr.shape}"
                 dyn_mm[mm_idx, ch_idx, :, :] = arr
                 del arr
@@ -156,7 +156,7 @@ def _read_nc_into_memmap(
             nc_idx = [p[0] for p in valid_pairs]
             mm_idx = [p[1] for p in valid_pairs]
             for ch_idx, var in ch_vars:
-                arr = ds[var].isel({t_name: nc_idx}).values.astype(np.float32)
+                arr = ds[var].isel({t_name: nc_idx}).values.astype(dyn_mm.dtype)
                 assert arr.shape[1:] == (h, w), f"{nc_path} {var} shape mismatch: {arr.shape}"
                 dyn_mm[mm_idx, ch_idx, :, :] = arr
                 del arr
@@ -181,8 +181,9 @@ def compile_dynamic_base(
     c_base = len(dynamic_names)
     date_to_idx = {d: i for i, d in enumerate(date_strs)}
 
+    dyn_dtype = np.dtype(cfg.compile.dynamic_dtype)
     dyn_path = out_dir / "dynamic_base.dat"
-    dyn_mm = np.memmap(dyn_path, dtype=np.float32, mode="w+", shape=(t_len, c_base, h, w))
+    dyn_mm = np.memmap(dyn_path, dtype=dyn_dtype, mode="w+", shape=(t_len, c_base, h, w))
     for t0 in range(0, t_len, chunk_t):
         dyn_mm[t0 : t0 + chunk_t] = np.nan
 
@@ -191,8 +192,8 @@ def compile_dynamic_base(
     angle = 2.0 * np.pi * doy / np.where(is_leap, 366.0, 365.0).astype(np.float32)
     sin_idx = dynamic_names.index("sin_doy")
     cos_idx = dynamic_names.index("cos_doy")
-    dyn_mm[:, sin_idx, :, :] = np.sin(angle)[:, None, None]
-    dyn_mm[:, cos_idx, :, :] = np.cos(angle)[:, None, None]
+    dyn_mm[:, sin_idx, :, :] = np.sin(angle)[:, None, None].astype(dyn_dtype)
+    dyn_mm[:, cos_idx, :, :] = np.cos(angle)[:, None, None].astype(dyn_dtype)
     dyn_mm.flush()
 
     file_groups: dict[tuple[str, str], list[tuple[int, str]]] = defaultdict(list)
@@ -213,9 +214,10 @@ def compile_dynamic_base(
     print(f"Saved dynamic_base.dat ({t_len}, {c_base}, {h}, {w}) -> {dyn_path.stat().st_size / 1e9:.3f} GB")
 
     lst_4a_names = cfg.compile.lst_4a_names
+    lst_4a_dtype = np.dtype(cfg.compile.lst_4a_dtype)
     lst_4a_path = out_dir / "lst_recon_4a.dat"
     if overwrite or not lst_4a_path.exists():
-        lst_4a_mm = np.memmap(lst_4a_path, dtype=np.float32, mode="w+", shape=(t_len, len(lst_4a_names), h, w))
+        lst_4a_mm = np.memmap(lst_4a_path, dtype=lst_4a_dtype, mode="w+", shape=(t_len, len(lst_4a_names), h, w))
         for t0 in range(0, t_len, chunk_t):
             lst_4a_mm[t0 : t0 + chunk_t] = np.nan
         lst_4a_mm.flush()
@@ -298,14 +300,23 @@ def compile_ground_targets(
 
     no_snow = valid_spatial.copy()
     if valid_spatial.any():
-        dyn_mm = np.memmap(out_dir / "dynamic_base.dat", dtype=np.float32, mode="r", shape=(t_len, len(dynamic_names), h, w))
+        dyn_mm = np.memmap(
+            out_dir / "dynamic_base.dat",
+            dtype=np.dtype(cfg.compile.dynamic_dtype),
+            mode="r",
+            shape=(t_len, len(dynamic_names), h, w),
+        )
         if "swe" in dynamic_names:
             swe_idx = dynamic_names.index("swe")
-            sat_swe = dyn_mm[t_idx_arr[valid_spatial], swe_idx, rows_i[valid_spatial], cols_i[valid_spatial]]
+            sat_swe = dyn_mm[t_idx_arr[valid_spatial], swe_idx, rows_i[valid_spatial], cols_i[valid_spatial]].astype(
+                np.float32
+            )
             no_snow[valid_spatial] &= ~(sat_swe > 0.0)
         if "snow_cover" in dynamic_names:
             snow_idx = dynamic_names.index("snow_cover")
-            sat_snow = dyn_mm[t_idx_arr[valid_spatial], snow_idx, rows_i[valid_spatial], cols_i[valid_spatial]]
+            sat_snow = dyn_mm[t_idx_arr[valid_spatial], snow_idx, rows_i[valid_spatial], cols_i[valid_spatial]].astype(
+                np.float32
+            )
             no_snow[valid_spatial] &= ~(sat_snow > 0.0)
         del dyn_mm
 
@@ -429,9 +440,19 @@ def compute_fold_scalers(
     log_static_set = set(cfg.compile.log_static_channels)
     lst_4a_names = cfg.compile.lst_4a_names
 
-    dyn_mm = np.memmap(out_dir / "dynamic_base.dat", dtype=np.float32, mode="r", shape=(t_len, len(dynamic_names), h, w))
+    dyn_mm = np.memmap(
+        out_dir / "dynamic_base.dat",
+        dtype=np.dtype(cfg.compile.dynamic_dtype),
+        mode="r",
+        shape=(t_len, len(dynamic_names), h, w),
+    )
     lst_mm = (
-        np.memmap(out_dir / "lst_recon_4a.dat", dtype=np.float32, mode="r", shape=(t_len, len(lst_4a_names), h, w))
+        np.memmap(
+            out_dir / "lst_recon_4a.dat",
+            dtype=np.dtype(cfg.compile.lst_4a_dtype),
+            mode="r",
+            shape=(t_len, len(lst_4a_names), h, w),
+        )
         if use_4a_lst
         else None
     )
@@ -497,6 +518,7 @@ def compile_all(
     cfg: PipelineConfig,
     overwrite: bool = False,
     recompute_scalers_4b: bool = False,
+    prune_processed_nc: bool = False,
 ) -> Path:
     """Compile static, dynamic, ground targets, scalers_4a.json, and metadata.json."""
     grid = MasterGrid.from_tif(cfg.static_dir / "master_grid.tif", bbox_wgs84=cfg.region.bbox)
@@ -560,9 +582,17 @@ def compile_all(
         "step_4b_static": step_4b_static,
         "log1p_channels": cfg.compile.log1p_channels,
         "log_static_channels": cfg.compile.log_static_channels,
+        "dynamic_base_dtype": cfg.compile.dynamic_dtype,
+        "lst_recon_4a_dtype": cfg.compile.lst_4a_dtype,
     }
     meta_path = cfg.compiled_dir / "metadata.json"
     _atomic_write_json(meta_path, metadata)
+    if prune_processed_nc:
+        for folder in ("SMAP", "ERA5_Land", "Daymet", "MODIS_LST", "MODIS_NBAR"):
+            folder_dir = cfg.proc_sat_dir / folder
+            if folder_dir.exists():
+                for nc_file in folder_dir.glob("*.nc"):
+                    nc_file.unlink()
     print(f"Saved scalers_4a.json and metadata.json -> {cfg.compiled_dir}")
     return meta_path
 
@@ -606,7 +636,7 @@ def verify_compiled_dataset(cfg: PipelineConfig, check_4b: bool = False) -> dict
     land_folds = set(np.unique(folds[land]).tolist())
     assert land_folds.issubset(set(range(cfg.compile.n_folds))), f"Unexpected fold IDs: {land_folds}"
 
-    dyn_mm = np.memmap(out_dir / "dynamic_base.dat", dtype=np.float32, mode="r", shape=(t_len, c_base, h, w))
+    dyn_mm = open_dynamic_base_memmap(out_dir, meta, mode="r")
     g_mm = np.memmap(out_dir / "ground_ismn_train.dat", dtype=np.float32, mode="r", shape=(t_len, h, w))
 
     if "sm_surface" in meta["dynamic_base_names"] and land.any():
@@ -653,8 +683,7 @@ def verify_compiled_dataset(cfg: PipelineConfig, check_4b: bool = False) -> dict
                 assert np.isfinite(st["mean"]) and np.isfinite(st["std"]) and st["std"] > 0, (
                     f"Bad 4B scaler: {fold_k}/{ch}"
                 )
-        c_lst = len(meta["lst_recon_4a_names"])
-        lst_mm = np.memmap(out_dir / "lst_recon_4a.dat", dtype=np.float32, mode="r", shape=(t_len, c_lst, h, w))
+        lst_mm = open_lst_4a_memmap(out_dir, meta, mode="r")
         lst_land_nans = sum(
             int(np.isnan(lst_mm[t0 : t0 + chunk_t, :, :, :][:, :, land]).sum())
             for t0 in range(0, t_len, chunk_t)

@@ -170,12 +170,14 @@ def _cmd_audit_ground_coverage(args: argparse.Namespace) -> None:
     ismn_pq = args.ismn_parquet or (shared_dir / "ISMN_ground_data.parquet")
     ok_pq = args.ok_mesonet_parquet or (shared_dir / "Oklahoma_Mesonet" / "mesonet_soil_moisture_derived.parquet")
     txm_pq = args.texmesonet_parquet or (shared_dir / "TexMesonet" / "texmesonet_5cm.parquet")
+    txm_meta_pq = shared_dir / "TexMesonet" / "texmesonet_stations.parquet"
 
     catalog = load_shared_ground_catalog(
         ismn_parquet=ismn_pq,
         ok_mesonet_parquet=ok_pq,
         texmesonet_parquet=txm_pq,
         excluded_networks=tuple(args.exclude_networks),
+        texmesonet_stations_parquet=txm_meta_pq if txm_meta_pq.exists() else None,
     )
 
     if args.bbox:
@@ -188,9 +190,11 @@ def _cmd_audit_ground_coverage(args: argparse.Namespace) -> None:
         candidate_bboxes,
         args.out_dir,
         block_size_km=args.block_size_km,
+        snap_to_smap_9km=not args.no_snap_smap_9km,
     )
     print(f"Ground coverage summary: {summary_path}")
-    print(f"Station map: {map_path}")
+    print(f"Station map (PNG): {map_path}")
+    print(f"Interactive station map (HTML): {args.out_dir / 'station_map.html'}")
 
 
 def _cmd_compile_dataset(args: argparse.Namespace) -> None:
@@ -702,6 +706,29 @@ def _cmd_restore_region(args: argparse.Namespace) -> None:
         )
 
 
+def _cmd_stream_process(args: argparse.Namespace) -> None:
+    from thesis_sm.data.stream_pipeline import stream_process_regions
+
+    primary_cfg = load_config(args.config)
+    extra_cfgs = [load_config(p) for p in (args.extra_regions or [])]
+    res = stream_process_regions(
+        primary_cfg=primary_cfg,
+        extra_cfgs=extra_cfgs,
+        source_remote=args.source_remote,
+        scratch_raw_dir=args.scratch_raw_dir,
+        stages=args.stages,
+        sidecar_groups=tuple(args.sidecar_groups),
+        with_mrms=bool(args.with_mrms),
+        mrms_workers=int(args.mrms_workers),
+        prune_intermediate=bool(args.prune_intermediate),
+        upload_dest=args.upload_dest,
+        rclone_transfers=int(args.rclone_transfers),
+        overwrite=bool(args.overwrite),
+        dry_run=bool(args.dry_run),
+    )
+    print(f"Stream-process complete: {res}", flush=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="thesis-sm", description="Config-driven SMAP downscaling data pipeline")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -793,6 +820,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_aud_cov.add_argument("--block-size-km", type=int, default=40)
     p_aud_cov.add_argument("--exclude-networks", nargs="+", default=["PBO_H2O", "COSMOS"])
+    p_aud_cov.add_argument(
+        "--no-snap-smap-9km",
+        action="store_true",
+        help="Disable automatic outward snapping of candidate bboxes to SMAP 9 km pixel edges",
+    )
     p_aud_cov.add_argument("--out-dir", type=Path, default=Path("Outputs/ground_coverage"))
     p_aud_cov.set_defaults(func=_cmd_audit_ground_coverage)
 
@@ -1263,6 +1295,58 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rest.add_argument("--region", type=str, default=None, help="Optional region name filter")
     p_rest.set_defaults(func=_cmd_restore_region)
+
+    p_sp = sub.add_parser(
+        "stream-process",
+        help="Stream raw GEE GeoTIFFs stage-by-stage from Drive across one or more overlapping regions",
+    )
+    add_cfg(p_sp)
+    p_sp.add_argument(
+        "--extra-regions",
+        type=Path,
+        nargs="*",
+        default=[],
+        help="Optional additional overlapping region YAML configs to process in the same raw pass",
+    )
+    p_sp.add_argument(
+        "--source-remote",
+        type=str,
+        default=None,
+        help="rclone source remote:folder (defaults to <rclone_remote>:<drive_folder> from primary config)",
+    )
+    p_sp.add_argument(
+        "--scratch-raw-dir",
+        type=Path,
+        default=None,
+        help="Shared temporary raw scratch directory (defaults to Data/<primary>/_stream_raw_scratch)",
+    )
+    p_sp.add_argument(
+        "--stages",
+        nargs="+",
+        default=None,
+        help="Optional subset of stages to run (manifests, static, daymet, modis_lst, smap_era5_nbar_g3, s1_sar, compile, mrms, upload)",
+    )
+    p_sp.add_argument(
+        "--sidecar-groups",
+        nargs="*",
+        default=["G3", "G4"],
+        help="Extra sidecar groups to build inline (default: G3 G4)",
+    )
+    p_sp.add_argument("--with-mrms", dest="with_mrms", action="store_true", default=True)
+    p_sp.add_argument("--no-mrms", dest="with_mrms", action="store_false")
+    p_sp.add_argument("--mrms-workers", type=int, default=8)
+    p_sp.add_argument("--prune-intermediate", dest="prune_intermediate", action="store_true", default=True)
+    p_sp.add_argument("--no-prune-intermediate", dest="prune_intermediate", action="store_false")
+    p_sp.add_argument(
+        "--upload-dest",
+        type=str,
+        default=None,
+        help="Optional rclone destination root (e.g. gdrive:Thesis_SM_Regions) to upload Compiled/ bundles",
+    )
+    p_sp.add_argument("--rclone-transfers", type=int, default=8)
+    p_sp.add_argument("--overwrite", action="store_true")
+    p_sp.add_argument("--dry-run", action="store_true")
+    p_sp.set_defaults(func=_cmd_stream_process)
 
     return parser
 

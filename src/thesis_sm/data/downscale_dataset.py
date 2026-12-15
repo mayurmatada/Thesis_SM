@@ -18,7 +18,7 @@ from thesis_sm.data.compile_dataset import _atomic_write_json, _streaming_fold_s
 from thesis_sm.data.ground_compile import _collect_streaming, _ts_parse_expr
 from thesis_sm.data.ground_mesonet import derive_mesonet_parquet
 from thesis_sm.grid import MasterGrid
-from thesis_sm.io_utils import apply_skew_transform
+from thesis_sm.io_utils import apply_skew_transform, open_dynamic_base_memmap, open_lst_4a_memmap
 from thesis_sm.progress import ProgressTracker
 
 LEGACY_PROTECTED_FILES: tuple[str, ...] = (
@@ -1096,7 +1096,7 @@ def prepare_downscale_dataset(
 
         static_arr = np.load(compiled_dir / "static_1km.npy")
         folds = np.load(compiled_dir / "spatial_folds.npy")
-        dyn_mm = np.memmap(compiled_dir / "dynamic_base.dat", dtype=np.float32, mode="r", shape=(t_len, len(dyn_names), h, w))
+        dyn_mm = open_dynamic_base_memmap(compiled_dir, meta, mode="r")
         grid = _load_master_grid(cfg)
 
         tracker.stage(1, "Computing valid land mask")
@@ -1136,7 +1136,7 @@ def prepare_downscale_dataset(
         log_static_set = set(cfg.compile.log_static_channels)
         scalers: dict[str, dict[str, dict[str, float]]] = {f"fold_{f}": {} for f in range(n_folds)}
 
-        lst_mm = np.memmap(compiled_dir / "lst_recon_4a.dat", dtype=np.float32, mode="r", shape=(t_len, len(lst_names), h, w))
+        lst_mm = open_lst_4a_memmap(compiled_dir, meta, mode="r")
 
         scaler_jobs: list[tuple[str, str]] = (
             [("dyn", name) for name in cfg.compile.step_4b_dyn]
@@ -1288,8 +1288,8 @@ def verify_downscale_dataset(
             vals = static_arr[static_names.index(sname)][valid_land]
             assert np.all(np.isfinite(vals)), f"Non-finite static values on valid_land for {sname}"
 
-        dyn_mm = np.memmap(compiled_dir / "dynamic_base.dat", dtype=np.float32, mode="r", shape=(t_len, len(dyn_names), h, w))
-        lst_mm = np.memmap(compiled_dir / "lst_recon_4a.dat", dtype=np.float32, mode="r", shape=(t_len, len(lst_names), h, w))
+        dyn_mm = open_dynamic_base_memmap(compiled_dir, meta, mode="r")
+        lst_mm = open_lst_4a_memmap(compiled_dir, meta, mode="r")
 
         scan_jobs: list[tuple[str, str]] = [("dyn", c) for c in dyn_channels] + [("lst", c) for c in lst_channels]
         tracker.stage(2, "Scanning dynamic & LST channels for NaN/Inf", total=len(scan_jobs))

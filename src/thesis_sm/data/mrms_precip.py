@@ -30,6 +30,7 @@ from tqdm import tqdm
 from thesis_sm.config import PipelineConfig
 from thesis_sm.eval.diagnostics import _atomic_write_json
 from thesis_sm.grid import MasterGrid
+from thesis_sm.io_utils import open_dynamic_base_memmap
 from thesis_sm.modeling.runtime import FileProgressLogger
 
 MRMS_WINDOWS_HOURS: tuple[int, ...] = (6, 24, 72)
@@ -599,7 +600,7 @@ def _open_daymet_prcp_source(
     dyn_dat = cdir / "dynamic_base.dat"
     if "prcp" in dyn_names and dyn_dat.exists():
         p_idx = dyn_names.index("prcp")
-        mm = np.memmap(dyn_dat, dtype=np.float32, mode="r", shape=(n_days, len(dyn_names), h, w))
+        mm = open_dynamic_base_memmap(cdir, base_meta, mode="r")
         return mm, p_idx, 0.0, "dynamic_base.dat"
     return None, -1, 0.0, "none"
 

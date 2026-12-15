@@ -27,7 +27,7 @@ from thesis_sm.data.compile_dataset import (
     verify_compiled_dataset,
 )
 from thesis_sm.grid import MasterGrid
-from thesis_sm.io_utils import make_xr_dataset, save_nc
+from thesis_sm.io_utils import make_xr_dataset, open_dynamic_base_memmap, open_lst_4a_memmap, save_nc
 
 
 def _build_minimal_processed_workspace(tmp_path: Path, n_days: int = 6, block_size_km: int = 2) -> tuple[PipelineConfig, MasterGrid]:
@@ -362,6 +362,104 @@ class TestCompileAndScalers(unittest.TestCase):
             s4a_path.write_text(json.dumps(s4a), encoding="utf-8")
             with self.assertRaises(AssertionError):
                 verify_compiled_dataset(cfg, check_4b=False)
+
+    def test_float16_compiled_memmaps_half_size_verify_and_scaler_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, _ = _build_minimal_processed_workspace(Path(tmp), n_days=4)
+            pl.DataFrame(
+                schema={
+                    "source": pl.String, "network": pl.String, "station_id": pl.String, "dataset_role": pl.String,
+                    "date": pl.Date, "latitude": pl.Float32, "longitude": pl.Float32, "soil_moisture": pl.Float32,
+                    "soil_temp_c": pl.Float32, "in_bounding_box": pl.Boolean, "in_study_window": pl.Boolean,
+                    "is_valid_surface": pl.Boolean, "is_frozen": pl.Boolean,
+                }
+            ).write_parquet(cfg.total_ground_parquet)
+
+            with redirect_stdout(io.StringIO()):
+                compile_all(cfg, overwrite=True, recompute_scalers_4b=False)
+            fp32_dyn_size = (cfg.compiled_dir / "dynamic_base.dat").stat().st_size
+            fp32_lst_size = (cfg.compiled_dir / "lst_recon_4a.dat").stat().st_size
+            scalers_fp32 = json.loads((cfg.compiled_dir / "scalers_4a.json").read_text(encoding="utf-8"))
+
+            cfg.compile.dynamic_dtype = "float16"
+            cfg.compile.lst_4a_dtype = "float16"
+            with redirect_stdout(io.StringIO()):
+                compile_all(cfg, overwrite=True, recompute_scalers_4b=False)
+
+            self.assertEqual((cfg.compiled_dir / "dynamic_base.dat").stat().st_size, fp32_dyn_size // 2)
+            self.assertEqual((cfg.compiled_dir / "lst_recon_4a.dat").stat().st_size, fp32_lst_size // 2)
+
+            meta = json.loads((cfg.compiled_dir / "metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["dynamic_base_dtype"], "float16")
+            self.assertEqual(meta["lst_recon_4a_dtype"], "float16")
+
+            lst_mm = open_lst_4a_memmap(cfg.compiled_dir, meta, mode="r+")
+            self.assertEqual(lst_mm.dtype, np.float16)
+            lst_mm[:] = 295.0
+            lst_mm[:, :, 0, 0] = np.nan
+            lst_mm.flush()
+            del lst_mm
+
+            with redirect_stdout(io.StringIO()):
+                compile_all(cfg, overwrite=False, recompute_scalers_4b=True)
+                report = verify_compiled_dataset(cfg, check_4b=True)
+            self.assertEqual(report["lst_4a_land_nans"], 0)
+
+            scalers_fp16 = json.loads((cfg.compiled_dir / "scalers_4a.json").read_text(encoding="utf-8"))
+            for fk in scalers_fp32:
+                for ch in scalers_fp32[fk]:
+                    self.assertAlmostEqual(scalers_fp16[fk][ch]["mean"], scalers_fp32[fk][ch]["mean"], delta=1e-2)
+                    self.assertAlmostEqual(scalers_fp16[fk][ch]["std"], scalers_fp32[fk][ch]["std"], delta=1e-2)
+
+    def test_legacy_metadata_without_dtype_opens_as_float32(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, _ = _build_minimal_processed_workspace(Path(tmp), n_days=3)
+            pl.DataFrame(
+                schema={
+                    "source": pl.String, "network": pl.String, "station_id": pl.String, "dataset_role": pl.String,
+                    "date": pl.Date, "latitude": pl.Float32, "longitude": pl.Float32, "soil_moisture": pl.Float32,
+                    "soil_temp_c": pl.Float32, "in_bounding_box": pl.Boolean, "in_study_window": pl.Boolean,
+                    "is_valid_surface": pl.Boolean, "is_frozen": pl.Boolean,
+                }
+            ).write_parquet(cfg.total_ground_parquet)
+
+            with redirect_stdout(io.StringIO()):
+                compile_all(cfg, overwrite=True, recompute_scalers_4b=False)
+
+            meta_path = cfg.compiled_dir / "metadata.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta.pop("dynamic_base_dtype", None)
+            meta.pop("lst_recon_4a_dtype", None)
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+            dyn_mm = open_dynamic_base_memmap(cfg.compiled_dir, meta, mode="r")
+            lst_mm = open_lst_4a_memmap(cfg.compiled_dir, meta, mode="r")
+            self.assertEqual(dyn_mm.dtype, np.float32)
+            self.assertEqual(lst_mm.dtype, np.float32)
+            del dyn_mm, lst_mm
+
+            with redirect_stdout(io.StringIO()):
+                verify_compiled_dataset(cfg, check_4b=False)
+
+    def test_compile_all_prune_processed_nc_preserves_static(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, _ = _build_minimal_processed_workspace(Path(tmp), n_days=3)
+            pl.DataFrame(
+                schema={
+                    "source": pl.String, "network": pl.String, "station_id": pl.String, "dataset_role": pl.String,
+                    "date": pl.Date, "latitude": pl.Float32, "longitude": pl.Float32, "soil_moisture": pl.Float32,
+                    "soil_temp_c": pl.Float32, "in_bounding_box": pl.Boolean, "in_study_window": pl.Boolean,
+                    "is_valid_surface": pl.Boolean, "is_frozen": pl.Boolean,
+                }
+            ).write_parquet(cfg.total_ground_parquet)
+
+            with redirect_stdout(io.StringIO()):
+                compile_all(cfg, overwrite=True, prune_processed_nc=True)
+
+            for folder in ("SMAP", "ERA5_Land", "Daymet"):
+                self.assertEqual(list((cfg.proc_sat_dir / folder).glob("*.nc")), [])
+            self.assertTrue((cfg.static_dir / "master_grid.tif").exists())
+            self.assertTrue((cfg.static_dir / "polaris_soil_1km.tif").exists())
 
 
 if __name__ == "__main__":

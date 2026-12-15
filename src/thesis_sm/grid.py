@@ -8,16 +8,17 @@ import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import rasterio
 from affine import Affine
-from pyproj import Transformer
+from pyproj import CRS, Transformer
 from rasterio.transform import from_origin
 from rasterio.warp import Resampling, reproject, transform as warp_transform, transform_bounds
 
-from thesis_sm.config import PipelineConfig
+if TYPE_CHECKING:
+    from thesis_sm.config import PipelineConfig
 
 try:
     from numba import njit, prange
@@ -90,6 +91,78 @@ if _HAS_NUMBA:
 MODIS_SINU_R = 6371007.181
 MODIS_GEOREF_TAG = "sinu-sphere-lonlat-passthrough-v2"
 MODIS_GEOREF_ATTRS = {"modis_georef": MODIS_GEOREF_TAG}
+
+# NSIDC EASE-Grid 2.0 Global 9 km (M09 / SMAP L4 SPL4SMGP native grid, EPSG:6933)
+SMAP_EASE2_CRS = "EPSG:6933"
+# GEE's CRS parser rejects "EPSG:6933"; Export.image.toDrive requires WKT1_GDAL.
+SMAP_EASE2_WKT: str = CRS.from_epsg(6933).to_wkt("WKT1_GDAL")
+SMAP_EASE2_M09_NCOLS = 3856
+SMAP_EASE2_M09_NROWS = 1624
+SMAP_EASE2_M09_X0 = -17367530.445161499
+SMAP_EASE2_M09_Y0 = 7314540.830638600
+SMAP_EASE2_M09_DX = (2.0 * abs(SMAP_EASE2_M09_X0)) / float(SMAP_EASE2_M09_NCOLS)
+SMAP_EASE2_M09_DY = (2.0 * abs(SMAP_EASE2_M09_Y0)) / float(SMAP_EASE2_M09_NROWS)
+SMAP_EASE2_M09_CRS_TRANSFORM: list[float] = [
+    SMAP_EASE2_M09_DX,
+    0.0,
+    SMAP_EASE2_M09_X0,
+    0.0,
+    -SMAP_EASE2_M09_DY,
+    SMAP_EASE2_M09_Y0,
+]
+
+_WGS84_TO_EASE2 = Transformer.from_crs("EPSG:4326", SMAP_EASE2_CRS, always_xy=True)
+_EASE2_TO_WGS84 = Transformer.from_crs(SMAP_EASE2_CRS, "EPSG:4326", always_xy=True)
+
+
+def smap_9km_grid_edges(
+    bbox: tuple[float, float, float, float],
+    eps: float = 1e-6,
+) -> dict[str, Any]:
+    """Snap a WGS84 [west, south, east, north] bbox outward to exact SMAP 9 km (EPSG:6933 M09) edges."""
+    west, south, east, north = (float(x) for x in bbox)
+    if not (west < east and south < north):
+        raise ValueError(f"Invalid bbox [west, south, east, north]: {bbox}")
+
+    x_min, y_min = _WGS84_TO_EASE2.transform(west, south)
+    x_max, y_max = _WGS84_TO_EASE2.transform(east, north)
+    if x_min > x_max:
+        x_min, x_max = x_max, x_min
+    if y_min > y_max:
+        y_min, y_max = y_max, y_min
+
+    col_min = max(0, min(SMAP_EASE2_M09_NCOLS - 1, math.floor((x_min - SMAP_EASE2_M09_X0) / SMAP_EASE2_M09_DX + eps)))
+    col_max = max(col_min + 1, min(SMAP_EASE2_M09_NCOLS, math.ceil((x_max - SMAP_EASE2_M09_X0) / SMAP_EASE2_M09_DX - eps)))
+    row_min = max(0, min(SMAP_EASE2_M09_NROWS - 1, math.floor((SMAP_EASE2_M09_Y0 - y_max) / SMAP_EASE2_M09_DY + eps)))
+    row_max = max(row_min + 1, min(SMAP_EASE2_M09_NROWS, math.ceil((SMAP_EASE2_M09_Y0 - y_min) / SMAP_EASE2_M09_DY - eps)))
+
+    xs = SMAP_EASE2_M09_X0 + np.arange(col_min, col_max + 1, dtype=np.float64) * SMAP_EASE2_M09_DX
+    ys = SMAP_EASE2_M09_Y0 - np.arange(row_min, row_max + 1, dtype=np.float64) * SMAP_EASE2_M09_DY
+
+    lon_edges, _ = _EASE2_TO_WGS84.transform(xs, np.zeros_like(xs))
+    _, lat_edges = _EASE2_TO_WGS84.transform(np.zeros_like(ys), ys)
+
+    lon_edges_list = [float(v) for v in lon_edges]
+    lat_edges_list = sorted(float(v) for v in lat_edges)
+    snapped_bbox = (lon_edges_list[0], lat_edges_list[0], lon_edges_list[-1], lat_edges_list[-1])
+
+    return {
+        "snapped_bbox": snapped_bbox,
+        "lon_edges": lon_edges_list,
+        "lat_edges": lat_edges_list,
+        "n_cols": int(col_max - col_min),
+        "n_rows": int(row_max - row_min),
+        "col_range": (int(col_min), int(col_max)),
+        "row_range": (int(row_min), int(row_max)),
+    }
+
+
+def snap_bbox_to_smap_9km(
+    bbox: tuple[float, float, float, float],
+    eps: float = 1e-6,
+) -> tuple[float, float, float, float]:
+    """Return a WGS84 [west, south, east, north] bbox snapped outward to SMAP 9 km pixel edges."""
+    return smap_9km_grid_edges(bbox, eps=eps)["snapped_bbox"]
 
 
 def is_sinusoidal(crs: Any) -> bool:

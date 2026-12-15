@@ -18,7 +18,7 @@ from thesis_sm.config import PipelineConfig, _parse_hhmm_minutes
 from thesis_sm.data.compile_dataset import _atomic_write_json, _study_date_series
 from thesis_sm.data.downscale_dataset import load_aligned_ground_obs
 from thesis_sm.grid import MasterGrid
-from thesis_sm.io_utils import find_raw_tifs
+from thesis_sm.io_utils import find_raw_tifs, open_dynamic_base_memmap
 from thesis_sm.progress import ProgressTracker
 
 SMAP_BAND_RE = re.compile(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})_")
@@ -269,9 +269,7 @@ def audit_timestamps(
             water = static_arr[static_names.index("water_mask_1km")] > 0
             folds = np.load(compiled_dir / "spatial_folds.npy")
             valid_land = (~water) & (folds >= 0)
-            dyn_mm = np.memmap(
-                compiled_dir / "dynamic_base.dat", dtype=np.float32, mode="r", shape=(t_len, len(dyn_names), h, w)
-            )
+            dyn_mm = open_dynamic_base_memmap(compiled_dir, meta, mode="r")
         else:
             grid = MasterGrid.from_config(cfg)
             _, date_strs = _study_date_series(cfg)

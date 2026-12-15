@@ -15,6 +15,7 @@ from rasterio.merge import merge as rasterio_merge
 
 from thesis_sm.config import PipelineConfig
 from thesis_sm.data.registry import SatelliteSource, get_active_sources
+from thesis_sm.grid import SMAP_EASE2_M09_CRS_TRANSFORM, SMAP_EASE2_WKT
 from thesis_sm.io_utils import find_raw_tifs
 
 
@@ -43,6 +44,26 @@ _BASE_EECU_WEIGHTS: dict[str, float] = {
     "POLARIS_Extra": 0.05,
     "USDA_CDL": 0.03,
     "NLCD": 0.01,
+}
+
+_NON_MODIS_UTM_SOURCES: frozenset[str] = frozenset(
+    {
+        "POLARIS",
+        "POLARIS_Extra",
+        "DEM_GLO30",
+        "JRC_Water",
+        "MERIT_Hydro",
+        "NLCD",
+        "USDA_CDL",
+        "Daymet_V4",
+        "Sentinel1_SAR",
+    }
+)
+
+_MCD43A4_BAND_NUMS: dict[str, tuple[int, ...]] = {
+    "MODIS_MCD43A4": (1, 2, 3),
+    "MODIS_MCD43A4_SWIR": (6, 7),
+    "MODIS_MCD43A4_ALL": (1, 2, 3, 6, 7),
 }
 
 
@@ -93,15 +114,48 @@ def get_existing_gee_tasks(ee: Any) -> set[str]:
     return existing
 
 
-def save_collection_manifest(col: Any, out_csv: Path, bands: list[str]) -> int:
+def _resolve_ee_for_manifest(col: Any, ee: Any | None) -> Any | None:
+    if ee is not None:
+        return ee
+    if hasattr(col, "reduceColumns"):
+        try:
+            import ee as _ee
+
+            return _ee
+        except Exception:
+            return None
+    return None
+
+
+def save_collection_manifest(
+    col: Any,
+    out_csv: Path,
+    bands: list[str],
+    ee: Any | None = None,
+) -> int:
     """Write lightweight image IDs and dates to CSV (skips if valid manifest exists)."""
     if out_csv.exists() and out_csv.stat().st_size > 0:
         df_existing = pd.read_csv(out_csv)
         return int(df_existing["image_idx"].nunique()) if not df_existing.empty else 0
 
     out_csv.parent.mkdir(parents=True, exist_ok=True)
-    info = col.aggregate_array("system:time_start").getInfo()
-    ids = col.aggregate_array("system:index").getInfo()
+    ee_mod = _resolve_ee_for_manifest(col, ee)
+    if (
+        hasattr(col, "reduceColumns")
+        and ee_mod is not None
+        and hasattr(getattr(ee_mod, "Reducer", None), "toList")
+    ):
+        pairs = (
+            col.reduceColumns(ee_mod.Reducer.toList(2), ["system:index", "system:time_start"])
+            .get("list")
+            .getInfo()
+            or []
+        )
+        ids = [p[0] for p in pairs]
+        info = [p[1] for p in pairs]
+    else:
+        info = col.aggregate_array("system:time_start").getInfo()
+        ids = col.aggregate_array("system:index").getInfo()
     rows = []
     for idx, (img_id, ts) in enumerate(zip(ids, info)):
         date_str = pd.to_datetime(ts, unit="ms", utc=True).strftime("%Y-%m-%d")
@@ -117,6 +171,77 @@ def save_collection_manifest(col: Any, out_csv: Path, bands: list[str]) -> int:
             )
     pd.DataFrame(rows).to_csv(out_csv, index=False)
     return len(ids)
+
+
+def save_s1_sar_manifest(s1_base: Any, out_csv: Path, ee: Any | None = None) -> int:
+    """Write Sentinel-1 daily orbit-mosaicked manifest from raw catalog metadata only.
+
+    Queries only `system:time_start` and `orbitProperties_pass` on the unfiltered
+    raw S1 collection so interactive `.getInfo()` never evaluates `mosaic`/
+    `reduceResolution` image graphs (which trigger GEE user memory limit errors).
+    """
+    if out_csv.exists() and out_csv.stat().st_size > 0:
+        df_existing = pd.read_csv(out_csv)
+        return int(df_existing["image_idx"].nunique()) if not df_existing.empty else 0
+
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    ee_mod = _resolve_ee_for_manifest(s1_base, ee)
+    if (
+        hasattr(s1_base, "reduceColumns")
+        and ee_mod is not None
+        and hasattr(getattr(ee_mod, "Reducer", None), "toList")
+    ):
+        pairs = (
+            s1_base.reduceColumns(
+                ee_mod.Reducer.toList(2), ["system:time_start", "orbitProperties_pass"]
+            )
+            .get("list")
+            .getInfo()
+            or []
+        )
+        ts_list = [p[0] for p in pairs]
+        pass_list = [p[1] for p in pairs]
+    else:
+        ts_list = s1_base.aggregate_array("system:time_start").getInfo() or []
+        pass_list = s1_base.aggregate_array("orbitProperties_pass").getInfo() or []
+    if not ts_list:
+        return 0
+
+    by_orbit: dict[str, set[str]] = {"asc": set(), "desc": set()}
+    for ts, orbit_pass in zip(ts_list, pass_list):
+        if ts is None or orbit_pass is None:
+            continue
+        orbit_u = str(orbit_pass).upper()
+        if orbit_u == "ASCENDING":
+            suffix = "asc"
+        elif orbit_u == "DESCENDING":
+            suffix = "desc"
+        else:
+            continue
+        date_str = pd.to_datetime(ts, unit="ms", utc=True).strftime("%Y-%m-%d")
+        by_orbit[suffix].add(date_str)
+
+    rows: list[dict[str, Any]] = []
+    idx = 0
+    for merge_prefix, suffix in (("1_", "asc"), ("2_", "desc")):
+        for date_str in sorted(by_orbit[suffix]):
+            img_id = f"{merge_prefix}{date_str}_{suffix}"
+            for pol in ("VV", "VH"):
+                rows.append(
+                    {
+                        "image_idx": idx,
+                        "system_index": img_id,
+                        "date": date_str,
+                        "band": pol,
+                        "stacked_band_name": f"{img_id}_{pol}_{suffix}",
+                    }
+                )
+            idx += 1
+
+    if not rows:
+        return 0
+    pd.DataFrame(rows).to_csv(out_csv, index=False)
+    return idx
 
 
 def _cast_ee_image(image: Any, dtype: str) -> Any:
@@ -213,9 +338,9 @@ def tile_mosaic_raw_tifs(
     return out_path
 
 
-def _build_s1_sar_collection(ee: Any, roi: Any, s_date: str, e_date: str) -> Any:
-    """Build daily orbit-mosaicked Sentinel-1 1 km dB collection from COPERNICUS/S1_GRD_FLOAT."""
-    s1_base = (
+def _build_s1_base_collection(ee: Any, roi: Any, s_date: str, e_date: str) -> Any:
+    """Return raw metadata-light COPERNICUS/S1_GRD_FLOAT IW VV+VH collection."""
+    return (
         ee.ImageCollection("COPERNICUS/S1_GRD_FLOAT")
         .filterBounds(roi)
         .filterDate(s_date, e_date)
@@ -224,23 +349,76 @@ def _build_s1_sar_collection(ee: Any, roi: Any, s_date: str, e_date: str) -> Any
         .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
     )
 
+
+def _premask_modis_lst(ee: Any, im: Any) -> Any:
+    day = (
+        im.select("LST_Day_1km")
+        .updateMask(im.select("QC_Day").bitwiseAnd(3).lte(1))
+        .unmask(0)
+        .toInt16()
+    )
+    ngt = (
+        im.select("LST_Night_1km")
+        .updateMask(im.select("QC_Night").bitwiseAnd(3).lte(1))
+        .unmask(0)
+        .toInt16()
+    )
+    return ee.Image.cat([day, ngt]).copyProperties(im, ["system:time_start"])
+
+
+def _premask_mcd43a4(
+    ee: Any, im: Any, band_nums: tuple[int, ...], target_scale: int
+) -> Any:
+    out_bands = []
+    for k in band_nums:
+        b = im.select(f"Nadir_Reflectance_Band{k}")
+        qa = im.select(f"BRDF_Albedo_Band_Mandatory_Quality_Band{k}")
+        masked = b.updateMask(qa.lte(1))
+        if target_scale >= 900:
+            masked = masked.reduceResolution(
+                reducer=ee.Reducer.mean(), maxPixels=16, bestEffort=True
+            )
+        out_bands.append(masked.unmask(0).toInt16().rename(f"Nadir_Reflectance_Band{k}"))
+    return ee.Image.cat(out_bands).copyProperties(im, ["system:time_start"])
+
+
+def _build_s1_sar_collection(
+    ee: Any,
+    roi: Any,
+    s_date: str,
+    e_date: str,
+    s1_base: Any | None = None,
+    max_pixels: int = 256,
+) -> Any:
+    """Build daily orbit-mosaicked Sentinel-1 1 km dB collection from COPERNICUS/S1_GRD_FLOAT.
+
+    Uses `distinct(['acq_date']).sort('acq_date')` + `ee.Join.saveAll('day_imgs')`
+    instead of nested `dates.map(... filter ...)` + `ImageCollection.fromImages(...)`
+    to keep both interactive and batch GEE memory usage O(N) with deterministic band order.
+    """
+    base = s1_base if s1_base is not None else _build_s1_base_collection(ee, roi, s_date, e_date)
+
     def _mosaic_orbit(col_orbit: Any, pass_suffix: str) -> Any:
         col_dated = col_orbit.map(
             lambda im: im.set("acq_date", ee.Date(im.get("system:time_start")).format("YYYY-MM-dd"))
         )
-        dates = col_dated.aggregate_array("acq_date").distinct()
+        distinct_days = col_dated.distinct(["acq_date"]).sort("acq_date")
+        joined = ee.Join.saveAll("day_imgs").apply(
+            distinct_days,
+            col_dated,
+            ee.Filter.equals(leftField="acq_date", rightField="acq_date"),
+        )
 
-        def _per_date(d_val: Any) -> Any:
-            d_str = ee.String(d_val)
-            day_col = col_dated.filter(ee.Filter.eq("acq_date", d_str))
-            first_img = day_col.first()
+        def _per_day(rep_img: Any) -> Any:
+            d_str = ee.String(rep_img.get("acq_date"))
+            day_col = ee.ImageCollection.fromImages(rep_img.get("day_imgs"))
             lin_mosaic = (
                 day_col.select(["VV", "VH"])
                 .mosaic()
-                .setDefaultProjection(first_img.select("VV").projection())
+                .setDefaultProjection(rep_img.select("VV").projection())
             )
             lin_1km = lin_mosaic.reduceResolution(
-                reducer=ee.Reducer.mean(), maxPixels=1024, bestEffort=True
+                reducer=ee.Reducer.mean(), maxPixels=int(max_pixels), bestEffort=True
             )
             vv_db = lin_1km.select(0).max(1e-6).log10().multiply(10.0).rename(f"VV_{pass_suffix}")
             vh_db = lin_1km.select(1).max(1e-6).log10().multiply(10.0).rename(f"VH_{pass_suffix}")
@@ -249,20 +427,20 @@ def _build_s1_sar_collection(ee: Any, roi: Any, s_date: str, e_date: str) -> Any
                 .toFloat()
                 .set(
                     {
-                        "system:time_start": first_img.get("system:time_start"),
+                        "system:time_start": rep_img.get("system:time_start"),
                         "system:index": d_str.cat(f"_{pass_suffix}"),
-                        "orbitProperties_pass": first_img.get("orbitProperties_pass"),
+                        "orbitProperties_pass": rep_img.get("orbitProperties_pass"),
                     }
                 )
             )
 
-        return ee.ImageCollection.fromImages(dates.map(_per_date))
+        return ee.ImageCollection(joined).map(_per_day)
 
     s1_asc = _mosaic_orbit(
-        s1_base.filter(ee.Filter.eq("orbitProperties_pass", "ASCENDING")), "asc"
+        base.filter(ee.Filter.eq("orbitProperties_pass", "ASCENDING")), "asc"
     )
     s1_desc = _mosaic_orbit(
-        s1_base.filter(ee.Filter.eq("orbitProperties_pass", "DESCENDING")), "desc"
+        base.filter(ee.Filter.eq("orbitProperties_pass", "DESCENDING")), "desc"
     )
     return s1_asc.merge(s1_desc)
 
@@ -300,6 +478,21 @@ def estimate_eecu_summary(
         elif src.name == "JRC_Water" and cfg.gee.jrc_pre_reduce:
             export_scale = cfg.gee.jrc_reduce_scale_m
             scale_factor = 0.02  # ~50x EECU savings from binary threshold + pre-reduce
+        elif src.name == "Sentinel1_SAR":
+            export_scale = src.scale
+            scale_factor = min(1.0, max(0.25, float(cfg.gee.s1_reduce_max_pixels) / 1024.0))
+        elif src.name in {"MODIS_MOD11A1", "MODIS_MYD11A1"}:
+            export_scale = src.scale
+            scale_factor = 0.5 if cfg.gee.modis_premask_qa else 1.0
+        elif src.name in _MCD43A4_BAND_NUMS:
+            export_scale = (
+                cfg.gee.mcd43a4_scale_m
+                if (cfg.gee.modis_premask_qa and cfg.gee.mcd43a4_scale_m >= 900)
+                else src.scale
+            )
+            scale_factor = ((463.0 / float(export_scale)) ** 2) * (
+                0.5 if cfg.gee.modis_premask_qa else 1.0
+            )
         else:
             export_scale = src.scale
             scale_factor = 1.0
@@ -404,6 +597,7 @@ def export_all(
         file_prefix: str,
         scale: int,
         manifest_args: tuple[Any, Path, list[str]] | None = None,
+        manifest_fn: Any | None = None,
     ) -> None:
         if _local_export_exists(cfg.raw_sat_dir, file_prefix):
             planned.append({"source": source_name, "description": description, "file_prefix": file_prefix, "scale": scale, "status": "skip_disk"})
@@ -418,25 +612,38 @@ def export_all(
             print(f"[DRY-RUN] {description} -> {file_prefix} (scale={scale}m)")
             return
 
-        if manifest_args is not None:
+        if manifest_fn is not None:
+            n_imgs = int(manifest_fn())
+            if n_imgs == 0:
+                planned.append({"source": source_name, "description": description, "file_prefix": file_prefix, "scale": scale, "status": "empty"})
+                print(f"[SKIP - 0 images] {description}")
+                return
+        elif manifest_args is not None:
             col, out_csv, bands = manifest_args
-            n_imgs = save_collection_manifest(col, out_csv, bands)
+            n_imgs = save_collection_manifest(col, out_csv, bands, ee=ee)
             if n_imgs == 0:
                 planned.append({"source": source_name, "description": description, "file_prefix": file_prefix, "scale": scale, "status": "empty"})
                 print(f"[SKIP - 0 images] {description}")
                 return
 
         img = image_builder()
-        task = ee.batch.Export.image.toDrive(
-            image=img.clip(roi),
-            description=description,
-            folder=cfg.drive_folder,
-            fileNamePrefix=file_prefix,
-            region=roi,
-            scale=scale,
-            fileFormat="GeoTIFF",
-            maxPixels=cfg.gee.max_pixels,
-        )
+        export_kwargs: dict[str, Any] = {
+            "image": img,
+            "description": description,
+            "folder": cfg.drive_folder,
+            "fileNamePrefix": file_prefix,
+            "region": roi,
+            "fileFormat": "GeoTIFF",
+            "maxPixels": cfg.gee.max_pixels,
+        }
+        if cfg.region.snap_to_smap_9km and source_name in {"SMAP_L4", "SMAP_L4_Fluxes", "SMAP_L4_ALL"}:
+            export_kwargs["crs"] = SMAP_EASE2_WKT
+            export_kwargs["crsTransform"] = list(SMAP_EASE2_M09_CRS_TRANSFORM)
+        else:
+            export_kwargs["scale"] = scale
+            if cfg.gee.export_in_region_crs and source_name in _NON_MODIS_UTM_SOURCES:
+                export_kwargs["crs"] = cfg.region.resolved_crs()
+        task = ee.batch.Export.image.toDrive(**export_kwargs)
         task.start()
         existing_tasks.add(description)
         planned.append({"source": source_name, "description": description, "file_prefix": file_prefix, "scale": scale, "status": "submitted"})
@@ -543,12 +750,18 @@ def export_all(
         elif src.name == "NLCD":
             def _build_nlcd() -> Any:
                 # Load the single 2021 image directly (avoid .mosaic(), which strips default projection)
+                # maxPixels=650 steps 30m native (~1,111 px/km^2) up to the 60m pyramid (~278 px/km^2)
+                # to avoid GEE "Reprojection output too large (8720x8841 pixels)" on large ROIs.
                 img = ee.Image("USGS/NLCD_RELEASES/2021_REL/NLCD/2021")
                 imp = img.select("impervious").reduceResolution(
-                    reducer=ee.Reducer.mean(), maxPixels=16384, bestEffort=True
+                    reducer=ee.Reducer.mean(),
+                    maxPixels=int(cfg.gee.nlcd_reduce_max_pixels),
+                    bestEffort=True,
                 )
                 lc = img.select("landcover").reduceResolution(
-                    reducer=ee.Reducer.mode(), maxPixels=16384, bestEffort=True
+                    reducer=ee.Reducer.mode(),
+                    maxPixels=int(cfg.gee.nlcd_reduce_max_pixels),
+                    bestEffort=True,
                 )
                 return ee.Image.cat([imp, lc]).toFloat()
 
@@ -572,21 +785,33 @@ def export_all(
                     )
                 else:
                     def _build_cdl(y: int = yr, sd: str = s_date, ed: str = e_date) -> Any:
-                        cdl_yr = min(max(y, 2015), 2024)
+                        # USDA/NASS/CDL is 30m for 2015-2023 and 10m for 2024-2025.
+                        # Single-pass remap -> uint8 0/1 masks -> reduceResolution(maxPixels=650, bestEffort=True)
+                        # steps 30m years up to the 60m pyramid (~278 px/km^2, avoiding 8720x8841 reprojection OOM)
+                        # while keeping 10m years at the 40m pyramid (~625 px/km^2), and casts toFloat() after 1km reduction.
+                        cdl_yr = min(max(y, 2015), 2025)
                         col = ee.ImageCollection("USDA/NASS/CDL").filterDate(f"{cdl_yr}-01-01", f"{cdl_yr + 1}-01-01")
                         lc = col.first().select("cropland")
-                        masks = [
-                            lc.eq(24).rename("frac_winter_wheat"),
-                            lc.remap([1, 2, 4, 5, 21, 26], [1, 1, 1, 1, 1, 1], 0).rename("frac_row_crops"),
-                            lc.remap([36, 37, 176], [1, 1, 1], 0).rename("frac_pasture"),
-                            lc.remap([63, 141, 142, 143], [1, 1, 1, 1], 0).rename("frac_forest"),
-                            lc.remap([87, 190, 195], [1, 1, 1], 0).rename("frac_wetland"),
-                            lc.remap([121, 122, 123, 124], [1, 1, 1, 1], 0).rename("frac_urban_imperv"),
+                        codes = [24, 1, 2, 4, 5, 21, 26, 36, 37, 176, 63, 141, 142, 143, 87, 190, 195, 121, 122, 123, 124]
+                        groups = [1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 6, 6, 6, 6]
+                        band_names = [
+                            "frac_winter_wheat",
+                            "frac_row_crops",
+                            "frac_pasture",
+                            "frac_forest",
+                            "frac_wetland",
+                            "frac_urban_imperv",
                         ]
                         return (
-                            ee.Image.cat(masks)
+                            lc.remap(codes, groups, 0)
+                            .eq([1, 2, 3, 4, 5, 6])
+                            .rename(band_names)
+                            .reduceResolution(
+                                reducer=ee.Reducer.mean(),
+                                maxPixels=int(cfg.gee.cdl_reduce_max_pixels),
+                                bestEffort=True,
+                            )
                             .toFloat()
-                            .reduceResolution(reducer=ee.Reducer.mean(), maxPixels=16384, bestEffort=True)
                         )
 
                     handle_task(
@@ -609,14 +834,23 @@ def export_all(
                         scale=src.scale,
                     )
                 else:
-                    s1_merged = _build_s1_sar_collection(ee, roi, s_date, e_date)
+                    s1_base = _build_s1_base_collection(ee, roi, s_date, e_date)
                     handle_task(
                         src.name,
-                        lambda c=s1_merged: c.toBands().toFloat(),
+                        lambda b=s1_base, sd=s_date, ed=e_date: _build_s1_sar_collection(
+                            ee,
+                            roi,
+                            sd,
+                            ed,
+                            s1_base=b,
+                            max_pixels=cfg.gee.s1_reduce_max_pixels,
+                        )
+                        .toBands()
+                        .toFloat(),
                         description=f"{prefix}_{src.task_stem}_{yr}",
                         file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}_{yr}",
                         scale=src.scale,
-                        manifest_args=(s1_merged, manifest_csv, ["VV", "VH"]),
+                        manifest_fn=lambda b=s1_base, p=manifest_csv: save_s1_sar_manifest(b, p, ee=ee),
                     )
         elif src.kind == "static":
             def _build_static(s: SatelliteSource = src) -> Any:
@@ -630,11 +864,48 @@ def export_all(
                 file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}",
                 scale=src.scale,
             )
+        elif src.name in _MCD43A4_BAND_NUMS and cfg.gee.modis_premask_qa and cfg.gee.mcd43a4_scale_m >= 900:
+            band_nums = _MCD43A4_BAND_NUMS[src.name]
+            out_bands = [f"Nadir_Reflectance_Band{k}" for k in band_nums]
+            target_scale = cfg.gee.mcd43a4_scale_m
+            for yr in cfg.time.years():
+                s_date, e_date = cfg.time.year_window(yr)
+                manifest_csv = cfg.manifest_dir / f"{src.name}_{yr}.csv"
+                if dry_run:
+                    handle_task(
+                        src.name,
+                        None,
+                        description=f"{prefix}_{src.task_stem}_{yr}",
+                        file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}_{yr}",
+                        scale=target_scale,
+                    )
+                else:
+                    col_raw = (
+                        ee.ImageCollection(src.gee_collection)
+                        .filterDate(s_date, e_date)
+                        .select(list(src.bands))
+                    )
+                    handle_task(
+                        src.name,
+                        lambda c=col_raw, bn=band_nums, ts=target_scale: c.map(
+                            lambda im: _premask_mcd43a4(ee, im, bn, ts)
+                        )
+                        .toBands()
+                        .toInt16(),
+                        description=f"{prefix}_{src.task_stem}_{yr}",
+                        file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}_{yr}",
+                        scale=target_scale,
+                        manifest_args=(col_raw, manifest_csv, out_bands),
+                    )
         elif src.batching == "half_yearly":
             for yr in cfg.time.years():
                 for half_label, s_date, e_date in _half_year_windows(cfg, yr):
                     manifest_csv = cfg.manifest_dir / f"{src.name}_{yr}_{half_label}.csv"
-                    if manifest_csv.exists() and src.name in {"MODIS_MCD43A4", "MODIS_MCD43A4_ALL"}:
+                    if (
+                        not cfg.gee.modis_premask_qa
+                        and manifest_csv.exists()
+                        and src.name in {"MODIS_MCD43A4", "MODIS_MCD43A4_ALL"}
+                    ):
                         if "BRDF_Albedo_Band_Mandatory_Quality_Band1" not in manifest_csv.read_text(encoding="utf-8"):
                             manifest_csv.unlink()
 
@@ -654,14 +925,30 @@ def export_all(
                         )
                         if src.hour_range is not None:
                             col = col.filter(ee.Filter.calendarRange(src.hour_range[0], src.hour_range[1], "hour"))
-                        handle_task(
-                            src.name,
-                            lambda c=col, dt_type=src.dtype: _cast_ee_image(c.toBands(), dt_type),
-                            description=f"{prefix}_{src.task_stem}_{yr}_{half_label}",
-                            file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}_{yr}_{half_label}",
-                            scale=src.scale,
-                            manifest_args=(col, manifest_csv, list(src.bands)),
-                        )
+                        if src.name in _MCD43A4_BAND_NUMS and cfg.gee.modis_premask_qa:
+                            band_nums = _MCD43A4_BAND_NUMS[src.name]
+                            out_bands = [f"Nadir_Reflectance_Band{k}" for k in band_nums]
+                            handle_task(
+                                src.name,
+                                lambda c=col, bn=band_nums: c.map(
+                                    lambda im: _premask_mcd43a4(ee, im, bn, src.scale)
+                                )
+                                .toBands()
+                                .toInt16(),
+                                description=f"{prefix}_{src.task_stem}_{yr}_{half_label}",
+                                file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}_{yr}_{half_label}",
+                                scale=src.scale,
+                                manifest_args=(col, manifest_csv, out_bands),
+                            )
+                        else:
+                            handle_task(
+                                src.name,
+                                lambda c=col, dt_type=src.dtype: _cast_ee_image(c.toBands(), dt_type),
+                                description=f"{prefix}_{src.task_stem}_{yr}_{half_label}",
+                                file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}_{yr}_{half_label}",
+                                scale=src.scale,
+                                manifest_args=(col, manifest_csv, list(src.bands)),
+                            )
         else:
             for yr in cfg.time.years():
                 s_date, e_date = cfg.time.year_window(yr)
@@ -682,14 +969,25 @@ def export_all(
                     )
                     if src.hour_range is not None:
                         col = col.filter(ee.Filter.calendarRange(src.hour_range[0], src.hour_range[1], "hour"))
-                    handle_task(
-                        src.name,
-                        lambda c=col, dt_type=src.dtype: _cast_ee_image(c.toBands(), dt_type),
-                        description=f"{prefix}_{src.task_stem}_{yr}",
-                        file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}_{yr}",
-                        scale=src.scale,
-                        manifest_args=(col, manifest_csv, list(src.bands)),
-                    )
+                    if src.name in {"MODIS_MOD11A1", "MODIS_MYD11A1"} and cfg.gee.modis_premask_qa:
+                        out_bands = ["LST_Day_1km", "LST_Night_1km"]
+                        handle_task(
+                            src.name,
+                            lambda c=col: c.map(lambda im: _premask_modis_lst(ee, im)).toBands().toInt16(),
+                            description=f"{prefix}_{src.task_stem}_{yr}",
+                            file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}_{yr}",
+                            scale=src.scale,
+                            manifest_args=(col, manifest_csv, out_bands),
+                        )
+                    else:
+                        handle_task(
+                            src.name,
+                            lambda c=col, dt_type=src.dtype: _cast_ee_image(c.toBands(), dt_type),
+                            description=f"{prefix}_{src.task_stem}_{yr}",
+                            file_prefix=f"{src.raw_subdir}/{src.file_prefix_stem}_{yr}",
+                            scale=src.scale,
+                            manifest_args=(col, manifest_csv, list(src.bands)),
+                        )
 
     if dry_run:
         summary = estimate_eecu_summary(cfg, sources, planned)

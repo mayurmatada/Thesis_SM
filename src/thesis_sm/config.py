@@ -103,6 +103,7 @@ class RegionConfig(BaseModel):
     name: str
     task_prefix: str | None = None
     bbox: tuple[float, float, float, float]  # [west, south, east, north]
+    snap_to_smap_9km: bool = True
     crs: str = "auto"
     resolution_m: float = 1000.0
     grid_shape: tuple[int, int] | None = None  # [height, width]
@@ -119,6 +120,14 @@ class RegionConfig(BaseModel):
         if not (-90.0 <= south <= 90.0 and -90.0 <= north <= 90.0):
             raise ValueError(f"Latitude out of bounds in bbox: {v}")
         return v
+
+    @model_validator(mode="after")
+    def _snap_bbox_to_smap_edges(self) -> "RegionConfig":
+        if self.snap_to_smap_9km:
+            from thesis_sm.grid import snap_bbox_to_smap_9km
+
+            self.bbox = snap_bbox_to_smap_9km(self.bbox)
+        return self
 
     @field_validator("resolution_m")
     @classmethod
@@ -230,13 +239,26 @@ class GEEConfig(BaseModel):
     polaris_scale_m: int = 30
     jrc_pre_reduce: bool = False
     jrc_reduce_scale_m: int = 250
+    s1_reduce_max_pixels: int = 256
+    cdl_reduce_max_pixels: int = 650
+    nlcd_reduce_max_pixels: int = 650
+    export_in_region_crs: bool = True
+    modis_premask_qa: bool = False
+    mcd43a4_scale_m: int = 463
     reuse_raw_dirs: list[Path] = Field(default_factory=list)
 
-    @field_validator("polaris_scale_m", "jrc_reduce_scale_m")
+    @field_validator("polaris_scale_m", "jrc_reduce_scale_m", "mcd43a4_scale_m")
     @classmethod
     def _validate_positive_scale(cls, v: int) -> int:
         if v <= 0:
             raise ValueError(f"GEE export scale must be > 0, got {v}")
+        return v
+
+    @field_validator("s1_reduce_max_pixels", "cdl_reduce_max_pixels", "nlcd_reduce_max_pixels")
+    @classmethod
+    def _validate_s1_max_pixels(cls, v: int) -> int:
+        if v < 16:
+            raise ValueError(f"reduce max_pixels must be >= 16, got {v}")
         return v
 
     def resolved_project_id(self) -> str | None:
@@ -345,6 +367,8 @@ class CompileConfig(BaseModel):
     step_4b_dyn: list[str] = Field(default_factory=lambda: list(DEFAULT_STEP_4B_DYN))
     step_4b_static: list[str] = Field(default_factory=lambda: list(DEFAULT_STEP_4B_STATIC))
     lst_4a_names: list[str] = Field(default_factory=lambda: list(DEFAULT_LST_4A_NAMES))
+    dynamic_dtype: Literal["float32", "float16"] = "float32"
+    lst_4a_dtype: Literal["float32", "float16"] = "float32"
 
 
 class PipelineConfig(BaseModel):
