@@ -4,6 +4,7 @@ region:
   name: Oklahoma
   task_prefix: OK
   bbox: [-98.8, 35.8, -95.7, 37.3]  # [west, south, east, north]
+  snap_to_smap_9km: false
   crs: "EPSG:32614"
   resolution_m: 1000.0
   grid_shape: [167, 278]

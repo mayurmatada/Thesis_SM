@@ -25,8 +25,13 @@ gee:
   drive_folder: Oklahoma_Ext_Satellite_Raw
   rclone_remote: gdrive
   max_pixels: 1e13
-  polaris_scale_m: 90
+  polaris_scale_m: 250
   jrc_pre_reduce: true
+  jrc_reduce_scale_m: 250
+  s1_reduce_max_pixels: 256
+  export_in_region_crs: true
+  modis_premask_qa: true
+  mcd43a4_scale_m: 927
 
 datasets:
   enabled:

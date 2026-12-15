@@ -1,0 +1,68 @@
+# Champion (P5) region configuration generated from station_map.html
+# Save to: configs/full_upper.yaml
+
+region:
+  name: Full_Upper
+  task_prefix: null
+  bbox: [-103.257261, 31.707438, -94.481328, 37.077278]
+  snap_to_smap_9km: true
+  crs: auto
+  resolution_m: 1000.0
+  grid_shape: null
+  unet_pad_multiple: 16
+
+time:
+  start_date: "2015-03-31"
+  end_date: "2025-12-31"
+  target_utc_time: "13:30"
+  overpass_window_utc: ["12:00", "15:00"]
+  ismn_match_policy: window_mean
+  nearest_max_offset_min: 90
+
+gee:
+  project_id: thesis-sm
+  drive_folder: null
+  rclone_remote: gdrive
+  max_pixels: 1e13
+
+datasets:
+  enabled:
+    - POLARIS
+    - DEM_GLO30
+    - JRC_Water
+    - SMAP_L4
+    - ERA5_Land
+    - Daymet_V4
+    - MODIS_MOD11A1
+    - MODIS_MYD11A1
+    - MODIS_MCD43A4
+    - MODIS_MCD43A4_SWIR
+    - SMAP_L4_Fluxes
+    - ERA5_Land_Fluxes
+    - Sentinel1_SAR
+  extra_sources: []
+
+ground:
+  ismn_parquet: Data/Shared/Ground_SM/ISMN_ground_data.parquet
+  primary_networks: auto
+  cosmos_networks: []
+  excluded_networks: [PBO_H2O, COSMOS]
+  dead_stations: {}
+  surface_max_depth_from_m: 0.05
+  surface_max_depth_to_m: 0.10
+  frozen_temp_thresh_c: 1.5
+  sm_valid_range: [0.0, 0.70]
+  extra_holdouts: []
+
+processing:
+  nbar_causal: false
+  overwrite: false
+
+compile:
+  block_size_km: 40
+  n_folds: 5
+  fold_seed: 42
+  chunk_t: 256
+  log_static_channels: []
+  dynamic_dtype: float16
+  lst_4a_dtype: float16

@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Unattended Azure VM bootstrap script for streaming Full_Upper + High_dens_texas processing.
+# Logs progress to /tmp/thesis_sm_progress.log.
+
+set -euo pipefail
+
+REPO_URL="https://github.com/mayurmatada/Thesis_SM.git"
+REPO_BRANCH="main"
+AUTO_POWEROFF=0
+LOG_FILE="/tmp/thesis_sm_progress.log"
+MIN_FREE_GB=400
+
+usage() {
+  cat <<'EOF'
+Usage: azure_vm_bootstrap.sh [OPTIONS]
+
+Options:
+  --repo-url <url>       Git repository URL
+  --repo-branch <branch> Git branch (default: main)
+  --auto-poweroff        Power off the VM after completion
+  -h, --help             Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --repo-url) REPO_URL="$2"; shift 2 ;;
+    --repo-branch) REPO_BRANCH="$2"; shift 2 ;;
+    --auto-poweroff) AUTO_POWEROFF=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+log() {
+  echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] $*" | tee -a "${LOG_FILE}"
+}
+
+export KMP_DUPLICATE_LIB_OK="TRUE"
+unset PYTORCH_CUDA_ALLOC_CONF || true
+
+log "=== Starting Azure VM Bootstrap ==="
+
+# 1. Prepare /mnt/work (prefer attached data disk if present, else /mnt NVMe temp disk)
+WORK_ROOT="/mnt/work"
+if [[ -b /dev/disk/azure/scsi1/lun0 ]]; then
+  log "Detected attached Azure data disk at /dev/disk/azure/scsi1/lun0; preparing /datadrive..."
+  if ! mountpoint -q /datadrive; then
+    sudo mkdir -p /datadrive
+    if ! sudo blkid /dev/disk/azure/scsi1/lun0 >/dev/null 2>&1; then
+      sudo mkfs.ext4 -F -m 1 /dev/disk/azure/scsi1/lun0
+    fi
+    sudo mount -o discard,defaults /dev/disk/azure/scsi1/lun0 /datadrive
+    sudo chown -R "$(id -u):$(id -g)" /datadrive
+  fi
+  sudo mkdir -p /datadrive/work /mnt
+  sudo chown -R "$(id -u):$(id -g)" /datadrive/work
+  if [[ ! -e /mnt/work ]]; then
+    sudo ln -s /datadrive/work /mnt/work
+  fi
+else
+  sudo mkdir -p /mnt/work
+  sudo chown -R "$(id -u):$(id -g)" /mnt/work
+fi
+
+FREE_KB="$(df -Pk /mnt/work | awk 'NR==2 {print $4}')"
+FREE_GB="$(( FREE_KB / 1024 / 1024 ))"
+log "Scratch workspace /mnt/work has ${FREE_GB} GB free (minimum required: ${MIN_FREE_GB} GB)."
+if (( FREE_GB < MIN_FREE_GB )); then
+  log "ERROR: Insufficient disk space at /mnt/work (${FREE_GB} GB < ${MIN_FREE_GB} GB)."
+  exit 1
+fi
+
+# 2. Install system packages
+log "Installing system dependencies (rclone, zstd, tmux, git, python3-venv, libgdal-dev)..."
+sudo apt-get update -qq
+sudo apt-get install -y -qq rclone zstd tmux git python3-venv python3-dev build-essential libgdal-dev curl
+
+if [[ ! -f "${HOME}/.config/rclone/rclone.conf" ]]; then
+  log "ERROR: Missing ~/.config/rclone/rclone.conf"
+  exit 1
+fi
+
+# 3. Clone & install Thesis_SM inside /mnt/work/Thesis_SM
+REPO_DIR="/mnt/work/Thesis_SM"
+if [[ -d "${REPO_DIR}/.git" ]]; then
+  log "Updating existing repo in ${REPO_DIR}..."
+  git -C "${REPO_DIR}" fetch --all --prune
+  git -C "${REPO_DIR}" checkout "${REPO_BRANCH}"
+  git -C "${REPO_DIR}" pull --ff-only origin "${REPO_BRANCH}"
+else
+  log "Cloning ${REPO_URL} (branch: ${REPO_BRANCH}) into ${REPO_DIR}..."
+  git clone --branch "${REPO_BRANCH}" --depth 1 "${REPO_URL}" "${REPO_DIR}"
+fi
+
+cd "${REPO_DIR}"
+if [[ ! -d ".venv" ]]; then
+  log "Creating Python virtual environment..."
+  python3 -m venv .venv
+fi
+.venv/bin/pip install --upgrade pip -q
+.venv/bin/pip install -e . -q
+
+# 4. Pull shared ground data (595 MB)
+log "Pulling Data/Shared/Ground_SM from gdrive:Thesis_SM_Regions/Shared_Ground/..."
+mkdir -p Data/Shared/Ground_SM
+rclone copy gdrive:Thesis_SM_Regions/Shared_Ground Data/Shared/Ground_SM --transfers 8 --progress
+
+# 5. Run streaming pipeline for Full_Upper + High_dens_texas
+N_CORES="$(nproc)"
+log "Starting thesis-sm stream-process with ${N_CORES} workers..."
+.venv/bin/thesis-sm stream-process \
+  --config configs/full_upper.yaml \
+  --extra-regions configs/high_dens_texas.yaml \
+  --source-remote gdrive:Full_Upper_Satellite_Raw \
+  --scratch-raw-dir /mnt/work/raw_scratch \
+  --sidecar-groups G3 G4 \
+  --with-mrms --mrms-workers "${N_CORES}" \
+  --prune-intermediate \
+  --upload-dest gdrive:Thesis_SM_Regions
+
+# 6. Write completion marker to Google Drive
+DONE_MSG="Completed stream-process for Full_Upper and High_dens_texas at $(date -u '+%Y-%m-%dT%H:%M:%SZ') on $(hostname) (${N_CORES} vCPUs)."
+printf '%s\n' "${DONE_MSG}" | rclone rcat gdrive:Thesis_SM_Regions/Full_Upper/_STREAM_DONE.txt
+log "Wrote completion marker to gdrive:Thesis_SM_Regions/Full_Upper/_STREAM_DONE.txt"
+log "=== Bootstrap Complete ==="
+
+if [[ "${AUTO_POWEROFF}" -eq 1 ]]; then
+  log "Auto-poweroff enabled; shutting down VM..."
+  sudo poweroff
+fi
