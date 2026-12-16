@@ -1143,6 +1143,11 @@ def prepare_downscale_dataset(
 
         tracker.stage(2, "Aligning ground station observations (ISMN + configured holdouts)")
         obs_df = load_aligned_ground_obs(cfg, grid, date_strs, valid_land_mask, folds, dyn_names, dyn_mm)
+        if obs_df.height == 0 and not cfg.ismn_parquet.exists():
+            raise FileNotFoundError(
+                f"Ground alignment produced 0 observations because ISMN parquet is missing: {cfg.ismn_parquet}. "
+                f"Stage or symlink Shared_Ground to {cfg.ismn_parquet.parent} before running prepare-downscale."
+            )
         _atomic_write_parquet(obs_df, out_dir / "ground_station_obs.parquet")
 
         tracker.stage(3, "Gridding ground_train.dat memmap")
