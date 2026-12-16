@@ -591,21 +591,37 @@ def run_fullmap_promotion_gate(
     df_hyb["pred_cal"] = mu_exact + (1.0 - w_arr) * a_unet_exact + w_arr * a_lgbm_sta
 
     lchamp = Path(locked_champ_dir)
+    if not (lchamp / "preds_fold_0.parquet").exists() and (lchamp / "cv5" / "preds_fold_0.parquet").exists():
+        lchamp = lchamp / "cv5"
+    is_default_ok_champ = (region_config is None) and (Path(locked_champ_dir) == DEFAULT_LOCKED_CHAMP_PREDS)
     if (lchamp / "preds_fold_0.parquet").exists():
         df_ref = pd.concat([pd.read_parquet(lchamp / f"preds_fold_{k}.parquet") for k in range(n_folds)], ignore_index=True)
-        champ_fold_map = DEFAULT_CHAMP_FOLD_UBRMSE
+        champ_fold_map = DEFAULT_CHAMP_FOLD_UBRMSE if is_default_ok_champ else None
     else:
         pdir = Path(rep.get("preds_dir", hdir))
+        if not (pdir / "preds_fold_0.parquet").exists() and (pdir / "cv5" / "preds_fold_0.parquet").exists():
+            pdir = pdir / "cv5"
         df_ref = pd.concat([pd.read_parquet(pdir / f"preds_fold_{k}.parquet") for k in range(n_folds)], ignore_index=True)
         champ_fold_map = None
+
+    if is_default_ok_champ:
+        eff_champ_ubrmse = champ_ubrmse
+        eff_champ_bias = champ_bias
+        eff_champ_r2_9km = champ_r2_9km
+    else:
+        ref_col = "pred_cal" if "pred_cal" in df_ref.columns else "pred"
+        e_ref = (df_ref[ref_col] - df_ref["obs"]).to_numpy(np.float64)
+        eff_champ_ubrmse = ubrmse(e_ref)
+        eff_champ_bias = float(np.mean(e_ref))
+        eff_champ_r2_9km = r2_9km_unet_only
 
     gate_res = _evaluate_six_gates(
         df_new=df_hyb,
         df_ref=df_ref,
         r2_9km_new=r2_9km_new,
-        champ_ubrmse=champ_ubrmse,
-        champ_bias=champ_bias,
-        champ_r2_9km=champ_r2_9km,
+        champ_ubrmse=eff_champ_ubrmse,
+        champ_bias=eff_champ_bias,
+        champ_r2_9km=eff_champ_r2_9km,
         champ_fold_ubrmse=champ_fold_map,
     )
     gate_res["stride"] = int(stride)

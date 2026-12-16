@@ -206,6 +206,8 @@ def run_exp05a_anomaly_hybrid(
 ) -> dict[str, Any]:
     """Train 5-fold anomaly LightGBM and score nested-CV `mu_hat_unet + (1-w)*a_unet + w*a_lgbm`."""
     pdir = Path(preds_dir)
+    if not (pdir / "preds_fold_0.parquet").exists() and (pdir / "cv5" / "preds_fold_0.parquet").exists():
+        pdir = pdir / "cv5"
     odir = Path(out_dir)
     odir.mkdir(parents=True, exist_ok=True)
     plog = Path(progress_log_path)

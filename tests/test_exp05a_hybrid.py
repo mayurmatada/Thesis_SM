@@ -102,6 +102,33 @@ class TestExp05aHybrid(unittest.TestCase):
         self.assertTrue(gate["gates"]["gate1_fold_improvement"]["pass"])
         self.assertTrue(gate["gates"]["gate4_r2_9km"]["pass"])
 
+    def test_run_exp05a_auto_resolves_cv5_subdir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "P5_exp"
+            cv5_dir = pdir / "cv5"
+            cv5_dir.mkdir(parents=True, exist_ok=True)
+            rng = np.random.default_rng(7)
+            for k in range(5):
+                df_k = pd.DataFrame(
+                    {
+                        "time_idx": np.arange(20),
+                        "fold": k,
+                        "network": "Mesonet",
+                        "station_id": f"ST{k}",
+                        "row": k + 1,
+                        "col": k + 2,
+                        "obs": 0.20 + 0.03 * rng.normal(size=20),
+                        "pred_cal": 0.20 + 0.02 * rng.normal(size=20),
+                        "smap": 0.20 + 0.04 * rng.normal(size=20),
+                    }
+                )
+                df_k.to_parquet(cv5_dir / f"preds_fold_{k}.parquet", index=False)
+            odir = root / "out"
+            rep = run_exp05a_anomaly_hybrid(pdir, out_dir=odir, n_folds=5, n_jobs=1)
+            self.assertEqual(Path(rep["preds_dir"]), cv5_dir)
+            self.assertTrue((odir / "exp05a_report.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

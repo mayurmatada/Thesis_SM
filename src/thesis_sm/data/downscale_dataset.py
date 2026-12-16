@@ -1075,8 +1075,20 @@ def _ensure_v2_raw_fp16_cache(compiled_dir: Path, out_dir: Path, overwrite: bool
     if "sin_doy" not in dyn_names or "cos_doy" not in dyn_names:
         return
     from thesis_sm.modeling.dataset import build_v2_raw_fp16_cache
+    from thesis_sm.modeling.pixel_climatology import (
+        PIXEL_Z_DYN_CHANNELS,
+        PIXEL_Z_LST_CHANNELS,
+        build_pixel_climatology,
+    )
 
     build_v2_raw_fp16_cache(compiled_dir, out_dir, overwrite=overwrite)
+    lst_names = base_meta.get("lst_recon_4a_names", [])
+    if (
+        (out_dir / "valid_land_mask.npy").exists()
+        and all(c in dyn_names for c in PIXEL_Z_DYN_CHANNELS)
+        and all(c in lst_names for c in PIXEL_Z_LST_CHANNELS)
+    ):
+        build_pixel_climatology(compiled_dir, out_dir, overwrite=overwrite)
 
 
 def prepare_downscale_dataset(
