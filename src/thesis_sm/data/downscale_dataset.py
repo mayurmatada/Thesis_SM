@@ -18,7 +18,12 @@ from thesis_sm.data.compile_dataset import _atomic_write_json, _streaming_fold_s
 from thesis_sm.data.ground_compile import _collect_streaming, _ts_parse_expr
 from thesis_sm.data.ground_mesonet import derive_mesonet_parquet
 from thesis_sm.grid import MasterGrid
-from thesis_sm.io_utils import apply_skew_transform, open_dynamic_base_memmap, open_lst_4a_memmap
+from thesis_sm.io_utils import (
+    apply_skew_transform,
+    evict_memmap_pages,
+    open_dynamic_base_memmap,
+    open_lst_4a_memmap,
+)
 from thesis_sm.progress import ProgressTracker
 
 LEGACY_PROTECTED_FILES: tuple[str, ...] = (
@@ -187,7 +192,7 @@ def compute_valid_land_mask(
         invalid |= ~np.isfinite(static_arr[sidx])
 
     t_len = int(meta["n_days"])
-    chunk_t = int(cfg.compile.chunk_t)
+    chunk_t = min(max(1, int(cfg.compile.chunk_t)), 64)
     dyn_check_pairs = [(dyn_names.index(name), name) for name in cfg.compile.step_4b_dyn]
     t_starts = list(range(0, t_len, chunk_t))
 
@@ -202,17 +207,22 @@ def compute_valid_land_mask(
         else t_starts
     )
 
+    is_mm = isinstance(dyn_mm, np.memmap)
     for t0 in it:
         t1 = min(t_len, t0 + chunk_t)
+        blk = dyn_mm[t0:t1]
         for c_idx, cname in dyn_check_pairs:
             if cname == "dSMAP_1d":
                 t0_eff = max(1, t0)
                 if t0_eff >= t1:
                     continue
-                sl = dyn_mm[t0_eff:t1, c_idx, :, :]
+                sl = blk[t0_eff - t0 :, c_idx, :, :]
             else:
-                sl = dyn_mm[t0:t1, c_idx, :, :]
+                sl = blk[:, c_idx, :, :]
             invalid |= np.any(~np.isfinite(sl), axis=0)
+        del blk
+        if is_mm:
+            evict_memmap_pages(dyn_mm, t0, t1)
 
     valid_land_mask = (land & (~invalid)).astype(bool)
     summary = {

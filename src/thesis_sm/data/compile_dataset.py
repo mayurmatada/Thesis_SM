@@ -18,7 +18,12 @@ import rasterio
 from thesis_sm.config import PipelineConfig
 from thesis_sm.data.registry import get_dynamic_compile_specs
 from thesis_sm.grid import MasterGrid
-from thesis_sm.io_utils import apply_skew_transform, open_dynamic_base_memmap, open_lst_4a_memmap
+from thesis_sm.io_utils import (
+    apply_skew_transform,
+    evict_memmap_pages,
+    open_dynamic_base_memmap,
+    open_lst_4a_memmap,
+)
 
 try:
     import netCDF4 as nc4
@@ -198,16 +203,28 @@ def compile_dynamic_base(
     dyn_dtype = np.dtype(cfg.compile.dynamic_dtype)
     dyn_path = out_dir / "dynamic_base.dat"
     dyn_mm = np.memmap(dyn_path, dtype=dyn_dtype, mode="w+", shape=(t_len, c_base, h, w))
-    for t0 in range(0, t_len, chunk_t):
-        dyn_mm[t0 : t0 + chunk_t] = np.nan
 
     doy = dates_pl.dt.ordinal_day().to_numpy().astype(np.float32)
     is_leap = dates_pl.dt.is_leap_year().to_numpy()
     angle = 2.0 * np.pi * doy / np.where(is_leap, 366.0, 365.0).astype(np.float32)
+    sin_vals = np.sin(angle).astype(dyn_dtype)
+    cos_vals = np.cos(angle).astype(dyn_dtype)
     sin_idx = dynamic_names.index("sin_doy")
     cos_idx = dynamic_names.index("cos_doy")
-    dyn_mm[:, sin_idx, :, :] = np.sin(angle)[:, None, None].astype(dyn_dtype)
-    dyn_mm[:, cos_idx, :, :] = np.cos(angle)[:, None, None].astype(dyn_dtype)
+
+    init_step = min(max(1, int(chunk_t)), 64)
+    total_dyn_gb = (t_len * c_base * h * w * dyn_dtype.itemsize) / 1e9
+    if total_dyn_gb >= 1.0:
+        _log_compile(
+            f"[{cfg.region.name}][compile_dynamic] Initializing dynamic_base.dat ({total_dyn_gb:.2f} GB) + sin/cos_doy..."
+        )
+    for t0 in range(0, t_len, init_step):
+        t1 = min(t0 + init_step, t_len)
+        dyn_mm[t0:t1] = np.nan
+        dyn_mm[t0:t1, sin_idx, :, :] = sin_vals[t0:t1, None, None]
+        dyn_mm[t0:t1, cos_idx, :, :] = cos_vals[t0:t1, None, None]
+        if total_dyn_gb >= 1.0:
+            evict_memmap_pages(dyn_mm, t0, t1)
     dyn_mm.flush()
 
     file_groups: dict[tuple[str, str], list[tuple[int, str]]] = defaultdict(list)
@@ -218,12 +235,16 @@ def compile_dynamic_base(
     t_yr0 = time.monotonic()
     _log_compile(f"[{cfg.region.name}][compile_dynamic] Writing {len(years)} years into dynamic_base.dat...")
     for y_idx, year in enumerate(years, start=1):
+        yr_indices = [idx for idx, d in enumerate(date_strs) if d.startswith(f"{year}-")]
         for (folder, pattern), ch_vars in file_groups.items():
             nc_path = cfg.proc_sat_dir / folder / pattern.format(year=year)
             if not nc_path.exists():
                 raise FileNotFoundError(f"Missing NetCDF: {nc_path}")
             _read_nc_into_memmap(nc_path, ch_vars, dyn_mm, date_to_idx, h, w)
-        dyn_mm.flush()
+        if yr_indices and total_dyn_gb >= 1.0:
+            evict_memmap_pages(dyn_mm, yr_indices[0], yr_indices[-1] + 1)
+        else:
+            dyn_mm.flush()
         gc.collect()
         elapsed = time.monotonic() - t_yr0
         eta = (elapsed / y_idx) * (len(years) - y_idx)
@@ -241,8 +262,12 @@ def compile_dynamic_base(
     lst_4a_path = out_dir / "lst_recon_4a.dat"
     if overwrite or not lst_4a_path.exists():
         lst_4a_mm = np.memmap(lst_4a_path, dtype=lst_4a_dtype, mode="w+", shape=(t_len, len(lst_4a_names), h, w))
-        for t0 in range(0, t_len, chunk_t):
-            lst_4a_mm[t0 : t0 + chunk_t] = np.nan
+        lst_gb = (t_len * len(lst_4a_names) * h * w * lst_4a_dtype.itemsize) / 1e9
+        for t0 in range(0, t_len, init_step):
+            t1 = min(t0 + init_step, t_len)
+            lst_4a_mm[t0:t1] = np.nan
+            if lst_gb >= 1.0:
+                evict_memmap_pages(lst_4a_mm, t0, t1)
         lst_4a_mm.flush()
         del lst_4a_mm
         gc.collect()
@@ -359,8 +384,12 @@ def compile_ground_targets(
 
     g_path = out_dir / "ground_ismn_train.dat"
     g_mm = np.memmap(g_path, dtype=np.float32, mode="w+", shape=(t_len, h, w))
+    g_gb = (t_len * h * w * 4) / 1e9
     for t0 in range(0, t_len, chunk_t):
-        g_mm[t0 : t0 + chunk_t] = np.nan
+        t1 = min(t0 + chunk_t, t_len)
+        g_mm[t0:t1] = np.nan
+        if g_gb >= 1.0:
+            evict_memmap_pages(g_mm, t0, t1)
     if pixel_daily.height > 0:
         g_mm[
             pixel_daily["time_idx"].to_numpy(),
@@ -490,6 +519,8 @@ def _streaming_fold_stats_multi(
                 fold_sum[k, f] += shifted.sum()
                 fold_sq[k, f] += np.dot(shifted, shifted)
         del blk
+        if isinstance(mm_arr, np.memmap):
+            evict_memmap_pages(mm_arr, t0, t1)
         if region_label and (idx_s == len(starts) or idx_s % max(1, len(starts) // 10) == 0):
             el = time.monotonic() - t0_wall
             eta = (el / idx_s) * (len(starts) - idx_s)
@@ -784,6 +815,8 @@ def verify_compiled_dataset(cfg: PipelineConfig, check_4b: bool = False) -> dict
         for i in range(len(dyn_names_list)):
             nan_counts[i] += int(np.isnan(blk[:, i, :, :][:, land]).sum())
         del blk
+        if isinstance(dyn_mm, np.memmap):
+            evict_memmap_pages(dyn_mm, t0, t1)
     nan_pcts = {
         name: 100.0 * int(nan_counts[i]) / max(total_land_per_ch, 1)
         for i, name in enumerate(dyn_names_list)

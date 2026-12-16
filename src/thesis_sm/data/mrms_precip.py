@@ -30,7 +30,7 @@ from tqdm import tqdm
 from thesis_sm.config import PipelineConfig
 from thesis_sm.eval.diagnostics import _atomic_write_json
 from thesis_sm.grid import MasterGrid
-from thesis_sm.io_utils import open_dynamic_base_memmap
+from thesis_sm.io_utils import evict_memmap_pages, open_dynamic_base_memmap
 from thesis_sm.modeling.runtime import FileProgressLogger
 
 MRMS_WINDOWS_HOURS: tuple[int, ...] = (6, 24, 72)
@@ -523,7 +523,7 @@ def ingest_mrms_qpe(
                 },
             )
             enc = {
-                f"prcp_{w}h": {"zlib": True, "complevel": 4, "dtype": "float32"}
+                f"prcp_{w}h": {"zlib": True, "complevel": 1, "dtype": "float32"}
                 for w in MRMS_WINDOWS_HOURS
             }
             tmp_nc = nc_path.with_suffix(".tmp.nc")
@@ -544,6 +544,72 @@ def ingest_mrms_qpe(
             }
 
     return {"out_dir": str(out_dir), "years": summary_years}
+
+
+def subset_mrms_from_parent_region(
+    parent_cfg: PipelineConfig,
+    child_cfg: PipelineConfig,
+    overwrite: bool = False,
+) -> bool:
+    """Slice yearly MRMS NetCDFs from an enclosing same-CRS parent region (avoids duplicate HTTP downloads).
+
+    Returns ``True`` if every required child year was populated from ``parent_cfg``, else ``False``.
+    """
+    parent_dir = default_mrms_processed_dir(parent_cfg)
+    if not parent_dir.exists():
+        return False
+    p_grid = MasterGrid.from_config(parent_cfg)
+    c_grid = MasterGrid.from_config(child_cfg)
+    if p_grid.crs != c_grid.crs or abs(p_grid.resolution_m - c_grid.resolution_m) > 1e-3:
+        return False
+
+    res = float(p_grid.resolution_m)
+    col_off_f = (c_grid.origin_x - p_grid.origin_x) / res
+    row_off_f = (p_grid.origin_y - c_grid.origin_y) / res
+    col_off = int(round(col_off_f))
+    row_off = int(round(row_off_f))
+    if abs(col_off_f - col_off) > 1e-3 or abs(row_off_f - row_off) > 1e-3:
+        return False
+    if col_off < 0 or row_off < 0 or col_off + c_grid.width > p_grid.width or row_off + c_grid.height > p_grid.height:
+        return False
+
+    d0 = pd.Timestamp(child_cfg.time.start_date)
+    d1 = pd.Timestamp(child_cfg.time.end_date)
+    years = list(range(int(d0.year), int(d1.year) + 1))
+    for yr in years:
+        if not (parent_dir / f"mrms_qpe_1km_{yr}.nc").exists():
+            return False
+
+    out_dir = default_mrms_processed_dir(child_cfg)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    r0, r1 = row_off, row_off + c_grid.height
+    c0, c1 = col_off, col_off + c_grid.width
+    try:
+        for yr in years:
+            out_nc = out_dir / f"mrms_qpe_1km_{yr}.nc"
+            if out_nc.exists() and not overwrite:
+                continue
+            src_nc = parent_dir / f"mrms_qpe_1km_{yr}.nc"
+            with xr.open_dataset(src_nc) as ds:
+                sub = ds.isel(y=slice(r0, r1), x=slice(c0, c1)).load()
+            sub = sub.assign_coords(y=c_grid.y_coords, x=c_grid.x_coords)
+            enc = {
+                f"prcp_{w}h": {"zlib": True, "complevel": 1, "dtype": "float32"}
+                for w in MRMS_WINDOWS_HOURS
+                if f"prcp_{w}h" in sub.data_vars
+            }
+            tmp_nc = out_nc.with_suffix(".tmp.nc")
+            sub.to_netcdf(tmp_nc, encoding=enc)
+            sub.close()
+            os.replace(tmp_nc, out_nc)
+    except Exception:
+        return False
+    print(
+        f"[MRMS] Sliced {len(years)} yearly NCs for {child_cfg.region.name} from parent {parent_cfg.region.name} "
+        f"(rows={r0}:{r1}, cols={c0}:{c1})",
+        flush=True,
+    )
+    return True
 
 
 def _resolve_compute_device(use_gpu: bool = True) -> tuple[Any, str]:
@@ -658,13 +724,17 @@ def build_mrms_feature_cache(
 
     date_to_idx = {d: i for i, d in enumerate(dates)}
     n_ch = len(MRMS_CHANNEL_NAMES)
+    eff_chunk_t = min(max(1, int(chunk_t)), 64) if (h * w) > 200_000 else max(1, int(chunk_t))
     tmp_dat = sidecar_dir / f"{MRMS_DAT_NAME}.tmp"
     mm = np.memmap(tmp_dat, dtype=np.float16, mode="w+", shape=(n_days, n_ch, h, w))
+    mm_gb = (n_days * n_ch * h * w * 2) / 1e9
     # Initialize in chunks to avoid giant single-allocation page faults
-    for t0 in range(0, n_days, chunk_t):
-        t1 = min(n_days, t0 + chunk_t)
+    for t0 in range(0, n_days, eff_chunk_t):
+        t1 = min(n_days, t0 + eff_chunk_t)
         mm[t0:t1, 0::2] = np.float16(np.nan)
         mm[t0:t1, 1::2] = np.float16(0.0)
+        if mm_gb >= 1.0:
+            evict_memmap_pages(mm, t0, t1)
 
     tier_counts: dict[str, dict[str, int]] = {
         f"{win}h": {"missing": 0, "primary": 0, "fallback": 0} for win in MRMS_WINDOWS_HOURS
@@ -672,7 +742,7 @@ def build_mrms_feature_cache(
 
     # --- Stage 1/3: Stream yearly NetCDFs directly into fp16 memmap (low RAM) ---
     t_s1 = time.monotonic()
-    n_chunks = int(np.ceil(n_days / max(1, chunk_t)))
+    n_chunks = int(np.ceil(n_days / eff_chunk_t))
     total_steps = len(nc_files) + n_chunks * 2
     step_done = 0
 
@@ -713,9 +783,9 @@ def build_mrms_feature_cache(
         ch_v72 = MRMS_CHANNEL_NAMES.index("mrms_valid_72h")
         derived_72h_days = 0
 
-        chunk_starts = list(range(0, n_days, chunk_t))
+        chunk_starts = list(range(0, n_days, eff_chunk_t))
         for t0 in tqdm(chunk_starts, desc="[2/3] Derive missing 72h", disable=not show_progress, unit="chunk"):
-            t1 = min(n_days, t0 + chunk_t)
+            t1 = min(n_days, t0 + eff_chunk_t)
             lo = max(0, t0 - 2)
             p24_sl = np.asarray(mm[lo:t1, ch_p24], dtype=np.float32)
             v24_sl = np.asarray(mm[lo:t1, ch_v24], dtype=np.float32) > 0.5
@@ -739,6 +809,8 @@ def build_mrms_feature_cache(
             if modified:
                 mm[t0:t1, ch_p72] = p72_sl.astype(np.float16)
                 mm[t0:t1, ch_v72] = v72_sl.astype(np.float16)
+            if mm_gb >= 1.0:
+                evict_memmap_pages(mm, t0, t1)
             step_done += 1
             prog.step(step_done, note=f"stage2 days {t0}..{t1 - 1}")
         mm.flush()
@@ -790,7 +862,7 @@ def build_mrms_feature_cache(
                 disable=not show_progress,
                 unit="chunk",
             ):
-                t1 = min(n_days, t0 + chunk_t)
+                t1 = min(n_days, t0 + eff_chunk_t)
                 slab = np.asarray(mm[t0:t1], dtype=np.float32)  # (dt, 6, H, W)
                 dt_len = t1 - t0
                 v12_sl = is_v12_day[t0:t1]
@@ -864,6 +936,11 @@ def build_mrms_feature_cache(
                                 dm_sum_dd[era_id] += float((dv * dv).sum())
                                 dm_sum_md[era_id] += float((mv * dv).sum())
 
+                del slab, dm_sl
+                if mm_gb >= 1.0:
+                    evict_memmap_pages(mm, t0, t1)
+                if dm_mm is not None and isinstance(dm_mm, np.memmap):
+                    evict_memmap_pages(dm_mm, t0, t1)
                 step_done += 1
                 prog.step(step_done, note=f"stage3 days {t0}..{t1 - 1}")
         finally:
@@ -1006,14 +1083,15 @@ def verify_mrms_feature_cache(
     ch_sum = np.zeros(n_ch, dtype=np.float64)
     ch_max = np.full(n_ch, -np.inf, dtype=np.float64)
 
-    chunk_starts = list(range(0, n_days, max(1, chunk_t)))
+    eff_ver_chunk = min(max(1, int(chunk_t)), 64) if (h * w) > 200_000 else max(1, int(chunk_t))
+    chunk_starts = list(range(0, n_days, eff_ver_chunk))
     try:
         with FileProgressLogger("verify-mrms-features", total=len(chunk_starts) + 1, log_path=progress_log_path) as prog:
             for c_i, t0 in enumerate(
                 tqdm(chunk_starts, desc=f"[1/2] Scan memmap ({'GPU' if torch_mod else 'CPU'})", disable=not show_progress, unit="chunk"),
                 start=1,
             ):
-                t1 = min(n_days, t0 + chunk_t)
+                t1 = min(n_days, t0 + eff_ver_chunk)
                 slab = np.asarray(mm[t0:t1], dtype=np.float32).reshape(t1 - t0, n_ch, -1)
                 if torch_mod is not None and dev is not None and t_land_idx is not None:
                     sl_gpu = torch_mod.from_numpy(slab).to(dev, non_blocking=True).index_select(2, t_land_idx)
@@ -1051,6 +1129,9 @@ def verify_mrms_feature_cache(
                                 vals = arr[fin]
                                 ch_sum[i] += float(vals.astype(np.float64).sum())
                                 ch_max[i] = max(ch_max[i], float(vals.max()))
+                del slab
+                if actual_bytes >= 1_000_000_000:
+                    evict_memmap_pages(mm, t0, t1)
                 prog.step(c_i, note=f"days {t0}..{t1 - 1}")
 
             stats: dict[str, Any] = {}

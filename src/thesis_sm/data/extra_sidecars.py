@@ -136,13 +136,14 @@ if _HAS_NUMBA:
                     m2[out_i, r, col] = m2_cur
 
     @njit(parallel=True, nogil=True, cache=True)
-    def _s1_orbit_means_numba(
+    def _s1_orbit_means_chunk_numba(
         vv_asc: np.ndarray,
         vh_asc: np.ndarray,
         vv_desc: np.ndarray,
         vh_desc: np.ndarray,
         valid_land: np.ndarray,
-        mu_out: np.ndarray,
+        sum_acc: np.ndarray,
+        cnt_acc: np.ndarray,
     ) -> None:
         t_len, h, w = vv_asc.shape
         hw = h * w
@@ -150,19 +151,15 @@ if _HAS_NUMBA:
             r = idx // w
             c = idx % w
             if not valid_land[r, c]:
-                mu_out[0, r, c] = 0.0
-                mu_out[1, r, c] = 0.0
-                mu_out[2, r, c] = 0.0
-                mu_out[3, r, c] = 0.0
                 continue
-            s0 = 0.0
-            n0 = 0
-            s1 = 0.0
-            n1 = 0
-            s2 = 0.0
-            n2 = 0
-            s3 = 0.0
-            n3 = 0
+            s0 = sum_acc[0, r, c]
+            n0 = cnt_acc[0, r, c]
+            s1 = sum_acc[1, r, c]
+            n1 = cnt_acc[1, r, c]
+            s2 = sum_acc[2, r, c]
+            n2 = cnt_acc[2, r, c]
+            s3 = sum_acc[3, r, c]
+            n3 = cnt_acc[3, r, c]
             for t in range(t_len):
                 v = float(vv_asc[t, r, c])
                 if math.isfinite(v):
@@ -180,10 +177,14 @@ if _HAS_NUMBA:
                 if math.isfinite(v):
                     s3 += v
                     n3 += 1
-            mu_out[0, r, c] = s0 / n0 if n0 > 0 else 0.0
-            mu_out[1, r, c] = s1 / n1 if n1 > 0 else 0.0
-            mu_out[2, r, c] = s2 / n2 if n2 > 0 else 0.0
-            mu_out[3, r, c] = s3 / n3 if n3 > 0 else 0.0
+            sum_acc[0, r, c] = s0
+            cnt_acc[0, r, c] = n0
+            sum_acc[1, r, c] = s1
+            cnt_acc[1, r, c] = n1
+            sum_acc[2, r, c] = s2
+            cnt_acc[2, r, c] = n2
+            sum_acc[3, r, c] = s3
+            cnt_acc[3, r, c] = n3
 
     @njit(parallel=True, nogil=True, cache=True)
     def _s1_locf_chunk_numba(
@@ -489,9 +490,14 @@ def compute_fold_strict_scalers(
     m2_b = np.zeros((n_buckets, n_c), dtype=np.float64)
 
     t_total = arr.shape[0]
+    is_mm = isinstance(arr, np.memmap)
     for t0 in range(0, t_total, chunk_t):
-        blk = np.ascontiguousarray(arr[t0 : min(t0 + chunk_t, t_total)], dtype=np.float32)
+        t1 = min(t0 + chunk_t, t_total)
+        blk = np.ascontiguousarray(arr[t0:t1], dtype=np.float32)
         _accum_fold_stats_4d_numba(blk, fold_map, is_log1p, is_identity, n_buckets, cnt, mean_b, m2_b)
+        del blk
+        if is_mm:
+            evict_memmap_pages(arr, t0, t1)
 
     scalers = {}
     for val_fold in range(n_f):
@@ -550,9 +556,14 @@ def compute_pixel_clim_stats(
         mean_acc = np.zeros((n_out, h, w), dtype=np.float64)
         m2_acc = np.zeros((n_out, h, w), dtype=np.float64)
         v_mask = np.ascontiguousarray(valid_land_mask, dtype=np.bool_)
+        is_mm = isinstance(arr, np.memmap)
         for t0 in range(0, t_total, chunk_t):
-            blk = np.ascontiguousarray(arr[t0 : min(t0 + chunk_t, t_total)], dtype=np.float32)
+            t1 = min(t0 + chunk_t, t_total)
+            blk = np.ascontiguousarray(arr[t0:t1], dtype=np.float32)
             _accum_pixel_clim_4d_numba(blk, c_sel, v_mask, cnt, mean_acc, m2_acc)
+            del blk
+            if is_mm:
+                evict_memmap_pages(arr, t0, t1)
         means = np.where((cnt > 0) & v_mask[None, :, :], mean_acc, 0.0).astype(np.float32)
         var = np.where(cnt > 1, m2_acc / np.maximum(cnt, 1), 1.0)
         stds = np.sqrt(np.maximum(var, 1e-6))
@@ -597,8 +608,24 @@ def compute_causal_s1_locf(
         vvd32 = np.asarray(vv_desc, dtype=np.float32)
         vhd32 = np.asarray(vh_desc, dtype=np.float32)
         v_mask = np.ascontiguousarray(valid_land_mask, dtype=np.bool_)
-        mu = np.zeros((4, h, w), dtype=np.float64)
-        _s1_orbit_means_numba(vva32, vha32, vvd32, vhd32, v_mask, mu)
+        chunk_t = min(64, max(1, t_len))
+
+        # Sequential time-chunked orbit mean accumulation avoids 31.7 GB random page-fault thrashing
+        sum_acc = np.zeros((4, h, w), dtype=np.float64)
+        cnt_acc = np.zeros((4, h, w), dtype=np.int64)
+        for t0 in range(0, t_len, chunk_t):
+            t1 = min(t0 + chunk_t, t_len)
+            c_vva = np.ascontiguousarray(vva32[t0:t1], dtype=np.float32)
+            c_vha = np.ascontiguousarray(vha32[t0:t1], dtype=np.float32)
+            c_vvd = np.ascontiguousarray(vvd32[t0:t1], dtype=np.float32)
+            c_vhd = np.ascontiguousarray(vhd32[t0:t1], dtype=np.float32)
+            _s1_orbit_means_chunk_numba(c_vva, c_vha, c_vvd, c_vhd, v_mask, sum_acc, cnt_acc)
+            del c_vva, c_vha, c_vvd, c_vhd
+            for orb in (vv_asc, vh_asc, vv_desc, vh_desc):
+                if isinstance(orb, np.memmap):
+                    evict_memmap_pages(orb, t0, t1)
+        mu = np.where(cnt_acc > 0, sum_acc / np.maximum(cnt_acc, 1), 0.0).astype(np.float64)
+        del sum_acc, cnt_acc
 
         last_vv = np.zeros((h, w), dtype=np.float64)
         last_vh = np.zeros((h, w), dtype=np.float64)
@@ -606,17 +633,21 @@ def compute_causal_s1_locf(
         seen = np.zeros((h, w), dtype=np.bool_)
         days_since = np.full((h, w), float(max_days_since), dtype=np.float64)
 
-        chunk_t = min(256, max(1, t_len))
         buf_f32 = np.empty((chunk_t, 5, h, w), dtype=np.float32)
+        out_is_mm = isinstance(out, np.memmap)
         for t0 in range(0, t_len, chunk_t):
             t1 = min(t0 + chunk_t, t_len)
             dt = t1 - t0
+            c_vva = np.ascontiguousarray(vva32[t0:t1], dtype=np.float32)
+            c_vha = np.ascontiguousarray(vha32[t0:t1], dtype=np.float32)
+            c_vvd = np.ascontiguousarray(vvd32[t0:t1], dtype=np.float32)
+            c_vhd = np.ascontiguousarray(vhd32[t0:t1], dtype=np.float32)
             sub_out = buf_f32[:dt]
             _s1_locf_chunk_numba(
-                vva32[t0:t1],
-                vha32[t0:t1],
-                vvd32[t0:t1],
-                vhd32[t0:t1],
+                c_vva,
+                c_vha,
+                c_vvd,
+                c_vhd,
                 v_mask,
                 mu,
                 last_vv,
@@ -627,7 +658,13 @@ def compute_causal_s1_locf(
                 float(max_days_since),
                 sub_out,
             )
+            del c_vva, c_vha, c_vvd, c_vhd
             out[t0:t1] = sub_out.astype(np.float16)
+            if out_is_mm:
+                evict_memmap_pages(out, t0, t1)
+            for orb in (vv_asc, vh_asc, vv_desc, vh_desc):
+                if isinstance(orb, np.memmap):
+                    evict_memmap_pages(orb, t0, t1)
         return out
 
     def _orbit_anom(x: np.ndarray) -> np.ndarray:

@@ -26,6 +26,7 @@ from thesis_sm.data.mrms_precip import (
     build_mrms_feature_cache,
     default_mrms_processed_dir,
     ingest_mrms_qpe,
+    subset_mrms_from_parent_region,
     verify_mrms_feature_cache,
 )
 from thesis_sm.data.process_satellite import (
@@ -466,13 +467,19 @@ def stream_process_regions(
                     verify_compiled_dataset(cfg, check_4b=False)
 
             elif stage == "mrms":
-                for cfg in all_cfgs:
+                for reg_i, cfg in enumerate(all_cfgs):
                     _log_progress(f"STEP stage=mrms region={cfg.region.name} op=ingest+cache+verify")
                     _ensure_valid_land_mask(cfg)
-                    ingest_mrms_qpe(cfg, workers=mrms_workers, overwrite=overwrite)
+                    reused = (
+                        reg_i > 0
+                        and subset_mrms_from_parent_region(all_cfgs[0], cfg, overwrite=overwrite)
+                    )
+                    if not reused:
+                        ingest_mrms_qpe(cfg, workers=mrms_workers, overwrite=overwrite)
                     build_mrms_feature_cache(cfg, overwrite=overwrite)
                     verify_mrms_feature_cache(cfg)
-                    if prune_intermediate:
+                if prune_intermediate:
+                    for cfg in all_cfgs:
                         mrms_dir = default_mrms_processed_dir(cfg)
                         if mrms_dir.exists():
                             for nc_file in mrms_dir.glob("*.nc"):
