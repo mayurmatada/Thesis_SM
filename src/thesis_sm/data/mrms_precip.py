@@ -6,6 +6,7 @@ import datetime as dt
 import gzip
 import json
 import os
+import random
 import re
 import tempfile
 import threading
@@ -205,7 +206,7 @@ def _get_http_session() -> requests.Session:
     return sess
 
 
-def _download_bytes(url: str, timeout_s: float = 20.0, max_retries: int = 3) -> bytes | None:
+def _download_bytes(url: str, timeout_s: float = 25.0, max_retries: int = 5) -> bytes | None:
     """Download URL bytes via keep-alive session, returning `None` on HTTP 404 and retrying transient failures."""
     sess = _get_http_session()
     for attempt in range(max_retries):
@@ -215,13 +216,18 @@ def _download_bytes(url: str, timeout_s: float = 20.0, max_retries: int = 3) -> 
                 return resp.content
             if resp.status_code == 404:
                 return None
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
-                time.sleep(min(8.0, 0.75 * (2**attempt)))
+            if resp.status_code in (403, 429, 500, 502, 503, 504) and attempt + 1 < max_retries:
+                ra = resp.headers.get("Retry-After")
+                try:
+                    base_sleep = float(ra) if ra is not None else min(16.0, 1.0 * (2**attempt))
+                except ValueError:
+                    base_sleep = min(16.0, 1.0 * (2**attempt))
+                time.sleep(max(0.5, base_sleep * random.uniform(0.6, 1.4)))
                 continue
             return None
         except (requests.RequestException, TimeoutError, OSError):
             if attempt + 1 < max_retries:
-                time.sleep(min(8.0, 0.75 * (2**attempt)))
+                time.sleep(min(16.0, 1.0 * (2**attempt)) * random.uniform(0.6, 1.4))
                 continue
             return None
     return None
@@ -484,7 +490,9 @@ def ingest_mrms_qpe(
             ]
             day_done_count: dict[int, int] = {t_i: 0 for t_i in range(n_t)}
 
-            with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+            # Cap pre-2021 IEM mtarchive years to <=3 workers to avoid per-IP rate limits; keep full workers for AWS S3.
+            yr_workers = min(max(1, int(workers)), 3) if int(yr) <= 2020 else max(1, int(workers))
+            with ThreadPoolExecutor(max_workers=yr_workers) as ex:
                 fut_map = {
                     ex.submit(_fetch_one_day_window, d_str, w_hr, grid, cutoff_hour, src_dir_p): (t_i, d_str, w_hr)
                     for t_i, d_str, w_hr in tasks
