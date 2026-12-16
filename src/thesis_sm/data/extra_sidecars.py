@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover
 
 def _gdal_env(num_threads: int | str = "ALL_CPUS") -> rasterio.Env:
     """Return a rasterio GDAL environment configured for multi-threaded LZW/warp I/O."""
-    return rasterio.Env(GDAL_NUM_THREADS=str(num_threads), GDAL_CACHEMAX=256)
+    return rasterio.Env(GDAL_NUM_THREADS=str(num_threads), GDAL_CACHEMAX=512)
 
 
 def _alloc_nan_memmap(path: Path, shape: tuple[int, ...], dtype: Any = np.float16, chunk_t: int = 256) -> np.memmap:
@@ -58,7 +58,17 @@ def _read_bands_once(src: rasterio.DatasetReader, band_indices: Sequence[int]) -
     uniq = sorted({int(b) for b in band_indices})
     if not uniq:
         return np.empty((0, src.height, src.width), dtype=np.float32), {}
-    if len(uniq) == src.count and uniq[0] == 1 and uniq[-1] == src.count:
+    if src.interleaving == rasterio.enums.Interleaving.pixel and len(uniq) > 1:
+        # Reading band subsets across the full raster on a pixel-interleaved GeoTIFF thrashes
+        # GDAL's block cache and re-decompresses every tile up to len(uniq) times.
+        # Iterating native spatial blocks (e.g. 256x256) decompresses each tile exactly ONCE.
+        raw = np.empty((len(uniq), src.height, src.width), dtype=src.dtypes[0])
+        for _, win in src.block_windows(1):
+            r0, r1 = int(win.row_off), int(win.row_off + win.height)
+            c0, c1 = int(win.col_off), int(win.col_off + win.width)
+            raw[:, r0:r1, c0:c1] = src.read(uniq, window=win)
+        pos = {b: i for i, b in enumerate(uniq)}
+    elif len(uniq) == src.count and uniq[0] == 1 and uniq[-1] == src.count:
         raw = src.read()
         pos = {b: b - 1 for b in uniq}
     else:
