@@ -370,6 +370,65 @@ class TestSatelliteProcessors(unittest.TestCase):
                 np.testing.assert_allclose(ds["flux"].values[0][~wmask], 5.0, atol=1e-4)
                 self.assertTrue(np.isnan(ds["flux"].values[1]).all())
 
+    def test_multi_tile_polaris_daymet_and_modis_nbar_full_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, grid = _make_cfg(Path(tmp), start="2020-06-01", end="2020-06-01")
+            wmask = np.zeros((grid.height, grid.width), dtype=bool)
+            w_mid = grid.width // 2
+            tf_l = grid.transform
+            tf_r = rasterio.Affine(
+                grid.transform.a, grid.transform.b, grid.transform.c + w_mid * grid.transform.a,
+                grid.transform.d, grid.transform.e, grid.transform.f,
+            )
+
+            # 1) POLARIS split into 2 horizontal tiles
+            pol_l = np.stack([np.full((grid.height, w_mid), v, dtype="float32") for v in (40.0, 20.0, 1.325, -1.0)])
+            pol_r = np.stack([np.full((grid.height, grid.width - w_mid), v, dtype="float32") for v in (30.0, 30.0, 1.59, -1.5)])
+            _write_tif(cfg.raw_sat_dir / "POLARIS" / "polaris_0_5_30m-0000000000-0000000000.tif", pol_l, grid.crs, tf_l)
+            _write_tif(cfg.raw_sat_dir / "POLARIS" / "polaris_0_5_30m-0000000000-0000016384.tif", pol_r, grid.crs, tf_r)
+            with redirect_stdout(io.StringIO()):
+                process_polaris(cfg, grid, wmask, overwrite=True)
+            with rasterio.open(cfg.static_dir / "polaris_soil_1km.tif") as src:
+                sand = src.read(1)
+            self.assertTrue(np.isfinite(sand).all())
+            np.testing.assert_allclose(sand[:, :w_mid], 40.0, atol=1e-3)
+            np.testing.assert_allclose(sand[:, w_mid:], 30.0, atol=1e-3)
+
+            # 2) Daymet split into 2 horizontal tiles
+            d_descs = [f"2020_06_01_{v}" for v in ("prcp", "tmax", "tmin", "srad", "vp", "swe")]
+            dm_l = np.stack([np.full((grid.height, w_mid), v, dtype="float32") for v in (5.0, 25.0, 12.0, 200.0, 1000.0, 0.0)])
+            dm_r = np.stack([np.full((grid.height, grid.width - w_mid), v, dtype="float32") for v in (12.0, 25.0, 12.0, 200.0, 1000.0, 0.0)])
+            _write_tif(cfg.raw_sat_dir / "Daymet_V4" / "daymet_v4_2020-0000000000-0000000000.tif", dm_l, grid.crs, tf_l, d_descs)
+            _write_tif(cfg.raw_sat_dir / "Daymet_V4" / "daymet_v4_2020-0000000000-0000000768.tif", dm_r, grid.crs, tf_r, d_descs)
+            with redirect_stdout(io.StringIO()):
+                process_daymet(cfg, grid, wmask, overwrite=True)
+            with xr.open_dataset(cfg.proc_sat_dir / "Daymet" / "daymet_1km_2020.nc") as ds_dm:
+                prcp = ds_dm["prcp"].values[0]
+            self.assertTrue(np.isfinite(prcp).all())
+            np.testing.assert_allclose(prcp[:, :w_mid], 5.0, atol=1e-3)
+            np.testing.assert_allclose(prcp[:, w_mid:], 12.0, atol=1e-3)
+
+            # 3) MODIS NBAR split into 2 horizontal tiles
+            n_descs = [
+                "2020_06_01_Nadir_Reflectance_Band1",
+                "2020_06_01_Nadir_Reflectance_Band2",
+                "2020_06_01_Nadir_Reflectance_Band3",
+                "2020_06_01_BRDF_Albedo_Band_Mandatory_Quality_Band1",
+                "2020_06_01_BRDF_Albedo_Band_Mandatory_Quality_Band2",
+                "2020_06_01_BRDF_Albedo_Band_Mandatory_Quality_Band3",
+            ]
+            nb_l = np.stack([np.full((grid.height, w_mid), v, dtype="int16") for v in (1000, 3000, 500, 0, 0, 0)])
+            nb_r = np.stack([np.full((grid.height, grid.width - w_mid), v, dtype="int16") for v in (1000, 5000, 500, 0, 0, 0)])
+            _write_tif(cfg.raw_sat_dir / "MODIS_MCD43A4" / "mcd43a4_2020_H1-0000000000-0000000000.tif", nb_l, grid.crs, tf_l, n_descs)
+            _write_tif(cfg.raw_sat_dir / "MODIS_MCD43A4" / "mcd43a4_2020_H1-0000000000-0000001536.tif", nb_r, grid.crs, tf_r, n_descs)
+            with redirect_stdout(io.StringIO()):
+                process_modis_nbar(cfg, grid, wmask, overwrite=True)
+            with xr.open_dataset(cfg.proc_sat_dir / "MODIS_NBAR" / "modis_nbar_1km_2020.nc") as ds_nb:
+                ndvi = ds_nb["NDVI"].values[0]
+            self.assertTrue(np.isfinite(ndvi).all())
+            np.testing.assert_allclose(ndvi[:, :w_mid], 0.5, atol=1e-3)
+            np.testing.assert_allclose(ndvi[:, w_mid:], 4.0 / 6.0, atol=1e-3)
+
 
 if __name__ == "__main__":
     unittest.main()

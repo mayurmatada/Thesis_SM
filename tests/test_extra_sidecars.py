@@ -414,6 +414,89 @@ class TestExtraSidecarsAndGate(unittest.TestCase):
             g2_mm = np.memmap(g2_dir / "cdl_nlcd.dat", dtype=np.float16, mode="r", shape=(3, 6, h, w))
             self.assertTrue(np.allclose(g2_mm[:, 5], 0.4, atol=1e-2))
 
+    def test_swir_flux_mosaics_multi_tile_pixel_interleaved_geotiffs(self) -> None:
+        from thesis_sm.io_utils import read_bands_fast, tif_intersects_grid
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            cfg = load_config("configs/oklahoma_extra.yaml")
+            cfg.time.start_date = "2020-01-01"
+            cfg.time.end_date = "2020-01-01"
+            cfg.data_root = tdir / "Data"
+            cfg.compile.n_folds = 2
+
+            h, w = 4, 6
+            cfg.region.grid_shape = (h, w)
+            grid = MasterGrid.from_config(cfg)
+            cdir = cfg.compiled_dir
+            cdir.mkdir(parents=True, exist_ok=True)
+            np.save(cdir / "spatial_folds.npy", np.zeros((h, w), dtype=np.int32))
+            np.save(cdir / "static_1km.npy", np.ones((2, h, w), dtype=np.float32))
+            cfg.raw_sat_dir.mkdir(parents=True, exist_ok=True)
+            cfg.manifest_dir.mkdir(parents=True, exist_ok=True)
+
+            tf_left = grid.transform
+            tf_right = rasterio.Affine(
+                grid.transform.a, grid.transform.b, grid.transform.c + 3 * grid.transform.a,
+                grid.transform.d, grid.transform.e, grid.transform.f,
+            )
+            tf_far = rasterio.Affine(
+                grid.transform.a, grid.transform.b, grid.transform.c + 100 * grid.transform.a,
+                grid.transform.d, grid.transform.e, grid.transform.f,
+            )
+
+            def _write_ilv(path: Path, arr: np.ndarray, bnames: list[str], tf: rasterio.Affine) -> None:
+                with rasterio.open(
+                    path, "w", driver="GTiff", height=arr.shape[1], width=arr.shape[2],
+                    count=arr.shape[0], dtype="int16", crs=grid.crs, transform=tf,
+                    interleave="pixel", compress="lzw",
+                ) as dst:
+                    dst.write(arr.astype(np.int16))
+                    for bi, bn in enumerate(bnames, start=1):
+                        dst.set_band_description(bi, bn)
+
+            swir_names = [
+                "2020_01_01_Nadir_Reflectance_Band6",
+                "2020_01_01_Nadir_Reflectance_Band7",
+                "2020_01_01_BRDF_Albedo_Band_Mandatory_Quality_Band6",
+                "2020_01_01_BRDF_Albedo_Band_Mandatory_Quality_Band7",
+            ]
+            swir_l = np.array([np.full((h, 3), v, dtype=np.int16) for v in (2000, 1000, 0, 0)])
+            swir_r = np.array([np.full((h, 3), v, dtype=np.int16) for v in (2500, 1200, 0, 0)])
+            p_swir_l = cfg.raw_sat_dir / "MODIS_MCD43A4_SWIR_mcd43a4_swir_2020_H1-0000000000-0000000000.tif"
+            p_swir_r = cfg.raw_sat_dir / "MODIS_MCD43A4_SWIR_mcd43a4_swir_2020_H1-0000000000-0000000003.tif"
+            p_far = tdir / "far_tile.tif"
+            _write_ilv(p_swir_l, swir_l, swir_names, tf_left)
+            _write_ilv(p_swir_r, swir_r, swir_names, tf_right)
+            _write_ilv(p_far, swir_r, swir_names, tf_far)
+
+            self.assertTrue(tif_intersects_grid(p_swir_l, grid))
+            self.assertTrue(tif_intersects_grid(p_swir_r, grid))
+            self.assertFalse(tif_intersects_grid(p_far, grid))
+            with rasterio.open(p_swir_l) as src:
+                raw_sub, pos_sub = read_bands_fast(src, [2, 4])
+                self.assertEqual(raw_sub.shape, (2, h, 3))
+                self.assertTrue(np.all(raw_sub[pos_sub[2]] == 1000))
+                self.assertTrue(np.all(raw_sub[pos_sub[4]] == 0))
+
+            nir_names = [
+                "2020_01_01_Nadir_Reflectance_Band2",
+                "2020_01_01_BRDF_Albedo_Band_Mandatory_Quality_Band2",
+            ]
+            nir_l = np.array([np.full((h, 3), 4000, dtype=np.int16), np.zeros((h, 3), dtype=np.int16)])
+            nir_r = np.array([np.full((h, 3), 4500, dtype=np.int16), np.zeros((h, 3), dtype=np.int16)])
+            _write_ilv(cfg.raw_sat_dir / "MODIS_MCD43A4_mcd43a4_2020_H1-0000000000-0000000000.tif", nir_l, nir_names, tf_left)
+            _write_ilv(cfg.raw_sat_dir / "MODIS_MCD43A4_mcd43a4_2020_H1-0000000000-0000000003.tif", nir_r, nir_names, tf_right)
+
+            sdir = build_swir_flux_sidecar(cfg, overwrite=True)
+            mm = np.memmap(sdir / "swir_flux.dat", dtype=np.float16, mode="r", shape=(1, len(G3_CHANNELS), h, w))
+            # Both left (cols 0..2) and right (cols 3..5) tiles must be valid & distinct
+            self.assertTrue(np.all(mm[0, 3] == 1.0))
+            self.assertTrue(np.all(np.isfinite(mm[0, 0])))
+            self.assertTrue(np.all(np.isfinite(mm[0, 1])))
+            self.assertTrue(np.all(np.isfinite(mm[0, 2])))
+            self.assertNotAlmostEqual(float(mm[0, 0, 0, 0]), float(mm[0, 0, 0, 5]), places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,15 +6,15 @@ import os
 import re
 import warnings
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
 import numpy as np
 import pandas as pd
 import rasterio
 import xarray as xr
-from rasterio.warp import Resampling
+from rasterio.warp import Resampling, transform_bounds
 
-from thesis_sm.grid import MasterGrid
+from thesis_sm.grid import MasterGrid, _sinu_params, fix_spherical_crs, is_sinusoidal
 
 DATE_RE = re.compile(r"(\d{4})_?(\d{2})_?(\d{2})")
 
@@ -32,6 +32,113 @@ def find_raw_tifs(raw_dir: Path, pattern: str) -> list[Path]:
     if not raw_dir.exists():
         return []
     return sorted(raw_dir.rglob(pattern))
+
+
+def read_bands_fast(
+    src: rasterio.DatasetReader,
+    band_indices: Sequence[int],
+) -> tuple[np.ndarray, dict[int, int]]:
+    """Read unique 1-based band indices in a single fast pass.
+
+    On pixel-interleaved GeoTIFFs (e.g. GEE LZW exports), passing a band-index list to
+    ``src.read(uniq)`` forces GDAL down its slow per-band ``IRasterIO`` loop (2-3x slower
+    per tile and up to N× re-decompression on full rasters). Iterating native blocks with
+    ``src.read(window=win)`` (no band list) hits GDAL's fast direct pixel-interleave path
+    and decompresses every tile exactly once.
+    """
+    uniq = sorted({int(b) for b in band_indices})
+    if not uniq:
+        dtype = src.dtypes[0] if src.count > 0 else np.float32
+        return np.empty((0, src.height, src.width), dtype=dtype), {}
+    if src.interleaving == rasterio.enums.Interleaving.pixel and len(uniq) > 1:
+        raw = np.empty((len(uniq), src.height, src.width), dtype=src.dtypes[0])
+        is_all = len(uniq) == src.count and uniq[0] == 1 and uniq[-1] == src.count
+        idx0 = None if is_all else np.asarray([b - 1 for b in uniq], dtype=np.intp)
+        for _, win in src.block_windows(1):
+            r0, r1 = int(win.row_off), int(win.row_off + win.height)
+            c0, c1 = int(win.col_off), int(win.col_off + win.width)
+            tile = src.read(window=win)
+            raw[:, r0:r1, c0:c1] = tile if is_all else tile[idx0]
+        return raw, {b: i for i, b in enumerate(uniq)}
+    if len(uniq) == src.count and uniq[0] == 1 and uniq[-1] == src.count:
+        return src.read(), {b: b - 1 for b in uniq}
+    return src.read(uniq), {b: i for i, b in enumerate(uniq)}
+
+
+def evict_memmap_pages(
+    mm: np.memmap,
+    start_idx: int = 0,
+    end_idx: int | None = None,
+) -> None:
+    """Flush and advise the OS to drop clean page-cache pages for a memmap slice.
+
+    Prevents multi-tens-of-GB memmap writes (e.g. 59.5 GB ``swir_flux.dat``) from filling
+    all system RAM with page cache and pushing active Python buffers into swap.
+    """
+    try:
+        mm.flush()
+        if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+            return
+        fname = getattr(mm, "filename", None)
+        if not fname:
+            return
+        row_bytes = int(np.prod(mm.shape[1:])) * mm.dtype.itemsize if mm.ndim > 1 else mm.dtype.itemsize
+        end_i = mm.shape[0] if end_idx is None else min(int(end_idx), mm.shape[0])
+        start_i = max(0, int(start_idx))
+        if end_i <= start_i:
+            return
+        off = int(getattr(mm, "offset", 0)) + start_i * row_bytes
+        length = (end_i - start_i) * row_bytes
+        fd = os.open(fname, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, off, length, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def tif_intersects_grid(tif_path: Path, grid: MasterGrid) -> bool:
+    """Fast header-only check whether a GeoTIFF's spatial extent overlaps ``grid``."""
+    try:
+        with rasterio.open(tif_path) as src:
+            if src.crs is None:
+                return True
+            left, bottom, right, top = src.bounds
+            if is_sinusoidal(src.crs):
+                r_val, lon0 = _sinu_params(src.crs)
+                w_lon, s_lat, e_lon, n_lat = grid.bbox_wgs84
+                lons = np.linspace(w_lon, e_lon, 5)
+                lats = np.linspace(s_lat, n_lat, 5)
+                glon, glat = np.meshgrid(lons, lats)
+                phi = np.deg2rad(glat)
+                lam = np.deg2rad(glon - lon0)
+                sx = r_val * lam * np.cos(phi)
+                sy = r_val * phi
+                pad = max(5000.0, 4.0 * max(abs(src.transform.a), abs(src.transform.e)))
+                return not (
+                    float(sx.max()) + pad < left
+                    or float(sx.min()) - pad > right
+                    or float(sy.max()) + pad < bottom
+                    or float(sy.min()) - pad > top
+                )
+            src_crs = fix_spherical_crs(src.crs)
+            t_left, t_bottom, t_right, t_top = transform_bounds(
+                src_crs, grid.crs, left, bottom, right, top, densify_pts=8
+            )
+            g_left = grid.origin_x
+            g_right = grid.origin_x + grid.width * grid.resolution_m
+            g_top = grid.origin_y
+            g_bottom = grid.origin_y - grid.height * grid.resolution_m
+            pad = max(2.0 * grid.resolution_m, 2.0 * max(abs(src.transform.a), abs(src.transform.e)))
+            return not (
+                t_right + pad < g_left
+                or t_left - pad > g_right
+                or t_top + pad < g_bottom
+                or t_bottom - pad > g_top
+            )
+    except Exception:
+        return True
 
 
 def parse_resampling(name: str) -> Resampling:

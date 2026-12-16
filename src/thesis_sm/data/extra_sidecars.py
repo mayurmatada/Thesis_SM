@@ -21,7 +21,14 @@ from rasterio.warp import Resampling
 
 from thesis_sm.config import PipelineConfig
 from thesis_sm.grid import MODIS_GEOREF_TAG, MasterGrid
-from thesis_sm.io_utils import DATE_RE, find_raw_tifs, index_geotiff_bands
+from thesis_sm.io_utils import (
+    DATE_RE,
+    evict_memmap_pages,
+    find_raw_tifs,
+    index_geotiff_bands,
+    read_bands_fast,
+    tif_intersects_grid,
+)
 from thesis_sm.modeling.runtime import FileProgressLogger
 
 try:
@@ -48,33 +55,16 @@ def _alloc_nan_memmap(path: Path, shape: tuple[int, ...], dtype: Any = np.float1
         for t0 in range(0, shape[0], chunk_t):
             t1 = min(t0 + chunk_t, shape[0])
             mm[t0:t1] = np.nan
+            if total_gb >= 1.0:
+                evict_memmap_pages(mm, t0, t1)
             if log_alloc and (t1 == shape[0] or (t0 // chunk_t) % 4 == 3):
                 print(f"  [alloc] {path.name}: {t1}/{shape[0]} ({100.0 * t1 / shape[0]:.0f}%)", flush=True)
     return mm
 
 
 def _read_bands_once(src: rasterio.DatasetReader, band_indices: Sequence[int]) -> tuple[np.ndarray, dict[int, int]]:
-    """Read unique 1-based band indices in a single sorted GDAL pass (avoids pixel-interleave re-decompression)."""
-    uniq = sorted({int(b) for b in band_indices})
-    if not uniq:
-        return np.empty((0, src.height, src.width), dtype=np.float32), {}
-    if src.interleaving == rasterio.enums.Interleaving.pixel and len(uniq) > 1:
-        # Reading band subsets across the full raster on a pixel-interleaved GeoTIFF thrashes
-        # GDAL's block cache and re-decompresses every tile up to len(uniq) times.
-        # Iterating native spatial blocks (e.g. 256x256) decompresses each tile exactly ONCE.
-        raw = np.empty((len(uniq), src.height, src.width), dtype=src.dtypes[0])
-        for _, win in src.block_windows(1):
-            r0, r1 = int(win.row_off), int(win.row_off + win.height)
-            c0, c1 = int(win.col_off), int(win.col_off + win.width)
-            raw[:, r0:r1, c0:c1] = src.read(uniq, window=win)
-        pos = {b: i for i, b in enumerate(uniq)}
-    elif len(uniq) == src.count and uniq[0] == 1 and uniq[-1] == src.count:
-        raw = src.read()
-        pos = {b: b - 1 for b in uniq}
-    else:
-        raw = src.read(uniq)
-        pos = {b: i for i, b in enumerate(uniq)}
-    return raw, pos
+    """Read unique 1-based band indices in a single fast GDAL pass."""
+    return read_bands_fast(src, band_indices)
 
 
 if _HAS_NUMBA:
@@ -946,52 +936,56 @@ def build_swir_flux_sidecar(
 
         with _gdal_env(gdal_thr):
             # (a) MODIS MCD43A4 SWIR (Band6, Band7) + aligned base MCD43A4 NIR (Band2)
-            r6_by_day: dict[int, np.ndarray] = {}
-            r7_by_day: dict[int, np.ndarray] = {}
-
-            swir_specs: list[tuple[Path, Path | None]] = []
+            # Process half-year by half-year across ALL intersecting spatial tiles to cap RAM
+            # and preserve 100% spatial coverage on multi-tile GEE exports.
             prefer_all_mcd = "MODIS_MCD43A4_ALL" in cfg.datasets.enabled
-            for half in ("H1", "H2"):
-                tifs_all_h = _find_source_tifs(
-                    cfg.raw_sat_dir,
-                    "MODIS_MCD43A4_ALL",
-                    f"*mcd43a4_all_{yr}_{half}*.tif",
-                    f"*{yr}_{half}*.tif",
-                )
-                tifs_swir_h = _find_source_tifs(
-                    cfg.raw_sat_dir,
-                    "MODIS_MCD43A4_SWIR",
-                    f"*mcd43a4_swir_{yr}_{half}*.tif",
-                    f"*{yr}_{half}*.tif",
-                )
-                if prefer_all_mcd and tifs_all_h:
-                    swir_specs.append((tifs_all_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
-                elif tifs_swir_h:
-                    swir_specs.append((tifs_swir_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_SWIR_{yr}_{half}.csv"))
-                elif tifs_all_h:
-                    swir_specs.append((tifs_all_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
-            if not swir_specs:
-                tifs_all_y = _find_source_tifs(
-                    cfg.raw_sat_dir,
-                    "MODIS_MCD43A4_ALL",
-                    f"*mcd43a4_all_{yr}*.tif",
-                    f"*{yr}*.tif",
-                )
-                tifs_swir_y = _find_source_tifs(
-                    cfg.raw_sat_dir,
-                    "MODIS_MCD43A4_SWIR",
-                    f"*mcd43a4_swir_{yr}*.tif",
-                    f"*{yr}*.tif",
-                )
-                if prefer_all_mcd and tifs_all_y:
-                    swir_specs.append((tifs_all_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
-                elif tifs_swir_y:
-                    swir_specs.append((tifs_swir_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_SWIR_{yr}.csv"))
-                elif tifs_all_y:
-                    swir_specs.append((tifs_all_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
 
-            for tif_path, manifest_csv in swir_specs:
-                bdf = index_geotiff_bands(tif_path, swir_vars, manifest_csv)
+            def _resolve_modis_half(half_tag: str | None) -> tuple[tuple[list[Path], Path | None] | None, tuple[list[Path], Path | None] | None]:
+                suf = f"_{half_tag}" if half_tag else ""
+                tifs_all = _find_source_tifs(
+                    cfg.raw_sat_dir,
+                    "MODIS_MCD43A4_ALL",
+                    f"*mcd43a4_all_{yr}{suf}*.tif",
+                    f"*{yr}{suf}*.tif",
+                )
+                tifs_swir = _find_source_tifs(
+                    cfg.raw_sat_dir,
+                    "MODIS_MCD43A4_SWIR",
+                    f"*mcd43a4_swir_{yr}{suf}*.tif",
+                    f"*{yr}{suf}*.tif",
+                )
+                tifs_n = [
+                    p
+                    for p in find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_{yr}{suf}*.tif")
+                    if "swir" not in p.name.lower() and "all" not in p.name.lower()
+                ]
+                swir_spec: tuple[list[Path], Path | None] | None = None
+                if prefer_all_mcd and tifs_all:
+                    swir_spec = (tifs_all, cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}{suf}.csv")
+                elif tifs_swir:
+                    swir_spec = (tifs_swir, cfg.manifest_dir / f"MODIS_MCD43A4_SWIR_{yr}{suf}.csv")
+                elif tifs_all:
+                    swir_spec = (tifs_all, cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}{suf}.csv")
+
+                nir_spec: tuple[list[Path], Path | None] | None = None
+                if prefer_all_mcd and tifs_all:
+                    nir_spec = (tifs_all, cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}{suf}.csv")
+                elif tifs_n:
+                    nir_spec = (tifs_n, cfg.manifest_dir / f"MODIS_MCD43A4_{yr}{suf}.csv")
+                elif tifs_all:
+                    nir_spec = (tifs_all, cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}{suf}.csv")
+                return swir_spec, nir_spec
+
+            half_pairs = [_resolve_modis_half("H1"), _resolve_modis_half("H2")]
+            if not any(sp is not None for sp, _ in half_pairs):
+                half_pairs = [_resolve_modis_half(None)]
+
+            for swir_spec, nir_spec in half_pairs:
+                if swir_spec is None:
+                    continue
+                swir_tiles, manifest_csv = swir_spec
+                active_swir = [p for p in swir_tiles if tif_intersects_grid(p, grid)] or swir_tiles
+                bdf = index_geotiff_bands(active_swir[0], swir_vars, manifest_csv)
                 if bdf.empty:
                     continue
                 piv = bdf.pivot(index="date", columns="var", values="band_idx")
@@ -1012,162 +1006,149 @@ def build_swir_flux_sidecar(
                 qa6_idx = [int(piv.loc[d, "BRDF_Albedo_Band_Mandatory_Quality_Band6"]) for d in valid_dates] if has_qa else []
                 qa7_idx = [int(piv.loc[d, "BRDF_Albedo_Band_Mandatory_Quality_Band7"]) for d in valid_dates] if has_qa else []
 
-                with rasterio.open(tif_path) as src:
-                    src_crs: Any = src.crs if src.crs is not None else "EPSG:4326"
-                    src_tf = src.transform
-                    is_pixel_ilv = src.interleaving == rasterio.enums.Interleaving.pixel
-                    all_raw: np.ndarray | None = None
-                    all_pos: dict[int, int] = {}
-                    if is_pixel_ilv:
-                        # Single GDAL pass avoids N× pixel-interleave re-decompression; kept compact in native dtype
-                        all_raw, all_pos = _read_bands_once(src, b6_idx + b7_idx + qa6_idx + qa7_idx)
-                    for c0 in range(0, len(valid_dates), 32):
-                        c1 = min(c0 + 32, len(valid_dates))
-                        sub_dates = valid_dates[c0:c1]
-                        sub_b6 = b6_idx[c0:c1]
-                        sub_b7 = b7_idx[c0:c1]
-                        sub_qa6 = qa6_idx[c0:c1] if has_qa else []
-                        sub_qa7 = qa7_idx[c0:c1] if has_qa else []
-                        if all_raw is not None:
-                            raw_all, pos = all_raw, all_pos
-                        else:
-                            raw_all, pos = _read_bands_once(src, sub_b6 + sub_b7 + sub_qa6 + sub_qa7)
-
-                        m = len(sub_dates)
-                        b6 = raw_all[[pos[b] for b in sub_b6]].astype(np.float32)
-                        b7 = raw_all[[pos[b] for b in sub_b7]].astype(np.float32)
-                        if has_qa:
-                            good = (raw_all[[pos[b] for b in sub_qa6]] <= 1) & (raw_all[[pos[b] for b in sub_qa7]] <= 1)
-                        else:
-                            good = np.ones_like(b6, dtype=bool)
-                        if all_raw is None:
-                            del raw_all
-
-                        both_src = np.empty((2 * m, b6.shape[1], b6.shape[2]), dtype=np.float32)
-                        both_src[:m] = np.where(good & (b6 > 0), b6 * 0.0001, np.nan)
-                        both_src[m:] = np.where(good & (b7 > 0), b7 * 0.0001, np.nan)
-                        del b6, b7, good
-
-                        warped = grid.reproject_batch(
-                            both_src, src_crs=src_crs, src_transform=src_tf, resampling=Resampling.average, num_threads=gdal_thr
-                        )
-                        del both_src
-                        warped[:, ~valid_land] = np.nan
-
-                        for k, d_str in enumerate(sub_dates):
-                            d_idx = date_to_idx[d_str]
-                            r6_f = warped[k].copy()
-                            r7_f = warped[m + k].copy()
-                            r6_by_day[d_idx] = r6_f
-                            r7_by_day[d_idx] = r7_f
-                            v_swir = np.isfinite(r6_f) & np.isfinite(r7_f) & valid_land
-                            r7_c = np.clip(r7_f, 1e-4, 1.0)
-                            str_val = ((1.0 - r7_c) ** 2) / (2.0 * r7_c)
-                            mm[d_idx, 0] = np.where(v_swir, str_val, np.nan).astype(np.float16)
-                            mm[d_idx, 3] = np.where(valid_land, v_swir.astype(np.float32), np.nan).astype(np.float16)
-                        del warped
-                    del all_raw
-
-            if r6_by_day:
-                nir_specs: list[tuple[Path, Path | None]] = []
-                for half in ("H1", "H2"):
-                    tifs_all_nh = _find_source_tifs(
-                        cfg.raw_sat_dir,
-                        "MODIS_MCD43A4_ALL",
-                        f"*mcd43a4_all_{yr}_{half}*.tif",
-                        f"*{yr}_{half}*.tif",
-                    )
-                    tifs_n = [
-                        p
-                        for p in find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_{yr}_{half}*.tif")
-                        if "swir" not in p.name.lower() and "all" not in p.name.lower()
-                    ]
-                    if prefer_all_mcd and tifs_all_nh:
-                        nir_specs.append((tifs_all_nh[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
-                    elif tifs_n:
-                        nir_specs.append((tifs_n[0], cfg.manifest_dir / f"MODIS_MCD43A4_{yr}_{half}.csv"))
-                    elif tifs_all_nh:
-                        nir_specs.append((tifs_all_nh[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
-                if not nir_specs:
-                    tifs_all_ny = _find_source_tifs(
-                        cfg.raw_sat_dir,
-                        "MODIS_MCD43A4_ALL",
-                        f"*mcd43a4_all_{yr}*.tif",
-                        f"*{yr}*.tif",
-                    )
-                    tifs_ny = [
-                        p
-                        for p in find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_{yr}*.tif")
-                        if "swir" not in p.name.lower() and "all" not in p.name.lower()
-                    ]
-                    if prefer_all_mcd and tifs_all_ny:
-                        nir_specs.append((tifs_all_ny[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
-                    elif tifs_ny:
-                        nir_specs.append((tifs_ny[0], cfg.manifest_dir / f"MODIS_MCD43A4_{yr}.csv"))
-                    elif tifs_all_ny:
-                        nir_specs.append((tifs_all_ny[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
-
-                for nir_tif, nir_manifest in nir_specs:
-                    nbdf = index_geotiff_bands(nir_tif, nir_vars, nir_manifest)
-                    if nbdf.empty:
-                        continue
-                    npiv = nbdf.pivot(index="date", columns="var", values="band_idx")
-                    if "Nadir_Reflectance_Band2" not in npiv.columns:
-                        continue
-                    has_nqa = "BRDF_Albedo_Band_Mandatory_Quality_Band2" in npiv.columns
-                    n_cols = nir_vars if has_nqa else ["Nadir_Reflectance_Band2"]
-                    npiv = npiv.dropna(subset=n_cols)
-                    nir_dates = [d for d in sorted(npiv.index.tolist()) if date_to_idx.get(d) in r6_by_day]
-                    if not nir_dates:
-                        continue
-
-                    b2_idx = [int(npiv.loc[d, "Nadir_Reflectance_Band2"]) for d in nir_dates]
-                    qa2_idx = [int(npiv.loc[d, "BRDF_Albedo_Band_Mandatory_Quality_Band2"]) for d in nir_dates] if has_nqa else []
-                    with rasterio.open(nir_tif) as src:
-                        src_crs_n: Any = src.crs if src.crs is not None else "EPSG:4326"
-                        src_tf_n = src.transform
-                        is_pixel_ilv_n = src.interleaving == rasterio.enums.Interleaving.pixel
-                        all_raw_n: np.ndarray | None = None
-                        all_pos_n: dict[int, int] = {}
-                        if is_pixel_ilv_n:
-                            all_raw_n, all_pos_n = _read_bands_once(src, b2_idx + qa2_idx)
-                        for c0 in range(0, len(nir_dates), 32):
-                            c1 = min(c0 + 32, len(nir_dates))
-                            sub_ndates = nir_dates[c0:c1]
-                            sub_b2 = b2_idx[c0:c1]
-                            sub_qa2 = qa2_idx[c0:c1] if has_nqa else []
-                            if all_raw_n is not None:
-                                raw_n, pos_n = all_raw_n, all_pos_n
+                r6_by_day: dict[int, np.ndarray] = {}
+                r7_by_day: dict[int, np.ndarray] = {}
+                for tif_path in active_swir:
+                    with rasterio.open(tif_path) as src:
+                        src_crs: Any = src.crs if src.crs is not None else "EPSG:4326"
+                        src_tf = src.transform
+                        is_pixel_ilv = src.interleaving == rasterio.enums.Interleaving.pixel
+                        all_raw: np.ndarray | None = None
+                        all_pos: dict[int, int] = {}
+                        if is_pixel_ilv:
+                            all_raw, all_pos = _read_bands_once(src, b6_idx + b7_idx + qa6_idx + qa7_idx)
+                        for c0 in range(0, len(valid_dates), 32):
+                            c1 = min(c0 + 32, len(valid_dates))
+                            sub_dates = valid_dates[c0:c1]
+                            sub_b6 = b6_idx[c0:c1]
+                            sub_b7 = b7_idx[c0:c1]
+                            sub_qa6 = qa6_idx[c0:c1] if has_qa else []
+                            sub_qa7 = qa7_idx[c0:c1] if has_qa else []
+                            if all_raw is not None:
+                                raw_all, pos = all_raw, all_pos
                             else:
-                                raw_n, pos_n = _read_bands_once(src, sub_b2 + sub_qa2)
+                                raw_all, pos = _read_bands_once(src, sub_b6 + sub_b7 + sub_qa6 + sub_qa7)
 
-                            b2 = raw_n[[pos_n[b] for b in sub_b2]].astype(np.float32)
-                            good2 = (raw_n[[pos_n[b] for b in sub_qa2]] <= 1) if has_nqa else np.ones_like(b2, dtype=bool)
-                            if all_raw_n is None:
-                                del raw_n
-                            nir_src = np.where(good2 & (b2 > 0), b2 * 0.0001, np.nan).astype(np.float32)
-                            del b2, good2
+                            m = len(sub_dates)
+                            b6 = raw_all[[pos[b] for b in sub_b6]].astype(np.float32)
+                            b7 = raw_all[[pos[b] for b in sub_b7]].astype(np.float32)
+                            if has_qa:
+                                good = (raw_all[[pos[b] for b in sub_qa6]] <= 1) & (raw_all[[pos[b] for b in sub_qa7]] <= 1)
+                            else:
+                                good = np.ones_like(b6, dtype=bool)
+                            if all_raw is None:
+                                del raw_all
 
-                            warped_n = grid.reproject_batch(
-                                nir_src, src_crs=src_crs_n, src_transform=src_tf_n, resampling=Resampling.average, num_threads=gdal_thr
+                            both_src = np.empty((2 * m, b6.shape[1], b6.shape[2]), dtype=np.float32)
+                            both_src[:m] = np.where(good & (b6 > 0), b6 * 0.0001, np.nan)
+                            both_src[m:] = np.where(good & (b7 > 0), b7 * 0.0001, np.nan)
+                            del b6, b7, good
+
+                            warped = grid.reproject_batch(
+                                both_src, src_crs=src_crs, src_transform=src_tf, resampling=Resampling.average, num_threads=gdal_thr
                             )
-                            del nir_src
-                            warped_n[:, ~valid_land] = np.nan
+                            del both_src
+                            warped[:, ~valid_land] = np.nan
 
-                            for k, d_str in enumerate(sub_ndates):
+                            for k, d_str in enumerate(sub_dates):
                                 d_idx = date_to_idx[d_str]
-                                nir_f = warped_n[k]
-                                r6_f = r6_by_day[d_idx]
-                                r7_f = r7_by_day[d_idx]
-                                ok_3 = np.isfinite(nir_f) & np.isfinite(r6_f) & np.isfinite(r7_f) & valid_land
-                                ndmi_v = np.clip((nir_f - r6_f) / np.maximum(nir_f + r6_f, 1e-5), -1.0, 1.0)
-                                nmdi_v = np.clip((nir_f - (r6_f - r7_f)) / np.maximum(nir_f + (r6_f - r7_f), 1e-5), -1.0, 1.0)
-                                mm[d_idx, 1] = np.where(ok_3, ndmi_v, np.nan).astype(np.float16)
-                                mm[d_idx, 2] = np.where(ok_3, nmdi_v, np.nan).astype(np.float16)
-                            del warped_n
-                        del all_raw_n
-            r6_by_day.clear()
-            r7_by_day.clear()
+                                w6 = warped[k]
+                                w7 = warped[m + k]
+                                prev6 = r6_by_day.get(d_idx)
+                                if prev6 is None:
+                                    r6_by_day[d_idx] = w6.copy()
+                                else:
+                                    ok6 = np.isfinite(w6)
+                                    prev6[ok6] = w6[ok6]
+                                prev7 = r7_by_day.get(d_idx)
+                                if prev7 is None:
+                                    r7_by_day[d_idx] = w7.copy()
+                                else:
+                                    ok7 = np.isfinite(w7)
+                                    prev7[ok7] = w7[ok7]
+                            del warped
+                        del all_raw
+                    gc.collect()
+
+                for d_idx, r6_f in r6_by_day.items():
+                    r7_f = r7_by_day[d_idx]
+                    v_swir = np.isfinite(r6_f) & np.isfinite(r7_f) & valid_land
+                    r7_c = np.clip(r7_f, 1e-4, 1.0)
+                    str_val = ((1.0 - r7_c) ** 2) / (2.0 * r7_c)
+                    mm[d_idx, 0] = np.where(v_swir, str_val, np.nan).astype(np.float16)
+                    mm[d_idx, 3] = np.where(valid_land, v_swir.astype(np.float32), np.nan).astype(np.float16)
+
+                if r6_by_day and nir_spec is not None:
+                    nir_tiles, nir_manifest = nir_spec
+                    active_nir = [p for p in nir_tiles if tif_intersects_grid(p, grid)] or nir_tiles
+                    nbdf = index_geotiff_bands(active_nir[0], nir_vars, nir_manifest)
+                    if not nbdf.empty:
+                        npiv = nbdf.pivot(index="date", columns="var", values="band_idx")
+                        if "Nadir_Reflectance_Band2" in npiv.columns:
+                            has_nqa = "BRDF_Albedo_Band_Mandatory_Quality_Band2" in npiv.columns
+                            n_cols = nir_vars if has_nqa else ["Nadir_Reflectance_Band2"]
+                            npiv = npiv.dropna(subset=n_cols)
+                            nir_dates = [d for d in sorted(npiv.index.tolist()) if date_to_idx.get(d) in r6_by_day]
+                            if nir_dates:
+                                b2_idx = [int(npiv.loc[d, "Nadir_Reflectance_Band2"]) for d in nir_dates]
+                                qa2_idx = [int(npiv.loc[d, "BRDF_Albedo_Band_Mandatory_Quality_Band2"]) for d in nir_dates] if has_nqa else []
+                                nir_by_day: dict[int, np.ndarray] = {}
+                                for nir_tif in active_nir:
+                                    with rasterio.open(nir_tif) as src:
+                                        src_crs_n: Any = src.crs if src.crs is not None else "EPSG:4326"
+                                        src_tf_n = src.transform
+                                        is_pixel_ilv_n = src.interleaving == rasterio.enums.Interleaving.pixel
+                                        all_raw_n: np.ndarray | None = None
+                                        all_pos_n: dict[int, int] = {}
+                                        if is_pixel_ilv_n:
+                                            all_raw_n, all_pos_n = _read_bands_once(src, b2_idx + qa2_idx)
+                                        for c0 in range(0, len(nir_dates), 32):
+                                            c1 = min(c0 + 32, len(nir_dates))
+                                            sub_ndates = nir_dates[c0:c1]
+                                            sub_b2 = b2_idx[c0:c1]
+                                            sub_qa2 = qa2_idx[c0:c1] if has_nqa else []
+                                            if all_raw_n is not None:
+                                                raw_n, pos_n = all_raw_n, all_pos_n
+                                            else:
+                                                raw_n, pos_n = _read_bands_once(src, sub_b2 + sub_qa2)
+
+                                            b2 = raw_n[[pos_n[b] for b in sub_b2]].astype(np.float32)
+                                            good2 = (raw_n[[pos_n[b] for b in sub_qa2]] <= 1) if has_nqa else np.ones_like(b2, dtype=bool)
+                                            if all_raw_n is None:
+                                                del raw_n
+                                            nir_src = np.where(good2 & (b2 > 0), b2 * 0.0001, np.nan).astype(np.float32)
+                                            del b2, good2
+
+                                            warped_n = grid.reproject_batch(
+                                                nir_src, src_crs=src_crs_n, src_transform=src_tf_n, resampling=Resampling.average, num_threads=gdal_thr
+                                            )
+                                            del nir_src
+                                            warped_n[:, ~valid_land] = np.nan
+
+                                            for k, d_str in enumerate(sub_ndates):
+                                                d_idx = date_to_idx[d_str]
+                                                wn = warped_n[k]
+                                                prev_n = nir_by_day.get(d_idx)
+                                                if prev_n is None:
+                                                    nir_by_day[d_idx] = wn.copy()
+                                                else:
+                                                    ok_n = np.isfinite(wn)
+                                                    prev_n[ok_n] = wn[ok_n]
+                                            del warped_n
+                                        del all_raw_n
+                                    gc.collect()
+                                for d_idx, nir_f in nir_by_day.items():
+                                    r6_f = r6_by_day[d_idx]
+                                    r7_f = r7_by_day[d_idx]
+                                    ok_3 = np.isfinite(nir_f) & np.isfinite(r6_f) & np.isfinite(r7_f) & valid_land
+                                    ndmi_v = np.clip((nir_f - r6_f) / np.maximum(nir_f + r6_f, 1e-5), -1.0, 1.0)
+                                    nmdi_v = np.clip((nir_f - (r6_f - r7_f)) / np.maximum(nir_f + (r6_f - r7_f), 1e-5), -1.0, 1.0)
+                                    mm[d_idx, 1] = np.where(ok_3, ndmi_v, np.nan).astype(np.float16)
+                                    mm[d_idx, 2] = np.where(ok_3, nmdi_v, np.nan).astype(np.float16)
+                                nir_by_day.clear()
+                r6_by_day.clear()
+                r7_by_day.clear()
+                gc.collect()
 
             # (b) SMAP L4 Fluxes (channels 4..10)
             smap_all_tifs = _find_source_tifs(
@@ -1283,6 +1264,8 @@ def build_swir_flux_sidecar(
                     mm[d_i, 13] = np.where(ok_w, w_mag, np.nan).astype(np.float16)
             u10_by_day.clear()
             v10_by_day.clear()
+            if yr_indices:
+                evict_memmap_pages(mm, yr_indices[0], yr_indices[-1] + 1)
             gc.collect()
         return yr
 
@@ -1478,6 +1461,8 @@ def build_s1_sar_sidecar(
             orbits[s][d_start : d_start + d_len] = np.where(
                 c_arr > 0, yr_sums[s] / np.maximum(c_arr, 1), np.nan
             ).astype(np.float32)
+            if isinstance(orbits[s], np.memmap):
+                evict_memmap_pages(orbits[s], d_start, d_start + d_len)
         return yr
 
     try:

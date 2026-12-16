@@ -26,7 +26,9 @@ from thesis_sm.io_utils import (
     is_valid_nc,
     make_xr_dataset,
     parse_resampling,
+    read_bands_fast,
     save_nc,
+    tif_intersects_grid,
 )
 
 
@@ -67,9 +69,17 @@ def stream_reproject_variable(
         n_batches = (total_b + batch_size - 1) // batch_size
         report_every = max(1, n_batches // 4)
         t_v = time.monotonic()
+        is_pixel_ilv = src.interleaving == rasterio.enums.Interleaving.pixel and total_b > 1
+        all_raw: np.ndarray | None = None
+        all_pos: dict[int, int] = {}
+        if is_pixel_ilv:
+            all_raw, all_pos = read_bands_fast(src, idxs)
         for b_i, start in enumerate(range(0, total_b, batch_size), start=1):
             chunk_idxs = idxs[start : start + batch_size]
-            chunk = src.read(chunk_idxs).astype("float32")
+            if all_raw is not None:
+                chunk = all_raw[[all_pos[b] for b in chunk_idxs]].astype("float32")
+            else:
+                chunk = src.read(chunk_idxs).astype("float32")
             if src.nodata is not None:
                 chunk[chunk == src.nodata] = np.nan
             if nodata_lte is not None:
@@ -88,6 +98,7 @@ def stream_reproject_variable(
                     f"  [{tif_path.name}:{var_name}] [{done_b}/{total_b} | {100.0 * done_b / total_b:.0f}%] "
                     f"elapsed={el:.1f}s ETA={eta:.1f}s"
                 )
+        del all_raw
     return dates, out
 
 
@@ -367,35 +378,41 @@ def process_polaris(
     polaris_1km = {n: np.full((grid.height, grid.width), np.nan, dtype="float32") for n in polaris_names}
     valid_land = ~water_mask
 
-    with rasterio.open(polaris_files[0]) as src:
-        n_strips = max(1, cfg.processing.strip_count)
-        step = max(1, int(np.ceil(src.height / n_strips)))
-        pad = cfg.processing.strip_pad
-        strip_starts = list(range(0, src.height, step))
-        total_strips = len(strip_starts)
-        t_pol = time.time()
-        _log_sat(f"[{cfg.region.name}][polaris] Processing 4 bands ({src.height}x{src.width}) in {total_strips} strips each...")
-        for b_idx, name in enumerate(polaris_names, start=1):
-            for s_idx, r0 in enumerate(strip_starts, start=1):
-                r1 = min(r0 + step, src.height)
-                r0_p = max(0, r0 - pad)
-                r1_p = min(src.height, r1 + pad)
-                win = Window(0, r0_p, src.width, r1_p - r0_p)
-                arr = src.read(b_idx, window=win).astype("float32")
-                if src.nodata is not None:
-                    arr[arr == src.nodata] = np.nan
-                s1k = grid.reproject_2d(
-                    arr, src.crs, src.window_transform(win), src_nodata=np.nan, resampling=Resampling.average
-                )
-                valid_s = ~np.isnan(s1k)
-                polaris_1km[name][valid_s] = s1k[valid_s]
-                del arr, s1k
-            polaris_1km[name][water_mask] = np.nan
-            gc.collect()
+    active_polaris = [p for p in polaris_files if tif_intersects_grid(p, grid)] or polaris_files
+    t_pol = time.time()
+    for tile_i, pol_path in enumerate(active_polaris, start=1):
+        with rasterio.open(pol_path) as src:
+            n_strips = max(1, cfg.processing.strip_count)
+            step = max(1, int(np.ceil(src.height / n_strips)))
+            pad = cfg.processing.strip_pad
+            strip_starts = list(range(0, src.height, step))
+            total_strips = len(strip_starts)
             _log_sat(
-                f"[{cfg.region.name}][polaris] band {b_idx}/{len(polaris_names)} ({name}) done "
+                f"[{cfg.region.name}][polaris] Tile {tile_i}/{len(active_polaris)} ({pol_path.name}, "
+                f"{src.height}x{src.width}) in {total_strips} strips..."
+            )
+            for b_idx, name in enumerate(polaris_names, start=1):
+                for r0 in strip_starts:
+                    r1 = min(r0 + step, src.height)
+                    r0_p = max(0, r0 - pad)
+                    r1_p = min(src.height, r1 + pad)
+                    win = Window(0, r0_p, src.width, r1_p - r0_p)
+                    arr = src.read(b_idx, window=win).astype("float32")
+                    if src.nodata is not None:
+                        arr[arr == src.nodata] = np.nan
+                    s1k = grid.reproject_2d(
+                        arr, src.crs, src.window_transform(win), src_nodata=np.nan, resampling=Resampling.average
+                    )
+                    valid_s = ~np.isnan(s1k)
+                    polaris_1km[name][valid_s] = s1k[valid_s]
+                    del arr, s1k
+                gc.collect()
+            _log_sat(
+                f"[{cfg.region.name}][polaris] Tile {tile_i}/{len(active_polaris)} done "
                 f"elapsed={time.time() - t_pol:.1f}s"
             )
+    for name in polaris_names:
+        polaris_1km[name][water_mask] = np.nan
 
     polaris_1km["theta_sat"] = np.where(
         valid_land, 1.0 - (polaris_1km["bd_0_5"] / 2.65), np.nan
@@ -559,34 +576,81 @@ def process_daymet(
             continue
 
         t0 = time.time()
-        bdf = index_geotiff_bands(tif_matches[0], daymet_vars, cfg.manifest_dir / f"Daymet_V4_{yr}.csv")
-        arrays: dict[str, np.ndarray] = {}
-        dates: list[str] = []
+        active_tifs = [p for p in tif_matches if tif_intersects_grid(p, grid)] or tif_matches
+        manifest_csv = cfg.manifest_dir / f"Daymet_V4_{yr}.csv"
+        bdf = index_geotiff_bands(active_tifs[0], daymet_vars, manifest_csv)
+        var_dates: dict[str, list[str]] = {}
+        var_idxs: dict[str, list[int]] = {}
         for v in daymet_vars:
-            dates, arrays[v] = stream_reproject_variable(
-                grid, tif_matches[0], bdf, v, water_mask, cfg.processing.batch_size, Resampling.bilinear
-            )
-
+            sub = bdf[bdf["var"] == v].sort_values("date")
+            var_dates[v] = sub["date"].tolist()
+            var_idxs[v] = [int(b) for b in sub["band_idx"].tolist()]
+        dates = var_dates.get("prcp") or next((ds for ds in var_dates.values() if ds), [])
         if not dates:
             continue
+
+        arrays: dict[str, np.ndarray] = {
+            v: np.full((len(var_dates[v]), grid.height, grid.width), np.nan, dtype="float32")
+            for v in daymet_vars
+        }
+        bs = max(16, int(cfg.processing.batch_size))
+        all_needed = sorted({b for idxs in var_idxs.values() for b in idxs})
+        for tile_i, tif_path in enumerate(active_tifs, start=1):
+            with rasterio.open(tif_path) as src:
+                raw_all, pos_all = read_bands_fast(src, all_needed)
+                src_crs = src.crs
+                src_tf = src.transform
+                src_nd = src.nodata
+            for v in daymet_vars:
+                v_idxs = var_idxs[v]
+                if not v_idxs:
+                    continue
+                for start in range(0, len(v_idxs), bs):
+                    sub_b = v_idxs[start : start + bs]
+                    chunk = raw_all[[pos_all[b] for b in sub_b]].astype("float32")
+                    if src_nd is not None:
+                        chunk[chunk == src_nd] = np.nan
+                    warped = grid.reproject_batch(
+                        chunk, src_crs, src_tf, src_nodata=np.nan, resampling=Resampling.bilinear
+                    )
+                    del chunk
+                    warped[:, water_mask] = np.nan
+                    dst_sl = arrays[v][start : start + len(sub_b)]
+                    ok = np.isfinite(warped)
+                    dst_sl[ok] = warped[ok]
+                    del warped, ok
+            del raw_all
+            gc.collect()
+            _log_sat(
+                f"  [{cfg.region.name}][daymet {yr}] tile {tile_i}/{len(active_tifs)} "
+                f"({tif_path.name}) done elapsed={time.time() - t0:.1f}s"
+            )
 
         # Daymet omits Dec 31 on leap years: fill if Dec 31 falls inside study window
         dec31_dt = dt.date(yr, 12, 31)
         dec31_str = dec31_dt.isoformat()
         if calendar.isleap(yr) and start_d <= dec31_dt <= end_d and dec31_str not in dates:
             next_tifs = find_raw_tifs(cfg.raw_sat_dir, f"*daymet_v4_{yr + 1}*.tif")
+            active_next = [p for p in next_tifs if tif_intersects_grid(p, grid)] or next_tifs
             dates.append(dec31_str)
-            if next_tifs:
+            if active_next:
                 next_bdf = index_geotiff_bands(
-                    next_tifs[0], daymet_vars, cfg.manifest_dir / f"Daymet_V4_{yr + 1}.csv"
+                    active_next[0], daymet_vars, cfg.manifest_dir / f"Daymet_V4_{yr + 1}.csv"
                 )
                 jan1_bdf = next_bdf[next_bdf["date"] == f"{yr + 1}-01-01"]
                 for v in daymet_vars:
-                    _, jan1_arr = stream_reproject_variable(
-                        grid, next_tifs[0], jan1_bdf, v, water_mask, cfg.processing.batch_size, Resampling.bilinear
-                    )
+                    jan1_mosaic = np.full((grid.height, grid.width), np.nan, dtype="float32")
+                    has_jan1 = False
+                    for ntif in active_next:
+                        _, jan1_arr = stream_reproject_variable(
+                            grid, ntif, jan1_bdf, v, water_mask, cfg.processing.batch_size, Resampling.bilinear
+                        )
+                        if jan1_arr.shape[0] > 0:
+                            has_jan1 = True
+                            ok = np.isfinite(jan1_arr[0])
+                            jan1_mosaic[ok] = jan1_arr[0][ok]
                     dec31_arr = (
-                        0.5 * (arrays[v][-1] + jan1_arr[0]) if jan1_arr.shape[0] > 0 else arrays[v][-1].copy()
+                        0.5 * (arrays[v][-1] + jan1_mosaic) if has_jan1 else arrays[v][-1].copy()
                     )
                     arrays[v] = np.concatenate([arrays[v], dec31_arr[None, :, :]], axis=0)
             else:
@@ -659,44 +723,71 @@ def process_daymet(
         _log_sat(f"[{cfg.region.name}] Saved Daymet {yr} ({len(dates)} days) in {time.time() - t0:.1f}s")
 
 
-def _batch_warp_modis_lst(
+def _warp_modis_lst_tiles(
     grid: MasterGrid,
-    tif_path: Path,
+    tif_paths: list[Path],
     bdf: pd.DataFrame,
-    val_var: str,
-    qc_var: str,
     water_mask: np.ndarray,
     batch_size: int,
-) -> dict[str, np.ndarray]:
-    v_df = bdf[bdf["var"] == val_var].set_index("date")
-    q_df = bdf[bdf["var"] == qc_var].set_index("date")
-    has_qc = not q_df.empty
-    common_dates = sorted(v_df.index.intersection(q_df.index)) if has_qc else sorted(v_df.index)
-    out: dict[str, np.ndarray] = {}
-    if not common_dates:
-        return out
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Read & warp MODIS LST Day+Night across all intersecting spatial tiles in one read per tile."""
+    pairs = (("LST_Day_1km", "QC_Day"), ("LST_Night_1km", "QC_Night"))
+    plans: list[tuple[list[str], list[int], list[int]]] = []
+    all_band_idxs: set[int] = set()
+    for val_var, qc_var in pairs:
+        v_df = bdf[bdf["var"] == val_var].set_index("date")
+        q_df = bdf[bdf["var"] == qc_var].set_index("date")
+        has_qc = not q_df.empty
+        common_dates = sorted(v_df.index.intersection(q_df.index)) if has_qc else sorted(v_df.index)
+        v_idxs = [int(v_df.loc[d, "band_idx"]) for d in common_dates]
+        q_idxs = [int(q_df.loc[d, "band_idx"]) for d in common_dates] if has_qc else []
+        plans.append((common_dates, v_idxs, q_idxs))
+        all_band_idxs.update(v_idxs)
+        all_band_idxs.update(q_idxs)
 
-    with rasterio.open(tif_path) as src:
-        for start in range(0, len(common_dates), batch_size):
-            d_chunk = common_dates[start : start + batch_size]
-            v_idxs = [int(v_df.loc[d, "band_idx"]) for d in d_chunk]
-            vals = src.read(v_idxs).astype("float32")
-            if has_qc:
-                q_idxs = [int(q_df.loc[d, "band_idx"]) for d in d_chunk]
-                qcs = src.read(q_idxs).astype("uint16")
-                valid = ((qcs & 0b11) <= 1) & (vals > 0)
-                del qcs
-            else:
-                valid = vals > 0
-            vals = np.where(valid, vals * 0.02, np.nan).astype("float32")
-            warped = grid.reproject_batch(
-                vals, src.crs, src.transform, src_nodata=np.nan, resampling=Resampling.bilinear
-            )
-            warped[:, water_mask] = np.nan
-            for j, d in enumerate(d_chunk):
-                out[d] = warped[j]
-            del vals, valid, warped
-    return out
+    outs: list[dict[str, np.ndarray]] = [{}, {}]
+    if not all_band_idxs:
+        return outs[0], outs[1]
+
+    active_tifs = [p for p in tif_paths if tif_intersects_grid(p, grid)] or tif_paths
+    bs = max(16, int(batch_size))
+    for tif_path in active_tifs:
+        with rasterio.open(tif_path) as src:
+            raw_all, pos_all = read_bands_fast(src, sorted(all_band_idxs))
+            src_crs = src.crs
+            src_tf = src.transform
+        for out_dict, (common_dates, v_idxs, q_idxs) in zip(outs, plans):
+            has_qc = bool(q_idxs)
+            for start in range(0, len(common_dates), bs):
+                d_chunk = common_dates[start : start + bs]
+                sv = v_idxs[start : start + bs]
+                vals = raw_all[[pos_all[b] for b in sv]].astype("float32")
+                if has_qc:
+                    sq = q_idxs[start : start + bs]
+                    qcs = raw_all[[pos_all[b] for b in sq]].astype("uint16")
+                    valid = ((qcs & 0b11) <= 1) & (vals > 0)
+                    del qcs
+                else:
+                    valid = vals > 0
+                vals = np.where(valid, vals * 0.02, np.nan).astype("float32")
+                del valid
+                warped = grid.reproject_batch(
+                    vals, src_crs, src_tf, src_nodata=np.nan, resampling=Resampling.bilinear
+                )
+                del vals
+                warped[:, water_mask] = np.nan
+                for j, d in enumerate(d_chunk):
+                    frame = warped[j]
+                    prev = out_dict.get(d)
+                    if prev is None:
+                        out_dict[d] = frame.copy()
+                    else:
+                        ok = np.isfinite(frame)
+                        prev[ok] = frame[ok]
+                del warped
+        del raw_all
+        gc.collect()
+    return outs[0], outs[1]
 
 
 def process_modis_lst(
@@ -730,10 +821,8 @@ def process_modis_lst(
         n_t = len(date_strs)
 
         bs = cfg.processing.batch_size
-        mod_day = _batch_warp_modis_lst(grid, mod_tif[0], mod_bdf, "LST_Day_1km", "QC_Day", water_mask, bs)
-        myd_day = _batch_warp_modis_lst(grid, myd_tif[0], myd_bdf, "LST_Day_1km", "QC_Day", water_mask, bs)
-        mod_ngt = _batch_warp_modis_lst(grid, mod_tif[0], mod_bdf, "LST_Night_1km", "QC_Night", water_mask, bs)
-        myd_ngt = _batch_warp_modis_lst(grid, myd_tif[0], myd_bdf, "LST_Night_1km", "QC_Night", water_mask, bs)
+        mod_day, mod_ngt = _warp_modis_lst_tiles(grid, mod_tif, mod_bdf, water_mask, bs)
+        myd_day, myd_ngt = _warp_modis_lst_tiles(grid, myd_tif, myd_bdf, water_mask, bs)
 
         lst_day = np.full((n_t, grid.height, grid.width), np.nan, dtype="float32")
         lst_night = np.full((n_t, grid.height, grid.width), np.nan, dtype="float32")
@@ -850,7 +939,7 @@ def process_modis_nbar(
         ndvi_parts: list[np.ndarray] = []
         evi_parts: list[np.ndarray] = []
 
-        part_specs: list[tuple[Path, Path | None]] = []
+        part_specs: list[tuple[list[Path], Path | None]] = []
         prefer_all_nbar = "MODIS_MCD43A4_ALL" in cfg.datasets.enabled
         for half in ("H1", "H2"):
             all_h = find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_all_{yr}_{half}*.tif")
@@ -860,11 +949,11 @@ def process_modis_nbar(
                 if "swir" not in p.name.lower() and "all" not in p.name.lower()
             ]
             if prefer_all_nbar and all_h:
-                part_specs.append((all_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
+                part_specs.append((all_h, cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
             elif leg_h:
-                part_specs.append((leg_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_{yr}_{half}.csv"))
+                part_specs.append((leg_h, cfg.manifest_dir / f"MODIS_MCD43A4_{yr}_{half}.csv"))
             elif all_h:
-                part_specs.append((all_h[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
+                part_specs.append((all_h, cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}_{half}.csv"))
         if not part_specs:
             all_y = find_raw_tifs(cfg.raw_sat_dir, f"*mcd43a4_all_{yr}*.tif")
             leg_y = [
@@ -873,14 +962,15 @@ def process_modis_nbar(
                 if "swir" not in p.name.lower() and "all" not in p.name.lower()
             ]
             if prefer_all_nbar and all_y:
-                part_specs.append((all_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
+                part_specs.append((all_y, cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
             elif leg_y:
-                part_specs.append((leg_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_{yr}.csv"))
+                part_specs.append((leg_y, cfg.manifest_dir / f"MODIS_MCD43A4_{yr}.csv"))
             elif all_y:
-                part_specs.append((all_y[0], cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
+                part_specs.append((all_y, cfg.manifest_dir / f"MODIS_MCD43A4_ALL_{yr}.csv"))
 
-        for tif_path, manifest_csv in part_specs:
-            bdf = index_geotiff_bands(tif_path, nbar_vars, manifest_csv)
+        for tile_paths, manifest_csv in part_specs:
+            active_tiles = [p for p in tile_paths if tif_intersects_grid(p, grid)] or tile_paths
+            bdf = index_geotiff_bands(active_tiles[0], nbar_vars, manifest_csv)
             if bdf.empty:
                 continue
             has_qa = set(qa_vars).issubset(set(bdf["var"].unique()))
@@ -896,23 +986,26 @@ def process_modis_nbar(
             ndvi_half = np.full((len(dates), grid.height, grid.width), np.nan, dtype="float32")
             evi_half = np.full((len(dates), grid.height, grid.width), np.nan, dtype="float32")
 
-            with rasterio.open(tif_path) as src:
+            all_needed = sorted({int(piv.loc[d, v]) for v in active_vars for d in dates})
+            for tif_path in active_tiles:
+                with rasterio.open(tif_path) as src:
+                    raw_all, pos_all = read_bands_fast(src, all_needed)
+                    src_crs = src.crs
+                    src_tf = src.transform
                 for start in range(0, len(dates), nbar_batch):
                     d_chunk = dates[start : start + nbar_batch]
                     m = len(d_chunk)
-                    idx_list = []
-                    for v in active_vars:
-                        idx_list.extend(int(piv.loc[d, v]) for d in d_chunk)
-                    raw_blk = src.read(idx_list).reshape(len(active_vars), m, src.height, src.width)
-
-                    b1 = raw_blk[0].astype("float32")
-                    b2 = raw_blk[1].astype("float32")
-                    b3 = raw_blk[2].astype("float32")
+                    b1 = raw_all[[pos_all[int(piv.loc[d, active_vars[0]])] for d in d_chunk]].astype("float32")
+                    b2 = raw_all[[pos_all[int(piv.loc[d, active_vars[1]])] for d in d_chunk]].astype("float32")
+                    b3 = raw_all[[pos_all[int(piv.loc[d, active_vars[2]])] for d in d_chunk]].astype("float32")
                     if has_qa:
-                        good = (raw_blk[3] <= 1) & (raw_blk[4] <= 1) & (raw_blk[5] <= 1)
+                        q1 = raw_all[[pos_all[int(piv.loc[d, active_vars[3]])] for d in d_chunk]]
+                        q2 = raw_all[[pos_all[int(piv.loc[d, active_vars[4]])] for d in d_chunk]]
+                        q3 = raw_all[[pos_all[int(piv.loc[d, active_vars[5]])] for d in d_chunk]]
+                        good = (q1 <= 1) & (q2 <= 1) & (q3 <= 1)
+                        del q1, q2, q3
                     else:
                         good = (b1 > 0) & (b2 > 0) & (b3 > 0)
-                    del raw_blk
 
                     red = np.where(good & (b1 > 0), b1 * 0.0001, np.nan)
                     nir = np.where(good & (b2 > 0), b2 * 0.0001, np.nan)
@@ -928,13 +1021,19 @@ def process_modis_nbar(
                     both_500 = np.concatenate([ndvi_500, evi_500], axis=0)
                     del ndvi_500, evi_500
                     warped = grid.reproject_batch(
-                        both_500, src.crs, src.transform, resampling=Resampling.average
+                        both_500, src_crs, src_tf, resampling=Resampling.average
                     )
                     del both_500
                     warped[:, water_mask] = np.nan
-                    ndvi_half[start : start + m] = warped[:m]
-                    evi_half[start : start + m] = warped[m:]
-                    del warped
+                    w_ndvi = warped[:m]
+                    w_evi = warped[m:]
+                    ok_n = np.isfinite(w_ndvi)
+                    ok_e = np.isfinite(w_evi)
+                    ndvi_half[start : start + m][ok_n] = w_ndvi[ok_n]
+                    evi_half[start : start + m][ok_e] = w_evi[ok_e]
+                    del warped, w_ndvi, w_evi, ok_n, ok_e
+                del raw_all
+                gc.collect()
 
             all_dates.extend(dates)
             ndvi_parts.append(ndvi_half)
