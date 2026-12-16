@@ -121,8 +121,8 @@ REPO_DIR="/mnt/work/Thesis_SM"
 if [[ -d "${REPO_DIR}/.git" ]]; then
   log "Updating existing repo in ${REPO_DIR}..."
   git -C "${REPO_DIR}" fetch --all --prune
-  git -C "${REPO_DIR}" checkout "${REPO_BRANCH}"
-  git -C "${REPO_DIR}" pull --ff-only origin "${REPO_BRANCH}"
+  git -C "${REPO_DIR}" checkout -f "${REPO_BRANCH}"
+  git -C "${REPO_DIR}" reset --hard "origin/${REPO_BRANCH}"
 else
   log "Cloning ${REPO_URL} (branch: ${REPO_BRANCH}) into ${REPO_DIR}..."
   git clone --branch "${REPO_BRANCH}" --depth 1 "${REPO_URL}" "${REPO_DIR}"
