@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import gc
 import json
 import math
 import os
 import shutil
 import subprocess
 import tarfile
+import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -400,7 +402,7 @@ def compute_fold_strict_scalers(
     log1p_channels: Sequence[str] = (),
     n_folds: int = 5,
     identity_channels: Sequence[str] = (),
-    chunk_t: int = 256,
+    chunk_t: int = 64,
 ) -> dict[str, dict[str, dict[str, float]]]:
     """Compute fold-strict `(mean, std)` scalers using only pixels with `fold != val_fold`."""
     is_static = arr.ndim == 3
@@ -527,7 +529,7 @@ def compute_pixel_clim_stats(
     valid_land_mask: np.ndarray,
     channel_names: Sequence[str],
     pixel_z_channels: Sequence[str],
-    chunk_t: int = 256,
+    chunk_t: int = 64,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute unsupervised per-pixel `(mean, std)` across all days for `pixel_z_channels`."""
     if arr.ndim != 4:
@@ -917,7 +919,7 @@ def build_swir_flux_sidecar(
     ]
 
     years = list(cfg.time.years())
-    max_workers = min(3, max(1, len(years)))
+    max_workers = min(3, max(1, (os.cpu_count() or 2) // 2), max(1, len(years)))
     gdal_thr = max(2, (os.cpu_count() or 4) // max_workers)
 
     def _process_swir_flux_year(yr: int) -> int:
@@ -992,46 +994,51 @@ def build_swir_flux_sidecar(
                 b7_idx = [int(piv.loc[d, "Nadir_Reflectance_Band7"]) for d in valid_dates]
                 qa6_idx = [int(piv.loc[d, "BRDF_Albedo_Band_Mandatory_Quality_Band6"]) for d in valid_dates] if has_qa else []
                 qa7_idx = [int(piv.loc[d, "BRDF_Albedo_Band_Mandatory_Quality_Band7"]) for d in valid_dates] if has_qa else []
-                all_b = b6_idx + b7_idx + qa6_idx + qa7_idx
 
                 with rasterio.open(tif_path) as src:
                     src_crs: Any = src.crs if src.crs is not None else "EPSG:4326"
                     src_tf = src.transform
-                    raw_all, pos = _read_bands_once(src, all_b)
+                    for c0 in range(0, len(valid_dates), 32):
+                        c1 = min(c0 + 32, len(valid_dates))
+                        sub_dates = valid_dates[c0:c1]
+                        sub_b6 = b6_idx[c0:c1]
+                        sub_b7 = b7_idx[c0:c1]
+                        sub_qa6 = qa6_idx[c0:c1] if has_qa else []
+                        sub_qa7 = qa7_idx[c0:c1] if has_qa else []
+                        raw_all, pos = _read_bands_once(src, sub_b6 + sub_b7 + sub_qa6 + sub_qa7)
 
-                m = len(valid_dates)
-                p6 = [pos[b] for b in b6_idx]
-                p7 = [pos[b] for b in b7_idx]
-                b6 = raw_all[p6].astype(np.float32)
-                b7 = raw_all[p7].astype(np.float32)
-                if has_qa:
-                    good = (raw_all[[pos[b] for b in qa6_idx]] <= 1) & (raw_all[[pos[b] for b in qa7_idx]] <= 1)
-                else:
-                    good = np.ones_like(b6, dtype=bool)
-                del raw_all
+                        m = len(sub_dates)
+                        b6 = raw_all[[pos[b] for b in sub_b6]].astype(np.float32)
+                        b7 = raw_all[[pos[b] for b in sub_b7]].astype(np.float32)
+                        if has_qa:
+                            good = (raw_all[[pos[b] for b in sub_qa6]] <= 1) & (raw_all[[pos[b] for b in sub_qa7]] <= 1)
+                        else:
+                            good = np.ones_like(b6, dtype=bool)
+                        del raw_all
 
-                both_src = np.empty((2 * m, b6.shape[1], b6.shape[2]), dtype=np.float32)
-                both_src[:m] = np.where(good & (b6 > 0), b6 * 0.0001, np.nan)
-                both_src[m:] = np.where(good & (b7 > 0), b7 * 0.0001, np.nan)
-                del b6, b7, good
+                        both_src = np.empty((2 * m, b6.shape[1], b6.shape[2]), dtype=np.float32)
+                        both_src[:m] = np.where(good & (b6 > 0), b6 * 0.0001, np.nan)
+                        both_src[m:] = np.where(good & (b7 > 0), b7 * 0.0001, np.nan)
+                        del b6, b7, good
 
-                warped = grid.reproject_batch(
-                    both_src, src_crs=src_crs, src_transform=src_tf, resampling=Resampling.average, num_threads=gdal_thr
-                )
-                del both_src
-                warped[:, ~valid_land] = np.nan
+                        warped = grid.reproject_batch(
+                            both_src, src_crs=src_crs, src_transform=src_tf, resampling=Resampling.average, num_threads=gdal_thr
+                        )
+                        del both_src
+                        warped[:, ~valid_land] = np.nan
 
-                for k, d_str in enumerate(valid_dates):
-                    d_idx = date_to_idx[d_str]
-                    r6_f = warped[k]
-                    r7_f = warped[m + k]
-                    r6_by_day[d_idx] = r6_f
-                    r7_by_day[d_idx] = r7_f
-                    v_swir = np.isfinite(r6_f) & np.isfinite(r7_f) & valid_land
-                    r7_c = np.clip(r7_f, 1e-4, 1.0)
-                    str_val = ((1.0 - r7_c) ** 2) / (2.0 * r7_c)
-                    mm[d_idx, 0] = np.where(v_swir, str_val, np.nan).astype(np.float16)
-                    mm[d_idx, 3] = np.where(valid_land, v_swir.astype(np.float32), np.nan).astype(np.float16)
+                        for k, d_str in enumerate(sub_dates):
+                            d_idx = date_to_idx[d_str]
+                            r6_f = warped[k].copy()
+                            r7_f = warped[m + k].copy()
+                            r6_by_day[d_idx] = r6_f
+                            r7_by_day[d_idx] = r7_f
+                            v_swir = np.isfinite(r6_f) & np.isfinite(r7_f) & valid_land
+                            r7_c = np.clip(r7_f, 1e-4, 1.0)
+                            str_val = ((1.0 - r7_c) ** 2) / (2.0 * r7_c)
+                            mm[d_idx, 0] = np.where(v_swir, str_val, np.nan).astype(np.float16)
+                            mm[d_idx, 3] = np.where(valid_land, v_swir.astype(np.float32), np.nan).astype(np.float16)
+                        del warped
 
             if r6_by_day:
                 nir_specs: list[tuple[Path, Path | None]] = []
@@ -1091,30 +1098,36 @@ def build_swir_flux_sidecar(
                     with rasterio.open(nir_tif) as src:
                         src_crs_n: Any = src.crs if src.crs is not None else "EPSG:4326"
                         src_tf_n = src.transform
-                        raw_n, pos_n = _read_bands_once(src, b2_idx + qa2_idx)
+                        for c0 in range(0, len(nir_dates), 32):
+                            c1 = min(c0 + 32, len(nir_dates))
+                            sub_ndates = nir_dates[c0:c1]
+                            sub_b2 = b2_idx[c0:c1]
+                            sub_qa2 = qa2_idx[c0:c1] if has_nqa else []
+                            raw_n, pos_n = _read_bands_once(src, sub_b2 + sub_qa2)
 
-                    b2 = raw_n[[pos_n[b] for b in b2_idx]].astype(np.float32)
-                    good2 = (raw_n[[pos_n[b] for b in qa2_idx]] <= 1) if has_nqa else np.ones_like(b2, dtype=bool)
-                    del raw_n
-                    nir_src = np.where(good2 & (b2 > 0), b2 * 0.0001, np.nan).astype(np.float32)
-                    del b2, good2
+                            b2 = raw_n[[pos_n[b] for b in sub_b2]].astype(np.float32)
+                            good2 = (raw_n[[pos_n[b] for b in sub_qa2]] <= 1) if has_nqa else np.ones_like(b2, dtype=bool)
+                            del raw_n
+                            nir_src = np.where(good2 & (b2 > 0), b2 * 0.0001, np.nan).astype(np.float32)
+                            del b2, good2
 
-                    warped_n = grid.reproject_batch(
-                        nir_src, src_crs=src_crs_n, src_transform=src_tf_n, resampling=Resampling.average, num_threads=gdal_thr
-                    )
-                    del nir_src
-                    warped_n[:, ~valid_land] = np.nan
+                            warped_n = grid.reproject_batch(
+                                nir_src, src_crs=src_crs_n, src_transform=src_tf_n, resampling=Resampling.average, num_threads=gdal_thr
+                            )
+                            del nir_src
+                            warped_n[:, ~valid_land] = np.nan
 
-                    for k, d_str in enumerate(nir_dates):
-                        d_idx = date_to_idx[d_str]
-                        nir_f = warped_n[k]
-                        r6_f = r6_by_day[d_idx]
-                        r7_f = r7_by_day[d_idx]
-                        ok_3 = np.isfinite(nir_f) & np.isfinite(r6_f) & np.isfinite(r7_f) & valid_land
-                        ndmi_v = np.clip((nir_f - r6_f) / np.maximum(nir_f + r6_f, 1e-5), -1.0, 1.0)
-                        nmdi_v = np.clip((nir_f - (r6_f - r7_f)) / np.maximum(nir_f + (r6_f - r7_f), 1e-5), -1.0, 1.0)
-                        mm[d_idx, 1] = np.where(ok_3, ndmi_v, np.nan).astype(np.float16)
-                        mm[d_idx, 2] = np.where(ok_3, nmdi_v, np.nan).astype(np.float16)
+                            for k, d_str in enumerate(sub_ndates):
+                                d_idx = date_to_idx[d_str]
+                                nir_f = warped_n[k]
+                                r6_f = r6_by_day[d_idx]
+                                r7_f = r7_by_day[d_idx]
+                                ok_3 = np.isfinite(nir_f) & np.isfinite(r6_f) & np.isfinite(r7_f) & valid_land
+                                ndmi_v = np.clip((nir_f - r6_f) / np.maximum(nir_f + r6_f, 1e-5), -1.0, 1.0)
+                                nmdi_v = np.clip((nir_f - (r6_f - r7_f)) / np.maximum(nir_f + (r6_f - r7_f), 1e-5), -1.0, 1.0)
+                                mm[d_idx, 1] = np.where(ok_3, ndmi_v, np.nan).astype(np.float16)
+                                mm[d_idx, 2] = np.where(ok_3, nmdi_v, np.nan).astype(np.float16)
+                            del warped_n
             r6_by_day.clear()
             r7_by_day.clear()
 
@@ -1148,19 +1161,22 @@ def build_swir_flux_sidecar(
                         s_crs: Any = src.crs if src.crs is not None else "EPSG:4326"
                         s_tf = src.transform
                         s_nd = src.nodata
-                        raw_s, pos_s = _read_bands_once(src, [b for b, _, _ in s_tasks])
-                    blk = raw_s[[pos_s[b] for b, _, _ in s_tasks]].astype(np.float32)
-                    del raw_s
-                    if s_nd is not None:
-                        blk = np.where(blk == s_nd, np.nan, blk)
-                    blk = np.where(blk <= -9000.0, np.nan, blk)
-                    warped = grid.reproject_batch(
-                        blk, src_crs=s_crs, src_transform=s_tf, resampling=Resampling.bilinear, num_threads=gdal_thr
-                    )
-                    del blk
-                    warped[:, ~valid_land] = np.nan
-                    for k, (_, ch_i, d_i) in enumerate(s_tasks):
-                        mm[d_i, ch_i] = warped[k].astype(np.float16)
+                        for c0 in range(0, len(s_tasks), 64):
+                            sub_tasks = s_tasks[c0 : c0 + 64]
+                            raw_s, pos_s = _read_bands_once(src, [b for b, _, _ in sub_tasks])
+                            blk = raw_s[[pos_s[b] for b, _, _ in sub_tasks]].astype(np.float32)
+                            del raw_s
+                            if s_nd is not None:
+                                blk = np.where(blk == s_nd, np.nan, blk)
+                            blk = np.where(blk <= -9000.0, np.nan, blk)
+                            warped = grid.reproject_batch(
+                                blk, src_crs=s_crs, src_transform=s_tf, resampling=Resampling.bilinear, num_threads=gdal_thr
+                            )
+                            del blk
+                            warped[:, ~valid_land] = np.nan
+                            for k, (_, ch_i, d_i) in enumerate(sub_tasks):
+                                mm[d_i, ch_i] = warped[k].astype(np.float16)
+                            del warped
 
             # (c) ERA5-Land Fluxes (channels 11..14)
             era5_all_tifs = _find_source_tifs(
@@ -1194,34 +1210,40 @@ def build_swir_flux_sidecar(
                         e_crs: Any = src.crs if src.crs is not None else "EPSG:4326"
                         e_tf = src.transform
                         e_nd = src.nodata
-                        raw_e, pos_e = _read_bands_once(src, [b for b, _, _ in e_tasks])
-                    blk = raw_e[[pos_e[b] for b, _, _ in e_tasks]].astype(np.float32)
-                    del raw_e
-                    if e_nd is not None:
-                        blk = np.where(blk == e_nd, np.nan, blk)
-                    warped = grid.reproject_batch(
-                        blk, src_crs=e_crs, src_transform=e_tf, resampling=Resampling.bilinear, num_threads=gdal_thr
-                    )
-                    del blk
-                    warped[:, ~valid_land] = np.nan
-                    for k, (_, vname, d_i) in enumerate(e_tasks):
-                        frame = warped[k]
-                        if vname == "volumetric_soil_water_layer_1":
-                            mm[d_i, 11] = frame.astype(np.float16)
-                        elif vname == "volumetric_soil_water_layer_2":
-                            mm[d_i, 12] = frame.astype(np.float16)
-                        elif vname == "total_evaporation_hourly":
-                            mm[d_i, 14] = frame.astype(np.float16)
-                        elif vname == "u_component_of_wind_10m":
-                            u10_by_day[d_i] = frame
-                        elif vname == "v_component_of_wind_10m":
-                            v10_by_day[d_i] = frame
+                        for c0 in range(0, len(e_tasks), 64):
+                            sub_tasks = e_tasks[c0 : c0 + 64]
+                            raw_e, pos_e = _read_bands_once(src, [b for b, _, _ in sub_tasks])
+                            blk = raw_e[[pos_e[b] for b, _, _ in sub_tasks]].astype(np.float32)
+                            del raw_e
+                            if e_nd is not None:
+                                blk = np.where(blk == e_nd, np.nan, blk)
+                            warped = grid.reproject_batch(
+                                blk, src_crs=e_crs, src_transform=e_tf, resampling=Resampling.bilinear, num_threads=gdal_thr
+                            )
+                            del blk
+                            warped[:, ~valid_land] = np.nan
+                            for k, (_, vname, d_i) in enumerate(sub_tasks):
+                                frame = warped[k]
+                                if vname == "volumetric_soil_water_layer_1":
+                                    mm[d_i, 11] = frame.astype(np.float16)
+                                elif vname == "volumetric_soil_water_layer_2":
+                                    mm[d_i, 12] = frame.astype(np.float16)
+                                elif vname == "total_evaporation_hourly":
+                                    mm[d_i, 14] = frame.astype(np.float16)
+                                elif vname == "u_component_of_wind_10m":
+                                    u10_by_day[d_i] = frame
+                                elif vname == "v_component_of_wind_10m":
+                                    v10_by_day[d_i] = frame
+                            del warped
             for d_i, u_f in u10_by_day.items():
                 v_f = v10_by_day.get(d_i)
                 if v_f is not None:
                     w_mag = np.hypot(u_f, v_f)
                     ok_w = np.isfinite(w_mag) & valid_land
                     mm[d_i, 13] = np.where(ok_w, w_mag, np.nan).astype(np.float16)
+            u10_by_day.clear()
+            v10_by_day.clear()
+            gc.collect()
         return yr
 
     with FileProgressLogger("build_swir_flux_sidecar", total=len(years), log_path=Path("/tmp/thesis_sm_progress.log")) as plog:
@@ -1290,7 +1312,15 @@ def build_s1_sar_sidecar(
     date_to_idx = {d: i for i, d in enumerate(dates)}
 
     slots = ("vv_asc", "vh_asc", "vv_desc", "vh_desc")
-    orbits = {s: np.full((n_days, h, w), np.nan, dtype=np.float32) for s in slots}
+    orbits_bytes = len(slots) * n_days * h * w * 4
+    s1_tmp_ctx = tempfile.TemporaryDirectory(prefix=".s1_orbits_", dir=sdir) if orbits_bytes > 2 * 1024**3 else None
+    if s1_tmp_ctx is not None:
+        orbits = {
+            s: _alloc_nan_memmap(Path(s1_tmp_ctx.name) / f"{s}.dat", shape=(n_days, h, w), dtype=np.float32)
+            for s in slots
+        }
+    else:
+        orbits = {s: np.full((n_days, h, w), np.nan, dtype=np.float32) for s in slots}
     suffix_map = (
         ("_vv_asc", "vv_asc"),
         ("_vh_asc", "vh_asc"),
@@ -1299,7 +1329,7 @@ def build_s1_sar_sidecar(
     )
 
     years = list(cfg.time.years())
-    max_workers = min(4, max(1, len(years)))
+    max_workers = min(4, max(1, (os.cpu_count() or 2) // 2), max(1, len(years)))
     gdal_thr = max(2, (os.cpu_count() or 4) // max_workers)
 
     def _process_s1_year(yr: int) -> int:
@@ -1407,24 +1437,30 @@ def build_s1_sar_sidecar(
             ).astype(np.float32)
         return yr
 
-    with FileProgressLogger("build_s1_sar_sidecar", total=len(years), log_path=Path("/tmp/thesis_sm_progress.log")) as plog:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = [pool.submit(_process_s1_year, yr) for yr in years]
-            for done_i, fut in enumerate(as_completed(futs), start=1):
-                yr_done = fut.result()
-                plog.step(done=done_i, note=f"year={yr_done}")
+    try:
+        with FileProgressLogger("build_s1_sar_sidecar", total=len(years), log_path=Path("/tmp/thesis_sm_progress.log")) as plog:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futs = [pool.submit(_process_s1_year, yr) for yr in years]
+                for done_i, fut in enumerate(as_completed(futs), start=1):
+                    yr_done = fut.result()
+                    plog.step(done=done_i, note=f"year={yr_done}")
 
-    tmp_dat = dat_path.with_name(f".{dat_path.name}.tmp")
-    mm = _alloc_nan_memmap(tmp_dat, shape=(n_days, len(G4_CHANNELS), h, w), dtype=np.float16)
-    compute_causal_s1_locf(
-        orbits["vv_asc"],
-        orbits["vh_asc"],
-        orbits["vv_desc"],
-        orbits["vh_desc"],
-        valid_land,
-        out=mm,
-    )
-    orbits.clear()
+        tmp_dat = dat_path.with_name(f".{dat_path.name}.tmp")
+        mm = _alloc_nan_memmap(tmp_dat, shape=(n_days, len(G4_CHANNELS), h, w), dtype=np.float16)
+        compute_causal_s1_locf(
+            orbits["vv_asc"],
+            orbits["vh_asc"],
+            orbits["vv_desc"],
+            orbits["vh_desc"],
+            valid_land,
+            out=mm,
+        )
+        orbits.clear()
+        gc.collect()
+    finally:
+        orbits.clear()
+        if s1_tmp_ctx is not None:
+            s1_tmp_ctx.cleanup()
     mm.flush()
 
     scalers = compute_fold_strict_scalers(
