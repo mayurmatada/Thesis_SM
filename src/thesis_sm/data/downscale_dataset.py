@@ -1064,6 +1064,21 @@ def _summarize_obs_counts(obs_df: pl.DataFrame, n_folds: int) -> dict[str, Any]:
     }
 
 
+def _ensure_v2_raw_fp16_cache(compiled_dir: Path, out_dir: Path, overwrite: bool = False) -> None:
+    """Build `downscale/v2_raw_fp16.dat` if base dynamic + Step 4A LST memmaps are present."""
+    meta_p = compiled_dir / "metadata.json"
+    if not (meta_p.exists() and (compiled_dir / "dynamic_base.dat").exists() and (compiled_dir / "lst_recon_4a.dat").exists()):
+        return
+    with meta_p.open("r", encoding="utf-8") as f:
+        base_meta = json.load(f)
+    dyn_names = base_meta.get("dynamic_base_names", [])
+    if "sin_doy" not in dyn_names or "cos_doy" not in dyn_names:
+        return
+    from thesis_sm.modeling.dataset import build_v2_raw_fp16_cache
+
+    build_v2_raw_fp16_cache(compiled_dir, out_dir, overwrite=overwrite)
+
+
 def prepare_downscale_dataset(
     cfg: PipelineConfig,
     overwrite: bool = False,
@@ -1076,6 +1091,7 @@ def prepare_downscale_dataset(
         raise FileNotFoundError(f"Missing base metadata.json in {compiled_dir}")
 
     if not overwrite and all((out_dir / fn).exists() for fn in DOWNSCALE_ARTIFACT_FILES):
+        _ensure_v2_raw_fp16_cache(compiled_dir, out_dir, overwrite=False)
         print(f"[SKIP] Downscale dataset artifacts already exist in {out_dir} (use --overwrite to rebuild).")
         with (out_dir / "metadata.json").open("r", encoding="utf-8") as f:
             return json.load(f)
@@ -1231,6 +1247,7 @@ def prepare_downscale_dataset(
             "legacy_file_snapshots": legacy_before,
         }
         _atomic_write_json(out_dir / "metadata.json", metadata_ds)
+        _ensure_v2_raw_fp16_cache(compiled_dir, out_dir, overwrite=overwrite)
         assert_legacy_files_untouched(compiled_dir, legacy_before)
         tracker.finish("Downscale dataset prepared successfully")
 
