@@ -444,6 +444,79 @@ def _streaming_fold_stats(
     return out
 
 
+def _streaming_fold_stats_multi(
+    mm_arr: np.memmap,
+    ch_specs: list[tuple[int, str]],
+    folds: np.ndarray,
+    t_len: int,
+    n_folds: int,
+    chunk_t: int,
+    log1p_set: set[str],
+    log_static_set: set[str],
+    apply_skew: bool = True,
+    region_label: str = "",
+) -> dict[str, dict[int, dict[str, float]]]:
+    """Compute fold-strict mean/std for all requested channels in ONE sequential time pass."""
+    n_ch = len(ch_specs)
+    fold_n = np.zeros((n_ch, n_folds), dtype=np.int64)
+    fold_sum = np.zeros((n_ch, n_folds), dtype=np.float64)
+    fold_sq = np.zeros((n_ch, n_folds), dtype=np.float64)
+    refs: list[float | None] = [None] * n_ch
+    fold_masks = [(folds == f) for f in range(n_folds)]
+    active_folds = [f for f in range(n_folds) if fold_masks[f].any()]
+
+    step_t = min(max(1, int(chunk_t)), 64)
+    starts = list(range(0, t_len, step_t))
+    t0_wall = time.monotonic()
+    for idx_s, t0 in enumerate(starts, start=1):
+        t1 = min(t0 + step_t, t_len)
+        blk = mm_arr[t0:t1]
+        for k, (c_idx, name) in enumerate(ch_specs):
+            ch_arr = blk[:, c_idx, :, :].astype(np.float32, copy=False)
+            if apply_skew:
+                ch_arr = apply_skew_transform(ch_arr, name, log1p_set, log_static_set)
+            if refs[k] is None:
+                finite = ch_arr[np.isfinite(ch_arr)]
+                refs[k] = float(np.mean(finite)) if finite.size > 0 else 0.0
+            ref_k = refs[k]
+            assert ref_k is not None
+            for f in active_folds:
+                vals = ch_arr[:, fold_masks[f]]
+                vals = vals[np.isfinite(vals)]
+                if vals.size == 0:
+                    continue
+                shifted = vals.astype(np.float64) - ref_k
+                fold_n[k, f] += vals.size
+                fold_sum[k, f] += shifted.sum()
+                fold_sq[k, f] += np.dot(shifted, shifted)
+        del blk
+        if region_label and (idx_s == len(starts) or idx_s % max(1, len(starts) // 10) == 0):
+            el = time.monotonic() - t0_wall
+            eta = (el / idx_s) * (len(starts) - idx_s)
+            _log_compile(
+                f"[{region_label}][scalers] [{t1}/{t_len} days | {100.0 * t1 / max(t_len, 1):.0f}%] "
+                f"elapsed={el:.1f}s ETA={eta:.1f}s"
+            )
+
+    out: dict[str, dict[int, dict[str, float]]] = {}
+    for k, (_, name) in enumerate(ch_specs):
+        base_ref = 0.0 if refs[k] is None else refs[k]
+        ch_out: dict[int, dict[str, float]] = {}
+        for val_fold in range(n_folds):
+            other = [f for f in range(n_folds) if f != val_fold]
+            n = int(fold_n[k, other].sum())
+            if n == 0:
+                ch_out[val_fold] = {"mean": 0.0, "std": 1.0}
+                continue
+            s = fold_sum[k, other].sum()
+            sq = fold_sq[k, other].sum()
+            mean_shifted = s / n
+            var = max((sq / n) - (mean_shifted ** 2), 1e-12)
+            ch_out[val_fold] = {"mean": float(base_ref + mean_shifted), "std": float(np.sqrt(var))}
+        out[name] = ch_out
+    return out
+
+
 def compute_fold_scalers(
     cfg: PipelineConfig,
     grid: MasterGrid,
@@ -485,34 +558,50 @@ def compute_fold_scalers(
     scalers: dict[str, dict[str, dict[str, float]]] = {f"fold_{f}": {} for f in range(n_folds)}
 
     active_dyn = [n for n in dyn_channels if n in dynamic_names]
-    t_sc0 = time.monotonic()
-    _log_compile(f"[{cfg.region.name}][scalers] Computing 5-fold scalers for {len(active_dyn)} dynamic channels...")
-    for ch_i, name in enumerate(active_dyn, start=1):
-        c_idx = dynamic_names.index(name)
-        stats = _streaming_fold_stats(
-            dyn_mm, c_idx, name, folds, t_len, n_folds, chunk_t, log1p_set, log_static_set, apply_skew=True
+    _log_compile(
+        f"[{cfg.region.name}][scalers] Computing 5-fold scalers for {len(active_dyn)} dynamic channels (single-pass)..."
+    )
+    if active_dyn:
+        dyn_specs_idx = [(dynamic_names.index(n), n) for n in active_dyn]
+        dyn_stats = _streaming_fold_stats_multi(
+            dyn_mm,
+            dyn_specs_idx,
+            folds,
+            t_len,
+            n_folds,
+            chunk_t,
+            log1p_set,
+            log_static_set,
+            apply_skew=True,
+            region_label=cfg.region.name,
         )
-        for f in range(n_folds):
-            scalers[f"fold_{f}"][name] = stats[f]
-        elapsed = time.monotonic() - t_sc0
-        eta = (elapsed / ch_i) * (len(active_dyn) - ch_i)
-        _log_compile(
-            f"[{cfg.region.name}][scalers] [{ch_i}/{len(active_dyn)} | {100.0 * ch_i / len(active_dyn):.0f}%] "
-            f"ch={name} elapsed={elapsed:.1f}s ETA={eta:.1f}s"
-        )
+        for name, stats in dyn_stats.items():
+            for f in range(n_folds):
+                scalers[f"fold_{f}"][name] = stats[f]
 
     if use_4a_lst and lst_mm is not None:
+        lst_specs_idx: list[tuple[int, str]] = []
         for name in lst_4a_names:
             if name == "lst_imputed_mask":
                 for f in range(n_folds):
                     scalers[f"fold_{f}"][name] = {"mean": 0.0, "std": 1.0}
                 continue
-            c_idx = lst_4a_names.index(name)
-            stats = _streaming_fold_stats(
-                lst_mm, c_idx, name, folds, t_len, n_folds, chunk_t, log1p_set, log_static_set, apply_skew=False
+            lst_specs_idx.append((lst_4a_names.index(name), name))
+        if lst_specs_idx:
+            lst_stats = _streaming_fold_stats_multi(
+                lst_mm,
+                lst_specs_idx,
+                folds,
+                t_len,
+                n_folds,
+                chunk_t,
+                log1p_set,
+                log_static_set,
+                apply_skew=False,
             )
-            for f in range(n_folds):
-                scalers[f"fold_{f}"][name] = stats[f]
+            for name, stats in lst_stats.items():
+                for f in range(n_folds):
+                    scalers[f"fold_{f}"][name] = stats[f]
 
     for name in static_channels:
         if name not in static_names:
@@ -683,15 +772,23 @@ def verify_compiled_dataset(cfg: PipelineConfig, check_4b: bool = False) -> dict
     if water.any():
         assert np.isnan(g_mm[:, water]).all(), "Found ground targets on water pixels!"
 
-    nan_pcts: dict[str, float] = {}
-    for i, name in enumerate(meta["dynamic_base_names"]):
-        nan_count = 0
-        total_count = 0
-        for t0 in range(0, t_len, chunk_t):
-            sl = dyn_mm[t0 : t0 + chunk_t, i, :, :][:, land]
-            nan_count += int(np.isnan(sl).sum())
-            total_count += sl.size
-        nan_pcts[name] = 100.0 * nan_count / max(total_count, 1)
+    dyn_names_list = list(meta["dynamic_base_names"])
+    nan_counts = np.zeros(len(dyn_names_list), dtype=np.int64)
+    total_land_per_ch = int(land.sum()) * t_len
+    ver_step = min(max(1, int(chunk_t)), 64)
+    t_ver0 = time.monotonic()
+    _log_compile(f"[{cfg.region.name}][verify] Scanning dynamic_base.dat ({t_len} days, single-pass)...")
+    for t0 in range(0, t_len, ver_step):
+        t1 = min(t0 + ver_step, t_len)
+        blk = dyn_mm[t0:t1]
+        for i in range(len(dyn_names_list)):
+            nan_counts[i] += int(np.isnan(blk[:, i, :, :][:, land]).sum())
+        del blk
+    nan_pcts = {
+        name: 100.0 * int(nan_counts[i]) / max(total_land_per_ch, 1)
+        for i, name in enumerate(dyn_names_list)
+    }
+    _log_compile(f"[{cfg.region.name}][verify] Single-pass NaN scan done in {time.monotonic() - t_ver0:.1f}s.")
 
     valid_targets = sum(int(np.isfinite(g_mm[t0 : t0 + chunk_t]).sum()) for t0 in range(0, t_len, chunk_t))
     cosmos_n = pl.scan_parquet(out_dir / "ground_cosmos_benchmark.parquet").select(pl.len()).collect().item()

@@ -145,14 +145,15 @@ rclone copy gdrive:Thesis_SM_Regions/Shared_Ground Data/Shared/Ground_SM --trans
 
 # 5. Run streaming pipeline for Full_Upper + High_dens_texas
 N_CORES="$(nproc)"
-log "Starting thesis-sm stream-process with ${N_CORES} workers..."
+MRMS_WORKERS=$(( N_CORES > 8 ? N_CORES : 8 ))
+log "Starting thesis-sm stream-process with ${N_CORES} vCPUs (mrms-workers=${MRMS_WORKERS})..."
 .venv/bin/thesis-sm stream-process \
   --config configs/full_upper.yaml \
   --extra-regions configs/high_dens_texas.yaml \
   --source-remote gdrive:Full_Upper_Satellite_Raw \
   --scratch-raw-dir /mnt/work/raw_scratch \
   --sidecar-groups G3 G4 \
-  --with-mrms --mrms-workers "${N_CORES}" \
+  --with-mrms --mrms-workers "${MRMS_WORKERS}" \
   --prune-intermediate \
   --upload-dest gdrive:Thesis_SM_Regions
 

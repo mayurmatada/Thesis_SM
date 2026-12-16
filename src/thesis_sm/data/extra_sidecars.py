@@ -1442,24 +1442,27 @@ def build_s1_sar_sidecar(
 
                     if matched:
                         raw_s1, pos_s1 = _read_bands_once(src, [b for b, _, _ in matched])
-                        arr_chunk = raw_s1[[pos_s1[b] for b, _, _ in matched]].astype(np.float32)
+                        for c0 in range(0, len(matched), 64):
+                            sub_m = matched[c0 : c0 + 64]
+                            arr_chunk = raw_s1[[pos_s1[b] for b, _, _ in sub_m]].astype(np.float32)
+                            if src_nodata is not None:
+                                arr_chunk = np.where(arr_chunk == src_nodata, np.nan, arr_chunk)
+                            warped = grid.reproject_batch(
+                                arr_chunk,
+                                src_crs=src_crs,
+                                src_transform=src_transform,
+                                resampling=Resampling.average,
+                                num_threads=gdal_thr,
+                            )
+                            del arr_chunk
+                            warped[:, ~valid_land] = np.nan
+                            for k, (_, slot_name, rel_idx) in enumerate(sub_m):
+                                frame = warped[k]
+                                fin = np.isfinite(frame)
+                                yr_sums[slot_name][rel_idx][fin] += frame[fin]
+                                yr_cnts[slot_name][rel_idx][fin] += 1
+                            del warped
                         del raw_s1
-                        if src_nodata is not None:
-                            arr_chunk = np.where(arr_chunk == src_nodata, np.nan, arr_chunk)
-                        warped = grid.reproject_batch(
-                            arr_chunk,
-                            src_crs=src_crs,
-                            src_transform=src_transform,
-                            resampling=Resampling.average,
-                            num_threads=gdal_thr,
-                        )
-                        del arr_chunk
-                        warped[:, ~valid_land] = np.nan
-                        for k, (_, slot_name, rel_idx) in enumerate(matched):
-                            frame = warped[k]
-                            fin = np.isfinite(frame)
-                            yr_sums[slot_name][rel_idx][fin] += frame[fin]
-                            yr_cnts[slot_name][rel_idx][fin] += 1
                     elif band_count >= 4:
                         warped = _warp_tif_to_master(
                             tif, grid, valid_land, resampling=Resampling.average, num_threads=gdal_thr
