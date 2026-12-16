@@ -40,9 +40,16 @@ def _gdal_env(num_threads: int | str = "ALL_CPUS") -> rasterio.Env:
 def _alloc_nan_memmap(path: Path, shape: tuple[int, ...], dtype: Any = np.float16, chunk_t: int = 256) -> np.memmap:
     """Allocate a writable memmap initialized to NaN in bounded time chunks (low RAM)."""
     mm = np.memmap(path, dtype=dtype, mode="w+", shape=shape)
+    total_gb = (int(np.prod(shape)) * np.dtype(dtype).itemsize) / 1e9
     if len(shape) >= 1 and shape[0] > 0:
+        log_alloc = total_gb >= 1.0
+        if log_alloc:
+            print(f"[alloc] Initializing {path.name} ({total_gb:.2f} GB) to NaN...", flush=True)
         for t0 in range(0, shape[0], chunk_t):
-            mm[t0 : min(t0 + chunk_t, shape[0])] = np.nan
+            t1 = min(t0 + chunk_t, shape[0])
+            mm[t0:t1] = np.nan
+            if log_alloc and (t1 == shape[0] or (t0 // chunk_t) % 4 == 3):
+                print(f"  [alloc] {path.name}: {t1}/{shape[0]} ({100.0 * t1 / shape[0]:.0f}%)", flush=True)
     return mm
 
 
@@ -998,6 +1005,12 @@ def build_swir_flux_sidecar(
                 with rasterio.open(tif_path) as src:
                     src_crs: Any = src.crs if src.crs is not None else "EPSG:4326"
                     src_tf = src.transform
+                    is_pixel_ilv = src.interleaving == rasterio.enums.Interleaving.pixel
+                    all_raw: np.ndarray | None = None
+                    all_pos: dict[int, int] = {}
+                    if is_pixel_ilv:
+                        # Single GDAL pass avoids N× pixel-interleave re-decompression; kept compact in native dtype
+                        all_raw, all_pos = _read_bands_once(src, b6_idx + b7_idx + qa6_idx + qa7_idx)
                     for c0 in range(0, len(valid_dates), 32):
                         c1 = min(c0 + 32, len(valid_dates))
                         sub_dates = valid_dates[c0:c1]
@@ -1005,7 +1018,10 @@ def build_swir_flux_sidecar(
                         sub_b7 = b7_idx[c0:c1]
                         sub_qa6 = qa6_idx[c0:c1] if has_qa else []
                         sub_qa7 = qa7_idx[c0:c1] if has_qa else []
-                        raw_all, pos = _read_bands_once(src, sub_b6 + sub_b7 + sub_qa6 + sub_qa7)
+                        if all_raw is not None:
+                            raw_all, pos = all_raw, all_pos
+                        else:
+                            raw_all, pos = _read_bands_once(src, sub_b6 + sub_b7 + sub_qa6 + sub_qa7)
 
                         m = len(sub_dates)
                         b6 = raw_all[[pos[b] for b in sub_b6]].astype(np.float32)
@@ -1014,7 +1030,8 @@ def build_swir_flux_sidecar(
                             good = (raw_all[[pos[b] for b in sub_qa6]] <= 1) & (raw_all[[pos[b] for b in sub_qa7]] <= 1)
                         else:
                             good = np.ones_like(b6, dtype=bool)
-                        del raw_all
+                        if all_raw is None:
+                            del raw_all
 
                         both_src = np.empty((2 * m, b6.shape[1], b6.shape[2]), dtype=np.float32)
                         both_src[:m] = np.where(good & (b6 > 0), b6 * 0.0001, np.nan)
@@ -1039,6 +1056,7 @@ def build_swir_flux_sidecar(
                             mm[d_idx, 0] = np.where(v_swir, str_val, np.nan).astype(np.float16)
                             mm[d_idx, 3] = np.where(valid_land, v_swir.astype(np.float32), np.nan).astype(np.float16)
                         del warped
+                    del all_raw
 
             if r6_by_day:
                 nir_specs: list[tuple[Path, Path | None]] = []
@@ -1098,16 +1116,25 @@ def build_swir_flux_sidecar(
                     with rasterio.open(nir_tif) as src:
                         src_crs_n: Any = src.crs if src.crs is not None else "EPSG:4326"
                         src_tf_n = src.transform
+                        is_pixel_ilv_n = src.interleaving == rasterio.enums.Interleaving.pixel
+                        all_raw_n: np.ndarray | None = None
+                        all_pos_n: dict[int, int] = {}
+                        if is_pixel_ilv_n:
+                            all_raw_n, all_pos_n = _read_bands_once(src, b2_idx + qa2_idx)
                         for c0 in range(0, len(nir_dates), 32):
                             c1 = min(c0 + 32, len(nir_dates))
                             sub_ndates = nir_dates[c0:c1]
                             sub_b2 = b2_idx[c0:c1]
                             sub_qa2 = qa2_idx[c0:c1] if has_nqa else []
-                            raw_n, pos_n = _read_bands_once(src, sub_b2 + sub_qa2)
+                            if all_raw_n is not None:
+                                raw_n, pos_n = all_raw_n, all_pos_n
+                            else:
+                                raw_n, pos_n = _read_bands_once(src, sub_b2 + sub_qa2)
 
                             b2 = raw_n[[pos_n[b] for b in sub_b2]].astype(np.float32)
                             good2 = (raw_n[[pos_n[b] for b in sub_qa2]] <= 1) if has_nqa else np.ones_like(b2, dtype=bool)
-                            del raw_n
+                            if all_raw_n is None:
+                                del raw_n
                             nir_src = np.where(good2 & (b2 > 0), b2 * 0.0001, np.nan).astype(np.float32)
                             del b2, good2
 
@@ -1128,6 +1155,7 @@ def build_swir_flux_sidecar(
                                 mm[d_idx, 1] = np.where(ok_3, ndmi_v, np.nan).astype(np.float16)
                                 mm[d_idx, 2] = np.where(ok_3, nmdi_v, np.nan).astype(np.float16)
                             del warped_n
+                        del all_raw_n
             r6_by_day.clear()
             r7_by_day.clear()
 
@@ -1161,22 +1189,23 @@ def build_swir_flux_sidecar(
                         s_crs: Any = src.crs if src.crs is not None else "EPSG:4326"
                         s_tf = src.transform
                         s_nd = src.nodata
-                        for c0 in range(0, len(s_tasks), 64):
-                            sub_tasks = s_tasks[c0 : c0 + 64]
-                            raw_s, pos_s = _read_bands_once(src, [b for b, _, _ in sub_tasks])
-                            blk = raw_s[[pos_s[b] for b, _, _ in sub_tasks]].astype(np.float32)
-                            del raw_s
-                            if s_nd is not None:
-                                blk = np.where(blk == s_nd, np.nan, blk)
-                            blk = np.where(blk <= -9000.0, np.nan, blk)
-                            warped = grid.reproject_batch(
-                                blk, src_crs=s_crs, src_transform=s_tf, resampling=Resampling.bilinear, num_threads=gdal_thr
-                            )
-                            del blk
-                            warped[:, ~valid_land] = np.nan
-                            for k, (_, ch_i, d_i) in enumerate(sub_tasks):
-                                mm[d_i, ch_i] = warped[k].astype(np.float16)
-                            del warped
+                        # 9 km SMAP raw read is tiny (~68 MB/yr); read once, chunk only the 1 km reprojection!
+                        raw_s, pos_s = _read_bands_once(src, [b for b, _, _ in s_tasks])
+                    for c0 in range(0, len(s_tasks), 64):
+                        sub_tasks = s_tasks[c0 : c0 + 64]
+                        blk = raw_s[[pos_s[b] for b, _, _ in sub_tasks]].astype(np.float32)
+                        if s_nd is not None:
+                            blk = np.where(blk == s_nd, np.nan, blk)
+                        blk = np.where(blk <= -9000.0, np.nan, blk)
+                        warped = grid.reproject_batch(
+                            blk, src_crs=s_crs, src_transform=s_tf, resampling=Resampling.bilinear, num_threads=gdal_thr
+                        )
+                        del blk
+                        warped[:, ~valid_land] = np.nan
+                        for k, (_, ch_i, d_i) in enumerate(sub_tasks):
+                            mm[d_i, ch_i] = warped[k].astype(np.float16)
+                        del warped
+                    del raw_s
 
             # (c) ERA5-Land Fluxes (channels 11..14)
             era5_all_tifs = _find_source_tifs(
@@ -1210,31 +1239,32 @@ def build_swir_flux_sidecar(
                         e_crs: Any = src.crs if src.crs is not None else "EPSG:4326"
                         e_tf = src.transform
                         e_nd = src.nodata
-                        for c0 in range(0, len(e_tasks), 64):
-                            sub_tasks = e_tasks[c0 : c0 + 64]
-                            raw_e, pos_e = _read_bands_once(src, [b for b, _, _ in sub_tasks])
-                            blk = raw_e[[pos_e[b] for b, _, _ in sub_tasks]].astype(np.float32)
-                            del raw_e
-                            if e_nd is not None:
-                                blk = np.where(blk == e_nd, np.nan, blk)
-                            warped = grid.reproject_batch(
-                                blk, src_crs=e_crs, src_transform=e_tf, resampling=Resampling.bilinear, num_threads=gdal_thr
-                            )
-                            del blk
-                            warped[:, ~valid_land] = np.nan
-                            for k, (_, vname, d_i) in enumerate(sub_tasks):
-                                frame = warped[k]
-                                if vname == "volumetric_soil_water_layer_1":
-                                    mm[d_i, 11] = frame.astype(np.float16)
-                                elif vname == "volumetric_soil_water_layer_2":
-                                    mm[d_i, 12] = frame.astype(np.float16)
-                                elif vname == "total_evaporation_hourly":
-                                    mm[d_i, 14] = frame.astype(np.float16)
-                                elif vname == "u_component_of_wind_10m":
-                                    u10_by_day[d_i] = frame
-                                elif vname == "v_component_of_wind_10m":
-                                    v10_by_day[d_i] = frame
-                            del warped
+                        # 9 km ERA5 raw read is tiny (~48 MB/yr); read once, chunk only the 1 km reprojection!
+                        raw_e, pos_e = _read_bands_once(src, [b for b, _, _ in e_tasks])
+                    for c0 in range(0, len(e_tasks), 64):
+                        sub_tasks = e_tasks[c0 : c0 + 64]
+                        blk = raw_e[[pos_e[b] for b, _, _ in sub_tasks]].astype(np.float32)
+                        if e_nd is not None:
+                            blk = np.where(blk == e_nd, np.nan, blk)
+                        warped = grid.reproject_batch(
+                            blk, src_crs=e_crs, src_transform=e_tf, resampling=Resampling.bilinear, num_threads=gdal_thr
+                        )
+                        del blk
+                        warped[:, ~valid_land] = np.nan
+                        for k, (_, vname, d_i) in enumerate(sub_tasks):
+                            frame = warped[k]
+                            if vname == "volumetric_soil_water_layer_1":
+                                mm[d_i, 11] = frame.astype(np.float16)
+                            elif vname == "volumetric_soil_water_layer_2":
+                                mm[d_i, 12] = frame.astype(np.float16)
+                            elif vname == "total_evaporation_hourly":
+                                mm[d_i, 14] = frame.astype(np.float16)
+                            elif vname == "u_component_of_wind_10m":
+                                u10_by_day[d_i] = frame.copy()
+                            elif vname == "v_component_of_wind_10m":
+                                v10_by_day[d_i] = frame.copy()
+                        del warped
+                    del raw_e
             for d_i, u_f in u10_by_day.items():
                 v_f = v10_by_day.get(d_i)
                 if v_f is not None:
