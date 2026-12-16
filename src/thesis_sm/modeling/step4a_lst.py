@@ -19,6 +19,7 @@ from __future__ import annotations
 import gc
 import json
 import math
+import mmap
 import os
 import sys
 import time
@@ -37,8 +38,10 @@ from thesis_sm.modeling.runtime import (
     bootstrap_environment,
     detect_hardware_profile,
     ensure_mlflow_ui_running,
+    get_available_ram_gb,
     get_device,
     load_checkpoint,
+    maybe_compile_model,
     save_checkpoint_atomic,
     save_on_interrupt,
     seed_everything,
@@ -90,6 +93,8 @@ class Step4AHardwareProfile:
     use_compile: bool
     loader_threads: int
     loader_prefetch: int = 4
+    save_last_every_epochs: int = 1
+    ram_resident: bool = False
 
 
 def resolve_step4a_hardware(
@@ -97,8 +102,10 @@ def resolve_step4a_hardware(
     batch_size: str | int = "auto",
     force_compile: bool | None = None,
     device: torch.device | None = None,
+    grid_shape: tuple[int, int] | None = None,
+    dataset_bytes: int = 0,
 ) -> Step4AHardwareProfile:
-    """Resolve adaptive Step 4A precision, batch size, checkpointing, and thread counts."""
+    """Resolve adaptive Step 4A precision, batch size, checkpointing, RAM residency, and thread counts."""
     dev = get_device(device)
     base = detect_hardware_profile(
         dataset_bytes=0,
@@ -121,6 +128,7 @@ def resolve_step4a_hardware(
             use_compile=False,
             loader_threads=2,
             loader_prefetch=2,
+            save_last_every_epochs=1,
         )
     elif name == "rtx_4gb":
         prof = Step4AHardwareProfile(
@@ -136,6 +144,7 @@ def resolve_step4a_hardware(
             use_compile=False,
             loader_threads=3,
             loader_prefetch=4,
+            save_last_every_epochs=1,
         )
     elif name in ("gpu_12gb", "colab_t4"):
         prof = Step4AHardwareProfile(
@@ -151,6 +160,7 @@ def resolve_step4a_hardware(
             use_compile=False,
             loader_threads=4,
             loader_prefetch=4,
+            save_last_every_epochs=2,
         )
     else:
         # colab_l4 (22.5 GB VRAM) / colab_a100_g4: eager bf16, large batches, no ckpt needed
@@ -167,13 +177,37 @@ def resolve_step4a_hardware(
             use_compile=False,
             loader_threads=6,
             loader_prefetch=4,
+            save_last_every_epochs=5,
         )
 
     micro_bs = prof.micro_batch_size
     grad_accum = prof.grad_accum_steps
+    eval_bs = prof.eval_batch_size
+    infer_bs = prof.infer_batch_size
+    use_ckpt = prof.use_ckpt
+
+    if grid_shape is not None:
+        area_ratio = (int(grid_shape[0]) * int(grid_shape[1])) / float(167 * 278)
+        if area_ratio >= 4.0 and prof.name != "cpu":
+            use_ckpt = True
+        if str(batch_size).strip().lower() == "auto" and area_ratio > 1.25:
+            target_eff_bs = prof.micro_batch_size * prof.grad_accum_steps
+            eff_ratio = area_ratio / (2.5 if (use_ckpt and not prof.use_ckpt) else 1.0)
+            micro_bs = max(1, min(prof.micro_batch_size, int(prof.micro_batch_size / eff_ratio)))
+            grad_accum = max(1, math.ceil(target_eff_bs / micro_bs))
+        if area_ratio > 1.0:
+            eval_bs = max(1, min(prof.eval_batch_size, int(prof.eval_batch_size / max(1.0, area_ratio))))
+            infer_bs = max(1, min(prof.infer_batch_size, int(prof.infer_batch_size / max(1.0, area_ratio))))
+
     if str(batch_size).strip().lower() != "auto":
         micro_bs = max(1, int(batch_size))
         grad_accum = max(1, math.ceil(16 / micro_bs))
+
+    ram_resident = False
+    if dataset_bytes > 0:
+        avail_gb = get_available_ram_gb()
+        need_gb = float(dataset_bytes) / (1024.0 ** 3)
+        ram_resident = avail_gb >= (1.6 * need_gb + 6.0)
 
     use_compile = prof.use_compile if force_compile is None else bool(force_compile)
     if dev.type != "cuda":
@@ -186,12 +220,14 @@ def resolve_step4a_hardware(
         use_grad_scaler=prof.use_grad_scaler and (dev.type == "cuda"),
         micro_batch_size=micro_bs,
         grad_accum_steps=grad_accum,
-        eval_batch_size=prof.eval_batch_size,
-        infer_batch_size=prof.infer_batch_size,
-        use_ckpt=prof.use_ckpt,
+        eval_batch_size=eval_bs,
+        infer_batch_size=infer_bs,
+        use_ckpt=use_ckpt,
         use_compile=use_compile,
         loader_threads=prof.loader_threads,
         loader_prefetch=prof.loader_prefetch,
+        save_last_every_epochs=prof.save_last_every_epochs,
+        ram_resident=ram_resident,
     )
 
 
@@ -273,14 +309,13 @@ class SinusoidalTimeEmb(nn.Module):
         super().__init__()
         self.dim = int(dim)
         self.scale = float(scale)
+        half = self.dim // 2
+        freqs = torch.exp(-math.log(10000.0) * torch.arange(half, dtype=torch.float32) / max(half, 1))
+        self.register_buffer("freqs", freqs, persistent=False)
         self.mlp = nn.Sequential(nn.Linear(self.dim, self.dim * 4), nn.SiLU(), nn.Linear(self.dim * 4, self.dim))
 
     def forward(self, t: torch.Tensor) -> torch.Tensor:
-        half = self.dim // 2
-        freqs = torch.exp(
-            -math.log(10000.0) * torch.arange(half, device=t.device, dtype=torch.float32) / max(half, 1)
-        )
-        args = t[:, None].float() * self.scale * freqs[None, :]
+        args = t[:, None].float() * self.scale * self.freqs[None, :]
         return self.mlp(torch.cat([torch.sin(args), torch.cos(args)], dim=-1))
 
 
@@ -295,10 +330,10 @@ class ResBlock(nn.Module):
         self.skip = nn.Conv2d(in_c, out_c, 1) if in_c != out_c else nn.Identity()
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
-        h = self.conv1(F.silu(self.norm1(x)))
+        h = self.conv1(F.silu(self.norm1(x), inplace=True))
         scale, shift = self.time_proj(F.silu(t_emb)).chunk(2, dim=-1)
         h = self.norm2(h) * (1.0 + scale[:, :, None, None]) + shift[:, :, None, None]
-        h = self.conv2(F.silu(h))
+        h = self.conv2(F.silu(h, inplace=True))
         return h + self.skip(x)
 
 
@@ -392,7 +427,7 @@ class ResidualFlowUNet(nn.Module):
         d1 = self.up1(F.interpolate(d2, scale_factor=2, mode="bilinear", align_corners=False))
         d1 = self._run(self.dec1, torch.cat([d1, e1], dim=1), t_emb)
 
-        out = self.out_conv(F.silu(self.out_norm(d1)))
+        out = self.out_conv(F.silu(self.out_norm(d1), inplace=True))
         if pad_left or pad_right or pad_top or pad_bot:
             h_end = out.shape[2] - pad_bot if pad_bot > 0 else out.shape[2]
             w_end = out.shape[3] - pad_right if pad_right > 0 else out.shape[3]
@@ -437,10 +472,36 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _madvise_dontneed(mm: np.memmap | np.ndarray | None, d0: int, d1: int) -> None:
+    """Advise the OS kernel to drop page-cache pages for `[d0, d1)` of a read-only memmap."""
+    if mm is None or d1 <= d0 or not isinstance(mm, np.memmap) or not hasattr(mmap, "MADV_DONTNEED"):
+        return
+    raw_mmap = getattr(mm, "_mmap", None)
+    if raw_mmap is None or not hasattr(raw_mmap, "madvise"):
+        return
+    try:
+        page_sz = int(os.sysconf("SC_PAGE_SIZE"))
+        row_bytes = int(mm.strides[0])
+        byte_start = int(d0) * row_bytes
+        byte_end = int(d1) * row_bytes
+        aligned_start = (byte_start // page_sz) * page_sz
+        aligned_len = byte_end - aligned_start
+        if aligned_len > 0:
+            raw_mmap.madvise(mmap.MADV_DONTNEED, aligned_start, aligned_len)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 class Step4AContext:
     """Loaded read-only Compiled/ metadata, masks, cloud-mask pool, and fold stats."""
 
-    def __init__(self, compiled_dir: Path, output_dir: Path) -> None:
+    def __init__(
+        self,
+        compiled_dir: Path,
+        output_dir: Path,
+        ram_resident: bool = False,
+        chunk_t: int = 256,
+    ) -> None:
         self.compiled_dir = Path(compiled_dir)
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -493,44 +554,51 @@ class Step4AContext:
                     f"Unit mismatch between skin_temperature and MODIS LST_Day_1km (median diff={diff:.2f})."
                 )
 
-        # Precompute NaN (cloud) masks once in RAM
+        # Precompute NaN (cloud) masks in a single chunked sequential pass (optionally caching step_4a_dyn in RAM)
         n_land = max(1, int(self.land_mask.sum()))
         self.day_nan = np.zeros((self.t_len, self.h, self.w), dtype=bool)
         self.night_nan = np.zeros((self.t_len, self.h, self.w), dtype=bool)
-        cloud_days_day: list[int] = []
-        cloud_days_night: list[int] = []
-        any_cloud_day: list[int] = []
-        any_cloud_night: list[int] = []
-        clear_days_train: list[int] = []
+        self.ram_resident = bool(ram_resident)
+        self.dyn_4a_ram: np.ndarray | None = (
+            np.empty((self.t_len, len(self.step_4a_dyn), self.h, self.w), dtype=self.dyn_mm_ro.dtype)
+            if self.ram_resident
+            else None
+        )
+        frac_day = np.zeros(self.t_len, dtype=np.float32)
+        frac_night = np.zeros(self.t_len, dtype=np.float32)
+        step_t = max(1, int(chunk_t))
+        for t0 in range(0, self.t_len, step_t):
+            t1 = min(self.t_len, t0 + step_t)
+            if self.dyn_4a_ram is not None:
+                sub = np.asarray(self.dyn_mm_ro[t0:t1, self.dyn_idx])
+                self.dyn_4a_ram[t0:t1] = sub
+                dn = np.isnan(sub[:, self.c_day_pos])
+                nn_ = np.isnan(sub[:, self.c_night_pos])
+            else:
+                dn = np.isnan(self.dyn_mm_ro[t0:t1, self.idx_day])
+                nn_ = np.isnan(self.dyn_mm_ro[t0:t1, self.idx_night])
+            self.day_nan[t0:t1] = dn
+            self.night_nan[t0:t1] = nn_
+            frac_day[t0:t1] = (dn & self.land_mask[None]).sum(axis=(1, 2)) / float(n_land)
+            frac_night[t0:t1] = (nn_ & self.land_mask[None]).sum(axis=(1, 2)) / float(n_land)
+            _madvise_dontneed(self.dyn_mm_ro, t0, t1)
 
-        for t in range(self.t_len):
-            dn = np.isnan(self.dyn_mm_ro[t, self.idx_day])
-            nn_ = np.isnan(self.dyn_mm_ro[t, self.idx_night])
-            self.day_nan[t] = dn
-            self.night_nan[t] = nn_
-            frac_d = float((dn & self.land_mask).sum()) / n_land
-            frac_n = float((nn_ & self.land_mask).sum()) / n_land
-            if 0.15 <= frac_d <= 0.85:
-                cloud_days_day.append(t)
-            if 0.15 <= frac_n <= 0.85:
-                cloud_days_night.append(t)
-            if 0.0 < frac_d < 1.0:
-                any_cloud_day.append(t)
-            if 0.0 < frac_n < 1.0:
-                any_cloud_night.append(t)
-            if frac_d < 0.75 or frac_n < 0.75:
-                clear_days_train.append(t)
+        if self.dyn_4a_ram is not None:
+            self.dyn_4a_ram.flags.writeable = False
 
-        if not cloud_days_day:
-            cloud_days_day = any_cloud_day
-        if not cloud_days_night:
-            cloud_days_night = any_cloud_night
-        if not clear_days_train:
-            clear_days_train = list(range(self.t_len))
+        cloud_days_day = np.flatnonzero((frac_day >= 0.15) & (frac_day <= 0.85)).astype(np.int32)
+        cloud_days_night = np.flatnonzero((frac_night >= 0.15) & (frac_night <= 0.85)).astype(np.int32)
+        if cloud_days_day.size == 0:
+            cloud_days_day = np.flatnonzero((frac_day > 0.0) & (frac_day < 1.0)).astype(np.int32)
+        if cloud_days_night.size == 0:
+            cloud_days_night = np.flatnonzero((frac_night > 0.0) & (frac_night < 1.0)).astype(np.int32)
+        clear_days_train = np.flatnonzero((frac_day < 0.75) | (frac_night < 0.75)).astype(np.int32)
+        if clear_days_train.size == 0:
+            clear_days_train = np.arange(self.t_len, dtype=np.int32)
 
-        self.cloud_days_day = np.asarray(cloud_days_day, dtype=np.int32)
-        self.cloud_days_night = np.asarray(cloud_days_night, dtype=np.int32)
-        self.train_days = np.asarray(clear_days_train, dtype=np.int32)
+        self.cloud_days_day = cloud_days_day
+        self.cloud_days_night = cloud_days_night
+        self.train_days = clear_days_train
         self._res_stats_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
 
     def get_residual_stats(self, val_fold: int) -> tuple[np.ndarray, np.ndarray]:
@@ -548,23 +616,39 @@ class Step4AContext:
         train_sp = (self.folds >= 0) & (self.folds != val_fold)
         stride = 4 if len(self.train_days) >= 40 else 1
         sample_days = self.train_days[::stride]
-        d_vals: list[np.ndarray] = []
-        n_vals: list[np.ndarray] = []
-        for t in sample_days:
-            skt = self.dyn_mm_ro[int(t), self.idx_skt]
-            day = self.dyn_mm_ro[int(t), self.idx_day]
-            night = self.dyn_mm_ro[int(t), self.idx_night]
-            vd = train_sp & np.isfinite(day) & np.isfinite(skt)
-            vn = train_sp & np.isfinite(night) & np.isfinite(skt)
-            if vd.any():
-                d_vals.append((day[vd] - skt[vd]).astype(np.float32))
-            if vn.any():
-                n_vals.append((night[vn] - skt[vn]).astype(np.float32))
+        d_n = 0
+        d_sum = 0.0
+        d_sq = 0.0
+        n_n = 0
+        n_sum = 0.0
+        n_sq = 0.0
+        src = self.dyn_4a_ram if self.dyn_4a_ram is not None else self.dyn_mm_ro
+        i_skt = self.c_skt_pos if self.dyn_4a_ram is not None else self.idx_skt
+        i_day = self.c_day_pos if self.dyn_4a_ram is not None else self.idx_day
+        i_ngt = self.c_night_pos if self.dyn_4a_ram is not None else self.idx_night
 
-        d_mean = float(np.mean(np.concatenate(d_vals))) if d_vals else 0.0
-        d_std = max(float(np.std(np.concatenate(d_vals))), 1e-3) if d_vals else 1.0
-        n_mean = float(np.mean(np.concatenate(n_vals))) if n_vals else 0.0
-        n_std = max(float(np.std(np.concatenate(n_vals))), 1e-3) if n_vals else 1.0
+        for k0 in range(0, len(sample_days), 128):
+            idx_k = sample_days[k0 : k0 + 128]
+            skt = np.asarray(src[idx_k, i_skt], dtype=np.float32)
+            day = np.asarray(src[idx_k, i_day], dtype=np.float32)
+            night = np.asarray(src[idx_k, i_ngt], dtype=np.float32)
+            vd = train_sp[None] & np.isfinite(day) & np.isfinite(skt)
+            vn = train_sp[None] & np.isfinite(night) & np.isfinite(skt)
+            if vd.any():
+                vals = (day[vd] - skt[vd]).astype(np.float64)
+                d_n += vals.size
+                d_sum += float(vals.sum())
+                d_sq += float(np.dot(vals, vals))
+            if vn.any():
+                vals = (night[vn] - skt[vn]).astype(np.float64)
+                n_n += vals.size
+                n_sum += float(vals.sum())
+                n_sq += float(np.dot(vals, vals))
+
+        d_mean = (d_sum / d_n) if d_n > 0 else 0.0
+        d_std = max(math.sqrt(max((d_sq / d_n) - d_mean ** 2, 0.0)), 1e-3) if d_n > 0 else 1.0
+        n_mean = (n_sum / n_n) if n_n > 0 else 0.0
+        n_std = max(math.sqrt(max((n_sq / n_n) - n_mean ** 2, 0.0)), 1e-3) if n_n > 0 else 1.0
 
         res_mean = np.array([d_mean, n_mean], dtype=np.float32)
         res_std = np.array([d_std, n_std], dtype=np.float32)
@@ -634,6 +718,9 @@ class Step4AContext:
 
     def close(self) -> None:
         del self.dyn_mm_ro
+        if getattr(self, "dyn_4a_ram", None) is not None:
+            del self.dyn_4a_ram
+            self.dyn_4a_ram = None
         gc.collect()
 
 
@@ -648,6 +735,7 @@ class LST3DayDataset(Dataset):
         mode: str = "train",
         seed: int = 42,
         raw_infer: bool = False,
+        gpu_cond: bool = False,
     ) -> None:
         self.ctx = ctx
         self.day_indices = np.asarray(day_indices, dtype=np.int32)
@@ -656,6 +744,7 @@ class LST3DayDataset(Dataset):
         self.seed = int(seed)
         self.epoch = 0
         self.raw_infer = bool(raw_infer)
+        self.gpu_cond = bool(gpu_cond)
         self.dyn_mean, self.dyn_std, self.dyn_log1p, self.static_norm = ctx.build_fold_arrays(self.val_fold)
         self.res_mean, self.res_std = ctx.get_residual_stats(self.val_fold)
         self.log_idx = np.flatnonzero(self.dyn_log1p)
@@ -684,19 +773,45 @@ class LST3DayDataset(Dataset):
         mask[r0 : r0 + rh, c0 : c0 + rw] = True
         return mask & ctx.land_mask
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _read_window_raw(self, t: int) -> np.ndarray:
+        ctx = self.ctx
+        if ctx.dyn_4a_ram is not None:
+            t_win = [max(0, t - 1), t, min(ctx.t_len - 1, t + 1)]
+            return np.ascontiguousarray(ctx.dyn_4a_ram[t_win])
+        mm = ctx.dyn_mm_ro
+        if 0 < t < ctx.t_len - 1:
+            return np.ascontiguousarray(mm[t - 1 : t + 2, ctx.dyn_idx])
+        t_win = [max(0, t - 1), t, min(ctx.t_len - 1, t + 1)]
+        return np.ascontiguousarray(np.stack([mm[ti, ctx.dyn_idx] for ti in t_win], axis=0))
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, ...]:
         ctx = self.ctx
         t = int(self.day_indices[idx])
-        mm = ctx.dyn_mm_ro
-        t_win = [max(0, t - 1), t, min(ctx.t_len - 1, t + 1)]
-        win_raw = np.stack([mm[ti, ctx.dyn_idx] for ti in t_win], axis=0).astype(np.float32, copy=True)
+        win_native = self._read_window_raw(t)
 
-        skt_t = np.asarray(mm[t, ctx.idx_skt], dtype=np.float32).copy()
-        day_t = np.asarray(mm[t, ctx.idx_day], dtype=np.float32).copy()
-        night_t = np.asarray(mm[t, ctx.idx_night], dtype=np.float32).copy()
+        if self.gpu_cond and self.mode in ("train", "val"):
+            if self.mode == "train":
+                rng = np.random.default_rng([self.seed, self.val_fold, self.epoch, t])
+            else:
+                rng = np.random.default_rng([self.seed, self.val_fold, 7919, t])
+            m_d = self._sample_cloud_mask(rng, is_day=True)
+            m_n = self._sample_cloud_mask(rng, is_day=False)
+            cloud_mask = np.stack([m_d, m_n], axis=0)
+            return torch.from_numpy(win_native), torch.from_numpy(cloud_mask)
+
+        win_raw = win_native.astype(np.float32, copy=True)
+        skt_t = win_raw[1, ctx.c_skt_pos]
+        day_t = win_raw[1, ctx.c_day_pos]
+        night_t = win_raw[1, ctx.c_night_pos]
 
         valid_day = np.isfinite(day_t) & np.isfinite(skt_t) & ctx.land_mask
         valid_night = np.isfinite(night_t) & np.isfinite(skt_t) & ctx.land_mask
+
+        if self.mode == "infer" and self.raw_infer:
+            obs_lst = np.stack([day_t, night_t, skt_t], axis=0).astype(np.float32)
+            obs_valid = np.stack([valid_day, valid_night], axis=0)
+            return torch.from_numpy(win_raw), torch.from_numpy(obs_lst), torch.from_numpy(obs_valid)
+
         res_day = np.where(valid_day, (day_t - skt_t - self.res_mean[0]) / self.res_std[0], 0.0).astype(np.float32)
         res_night = np.where(valid_night, (night_t - skt_t - self.res_mean[1]) / self.res_std[1], 0.0).astype(
             np.float32
@@ -713,11 +828,6 @@ class LST3DayDataset(Dataset):
                     )
                 )
         nb_res = np.stack(nb_res_list, axis=0)  # (4, H, W)
-
-        if self.mode == "infer" and self.raw_infer:
-            obs_lst = np.stack([day_t, night_t, skt_t], axis=0).astype(np.float32)
-            obs_valid = np.stack([valid_day, valid_night], axis=0)
-            return torch.from_numpy(win_raw), torch.from_numpy(obs_lst), torch.from_numpy(obs_valid)
 
         if self.log_idx.size:
             win_raw[:, self.log_idx] = np.log1p(np.clip(win_raw[:, self.log_idx], 0.0, None))
@@ -795,6 +905,7 @@ def threaded_batches(
     workers: int = 3,
     prefetch: int = 4,
     drop_last: bool = False,
+    pin_memory: bool = False,
 ) -> Iterator[tuple[torch.Tensor, ...]]:
     """Yield collated batches built by a thread pool (GIL-free memmap I/O, no forkserver)."""
     idx_arr = np.asarray(indices)
@@ -804,9 +915,14 @@ def threaded_batches(
     if not chunks:
         return
 
+    use_pin = bool(pin_memory and torch.cuda.is_available())
+
     def _build(chunk: np.ndarray) -> tuple[torch.Tensor, ...]:
         items = [ds[int(i)] for i in chunk]
-        return tuple(torch.stack(z) for z in zip(*items))
+        stacked = tuple(torch.stack(z) for z in zip(*items))
+        if use_pin:
+            stacked = tuple(t.pin_memory() for t in stacked)
+        return stacked
 
     if workers <= 1:
         for c in chunks:
@@ -903,6 +1019,55 @@ def build_cond_gpu(ctx: Step4AContext, win_raw: torch.Tensor, valid: torch.Tenso
     )
 
 
+def build_train_val_batch_gpu(
+    ctx: Step4AContext,
+    win_raw: torch.Tensor,
+    cloud_mask: torch.Tensor,
+    fa: dict[str, Any],
+    fold_land_gpu: torch.Tensor,
+    channels_last: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """GPU twin of `LST3DayDataset`'s train/val conditioning + target + eval_mask."""
+    win_f = win_raw.float()
+    b = win_f.size(0)
+    land_gpu = fa["land"]
+    skt_c = win_f[:, 1, ctx.c_skt_pos : ctx.c_skt_pos + 1]
+    lst_c = torch.stack([win_f[:, 1, ctx.c_day_pos], win_f[:, 1, ctx.c_night_pos]], dim=1)
+    valid = torch.isfinite(lst_c) & torch.isfinite(skt_c) & land_gpu[None, None]
+    res = torch.where(valid, (lst_c - skt_c - fa["rm"]) / fa["rs"], torch.zeros_like(lst_c))
+
+    eval_mask = (valid & cloud_mask & fold_land_gpu[None, None]).float()
+    cond_valid = valid & (~cloud_mask)
+    obs_res = torch.where(cond_valid, res, torch.zeros_like(res))
+    sm_res = _smooth_res_gpu(res, cond_valid, fa["gk_x"], fa["gk_y"], fa["gk_rad"])
+
+    nb_list: list[torch.Tensor] = []
+    for w_i in (0, 2):
+        skt_w = win_f[:, w_i, ctx.c_skt_pos]
+        for pos, ch_i in ((ctx.c_day_pos, 0), (ctx.c_night_pos, 1)):
+            lst_w = win_f[:, w_i, pos]
+            vw = torch.isfinite(lst_w) & torch.isfinite(skt_w) & land_gpu[None]
+            nb_list.append(
+                torch.where(vw, (lst_w - skt_w - fa["rm"][:, ch_i]) / fa["rs"][:, ch_i], torch.zeros_like(lst_w))
+            )
+    nb_res = torch.stack(nb_list, dim=1)
+
+    x = torch.where(fa["log"], torch.log1p(win_f.clamp(min=0.0)), win_f)
+    x = (x - fa["mean"]) / fa["std"]
+    x = torch.where(torch.isfinite(x) & land_gpu[None, None, None], x, torch.zeros_like(x))
+    x[:, 1, ctx.c_day_pos] = torch.where(cond_valid[:, 0], x[:, 1, ctx.c_day_pos], torch.zeros_like(x[:, 1, ctx.c_day_pos]))
+    x[:, 1, ctx.c_night_pos] = torch.where(cond_valid[:, 1], x[:, 1, ctx.c_night_pos], torch.zeros_like(x[:, 1, ctx.c_night_pos]))
+    x[:, 1, ctx.c_mask_pos] = (~(cond_valid[:, 0] & cond_valid[:, 1]) & land_gpu[None]).float()
+
+    cond = torch.cat(
+        [x.flatten(1, 2), fa["static"].expand(b, -1, -1, -1), cond_valid.float(), obs_res, sm_res, nb_res],
+        dim=1,
+    )
+    if channels_last and cond.device.type == "cuda":
+        cond = cond.contiguous(memory_format=torch.channels_last)
+    return cond, res, eval_mask
+
+
 @torch.inference_mode()
 def check_gpu_cond(ctx: Step4AContext, fold: int, days: Sequence[int], device: torch.device) -> float:
     """Verify GPU-built conditioning equals CPU training-path conditioning for the same fold."""
@@ -931,8 +1096,8 @@ def check_gpu_cond(ctx: Step4AContext, fold: int, days: Sequence[int], device: t
 def sample_rectified_flow(
     model: nn.Module,
     cond: torch.Tensor,
-    res_mean: np.ndarray,
-    res_std: np.ndarray,
+    res_mean: np.ndarray | torch.Tensor,
+    res_std: np.ndarray | torch.Tensor,
     steps: int = 4,
     generator: torch.Generator | None = None,
     use_amp: bool = False,
@@ -942,7 +1107,7 @@ def sample_rectified_flow(
     b, _, h, w = cond.shape
     dev = cond.device
     mem_fmt = torch.channels_last if dev.type == "cuda" else torch.contiguous_format
-    cond_in = cond.to(memory_format=mem_fmt)
+    cond_in = cond if cond.is_contiguous(memory_format=mem_fmt) else cond.to(memory_format=mem_fmt)
     x = torch.randn((b, 2, h, w), device=dev, dtype=torch.float32, generator=generator)
     dt = 1.0 / max(1, int(steps))
 
@@ -959,8 +1124,8 @@ def sample_rectified_flow(
         else:
             x = x_euler
 
-    rm = torch.as_tensor(res_mean, device=dev, dtype=torch.float32).view(1, 2, 1, 1)
-    rs = torch.as_tensor(res_std, device=dev, dtype=torch.float32).view(1, 2, 1, 1)
+    rm = res_mean.view(1, 2, 1, 1) if isinstance(res_mean, torch.Tensor) else torch.as_tensor(res_mean, device=dev, dtype=torch.float32).view(1, 2, 1, 1)
+    rs = res_std.view(1, 2, 1, 1) if isinstance(res_std, torch.Tensor) else torch.as_tensor(res_std, device=dev, dtype=torch.float32).view(1, 2, 1, 1)
     return x * rs + rm
 
 
@@ -968,8 +1133,8 @@ def sample_rectified_flow(
 def posterior_mean_estimate(
     model: nn.Module,
     cond: torch.Tensor,
-    res_mean: np.ndarray,
-    res_std: np.ndarray,
+    res_mean: np.ndarray | torch.Tensor,
+    res_std: np.ndarray | torch.Tensor,
     n_draws: int = 2,
     generator: torch.Generator | None = None,
     use_amp: bool = False,
@@ -979,7 +1144,7 @@ def posterior_mean_estimate(
     b, _, h, w = cond.shape
     dev = cond.device
     mem_fmt = torch.channels_last if dev.type == "cuda" else torch.contiguous_format
-    cond_in = cond.to(memory_format=mem_fmt)
+    cond_in = cond if cond.is_contiguous(memory_format=mem_fmt) else cond.to(memory_format=mem_fmt)
     zeros_tau = torch.zeros((b,), device=dev, dtype=torch.float32)
     acc = torch.zeros((b, 2, h, w), device=dev, dtype=torch.float32)
     n_d = max(1, int(n_draws))
@@ -989,8 +1154,8 @@ def posterior_mean_estimate(
             v0 = model(x0.to(memory_format=mem_fmt), zeros_tau, cond_in).float()
         acc = acc + (x0 + v0)
     mean_x1 = acc / float(n_d)
-    rm = torch.as_tensor(res_mean, device=dev, dtype=torch.float32).view(1, 2, 1, 1)
-    rs = torch.as_tensor(res_std, device=dev, dtype=torch.float32).view(1, 2, 1, 1)
+    rm = res_mean.view(1, 2, 1, 1) if isinstance(res_mean, torch.Tensor) else torch.as_tensor(res_mean, device=dev, dtype=torch.float32).view(1, 2, 1, 1)
+    rs = res_std.view(1, 2, 1, 1) if isinstance(res_std, torch.Tensor) else torch.as_tensor(res_std, device=dev, dtype=torch.float32).view(1, 2, 1, 1)
     return mean_x1 * rs + rm
 
 
@@ -1003,33 +1168,63 @@ def _evaluate_step4a(
     cfg: Step4ATrainConfig,
     mode: str = "mean1",
     seed: int = 42,
+    fa: dict[str, Any] | None = None,
+    fold_land_gpu: torch.Tensor | None = None,
 ) -> dict[str, dict[str, float]]:
     model.eval()
-    res_mean, res_std = val_ds.res_mean, val_ds.res_std
+    fa_use = fa if fa is not None else make_fold_gpu(val_ds.ctx, val_ds.val_fold, device)
+    fl_gpu = (
+        fold_land_gpu
+        if fold_land_gpu is not None
+        else torch.from_numpy(val_ds.fold_land_mask).to(device)
+    )
+    rm_t, rs_t = fa_use["rm"], fa_use["rs"]
     gen = torch.Generator(device=device.type)
     gen.manual_seed(int(seed))
 
-    preds_day: list[np.ndarray] = []
-    targs_day: list[np.ndarray] = []
-    preds_night: list[np.ndarray] = []
-    targs_night: list[np.ndarray] = []
+    # Accumulate exact sufficient statistics on GPU (float64) -> zero per-batch .cpu().numpy()
+    cnt = torch.zeros(2, device=device, dtype=torch.float64)
+    s_err = torch.zeros(2, device=device, dtype=torch.float64)
+    s_abs = torch.zeros(2, device=device, dtype=torch.float64)
+    s_sq = torch.zeros(2, device=device, dtype=torch.float64)
+    s_y = torch.zeros(2, device=device, dtype=torch.float64)
+    s_y2 = torch.zeros(2, device=device, dtype=torch.float64)
 
+    use_gpu_cond = bool(val_ds.gpu_cond)
+    use_cl = device.type == "cuda"
+    nb = device.type == "cuda"
     loader = threaded_batches(
         val_ds,
         np.arange(len(val_ds)),
         batch_size=hw.eval_batch_size,
         workers=hw.loader_threads,
         prefetch=hw.loader_prefetch,
+        pin_memory=nb,
     )
-    for cond, target, eval_mask in loader:
-        cond_g = cond.to(device, non_blocking=(device.type == "cuda"))
+    for batch in loader:
+        if use_gpu_cond:
+            win_raw, cloud_mask = batch
+            cond_g, target_g, eval_mask_g = build_train_val_batch_gpu(
+                val_ds.ctx,
+                win_raw.to(device, non_blocking=nb),
+                cloud_mask.to(device, non_blocking=nb),
+                fa_use,
+                fl_gpu,
+                channels_last=use_cl,
+            )
+        else:
+            cond, target, eval_mask = batch
+            cond_g = cond.to(device, non_blocking=nb)
+            target_g = target.to(device, non_blocking=nb)
+            eval_mask_g = eval_mask.to(device, non_blocking=nb)
+
         if mode == "ensemble":
             draws = [
                 sample_rectified_flow(
                     model,
                     cond_g,
-                    res_mean,
-                    res_std,
+                    rm_t,
+                    rs_t,
                     steps=cfg.rf_infer_steps,
                     generator=gen,
                     use_amp=hw.use_amp,
@@ -1037,37 +1232,53 @@ def _evaluate_step4a(
                 )
                 for _ in range(max(1, cfg.n_val_ensemble))
             ]
-            pred_phys = torch.stack(draws, dim=0).mean(dim=0).cpu().numpy()
+            pred_phys = torch.stack(draws, dim=0).mean(dim=0)
         else:
             pred_phys = posterior_mean_estimate(
                 model,
                 cond_g,
-                res_mean,
-                res_std,
+                rm_t,
+                rs_t,
                 n_draws=cfg.mean_draws,
                 generator=gen,
                 use_amp=hw.use_amp,
                 amp_dtype=hw.amp_dtype,
-            ).cpu().numpy()
+            )
 
-        targ_np = target.numpy()
-        targ_day_phys = targ_np[:, 0] * res_std[0] + res_mean[0]
-        targ_night_phys = targ_np[:, 1] * res_std[1] + res_mean[1]
-        m_np = eval_mask.numpy() > 0.5
+        targ_phys = target_g.float() * rs_t + rm_t
+        m = (eval_mask_g > 0.5) & torch.isfinite(pred_phys) & torch.isfinite(targ_phys)
+        m_f = m.to(torch.float64)
+        err = torch.where(m, (pred_phys - targ_phys).to(torch.float64), 0.0)
+        y_m = torch.where(m, targ_phys.to(torch.float64), 0.0)
+        cnt += m_f.sum(dim=(0, 2, 3))
+        s_err += err.sum(dim=(0, 2, 3))
+        s_abs += err.abs().sum(dim=(0, 2, 3))
+        s_sq += (err * err).sum(dim=(0, 2, 3))
+        s_y += y_m.sum(dim=(0, 2, 3))
+        s_y2 += (y_m * y_m).sum(dim=(0, 2, 3))
 
-        if m_np[:, 0].any():
-            preds_day.append(pred_phys[:, 0][m_np[:, 0]])
-            targs_day.append(targ_day_phys[m_np[:, 0]])
-        if m_np[:, 1].any():
-            preds_night.append(pred_phys[:, 1][m_np[:, 1]])
-            targs_night.append(targ_night_phys[m_np[:, 1]])
+    c_np, se_np, sa_np, ssq_np, sy_np, sy2_np = (
+        cnt.cpu().numpy(),
+        s_err.cpu().numpy(),
+        s_abs.cpu().numpy(),
+        s_sq.cpu().numpy(),
+        s_y.cpu().numpy(),
+        s_y2.cpu().numpy(),
+    )
 
-    p_d = np.concatenate(preds_day) if preds_day else np.empty(0, dtype=np.float32)
-    y_d = np.concatenate(targs_day) if targs_day else np.empty(0, dtype=np.float32)
-    p_n = np.concatenate(preds_night) if preds_night else np.empty(0, dtype=np.float32)
-    y_n = np.concatenate(targs_night) if targs_night else np.empty(0, dtype=np.float32)
-    day_m = compute_masked_metrics(p_d, y_d)
-    night_m = compute_masked_metrics(p_n, y_n)
+    def _finalize(i: int) -> dict[str, float]:
+        n = float(c_np[i])
+        if n <= 0.0:
+            return {"rmse": float("nan"), "mae": float("nan"), "bias": float("nan"), "r2": float("nan")}
+        rmse = float(math.sqrt(max(0.0, ssq_np[i] / n)))
+        mae = float(sa_np[i] / n)
+        bias = float(se_np[i] / n)
+        ss_tot = float(sy2_np[i] - (sy_np[i] ** 2) / n)
+        r2 = float(1.0 - ssq_np[i] / max(ss_tot, 1e-12))
+        return {"rmse": rmse, "mae": mae, "bias": bias, "r2": r2}
+
+    day_m = _finalize(0)
+    night_m = _finalize(1)
     mean_rmse = float(np.nanmean([day_m["rmse"], night_m["rmse"]]))
     return {"day": day_m, "night": night_m, "mean_rmse": mean_rmse}
 
@@ -1125,8 +1336,11 @@ def train_step4a_fold(
         tr_days = tr_days[: max(2, min(len(tr_days), hw.micro_batch_size * 2))]
         val_sub = val_sub[: max(1, min(len(val_sub), hw.eval_batch_size))]
 
-    train_ds = LST3DayDataset(ctx, tr_days, val_fold=val_fold, mode="train", seed=cfg.seed)
-    val_ds = LST3DayDataset(ctx, val_sub, val_fold=val_fold, mode="val", seed=cfg.seed + 999)
+    train_ds = LST3DayDataset(ctx, tr_days, val_fold=val_fold, mode="train", seed=cfg.seed, gpu_cond=True)
+    val_ds = LST3DayDataset(ctx, val_sub, val_fold=val_fold, mode="val", seed=cfg.seed + 999, gpu_cond=True)
+    fa = make_fold_gpu(ctx, val_fold, device)
+    tr_fold_land_gpu = torch.from_numpy(train_ds.fold_land_mask).to(device)
+    val_fold_land_gpu = torch.from_numpy(val_ds.fold_land_mask).to(device)
 
     seed_everything(cfg.seed + val_fold)
     mem_fmt = torch.channels_last if device.type == "cuda" else torch.contiguous_format
@@ -1141,13 +1355,9 @@ def train_step4a_fold(
     n_params = sum(p.numel() for p in model.parameters())
     n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
-    if hw.use_compile and device.type == "cuda":
-        try:
-            torch._dynamo.config.suppress_errors = True
-            print("[Step4A] torch.compile enabled (first batch includes Triton/Inductor warmup)...", flush=True)
-            model = torch.compile(model, mode="default")
-        except Exception as exc:
-            print(f"[Step4A] torch.compile skipped ({type(exc).__name__}: {exc})", flush=True)
+    if hw.use_compile and device.type == "cuda" and not cfg.smoke_test:
+        print("[Step4A] torch.compile enabled (first batch includes Triton/Inductor warmup)...", flush=True)
+        model = maybe_compile_model(model, enabled=True, smoke_test=cfg.smoke_test, mode="default")
 
     ema = EMA(model, decay=cfg.ema_decay)
     opt_kwargs: dict[str, Any] = {"lr": cfg.lr, "weight_decay": cfg.weight_decay}
@@ -1256,7 +1466,6 @@ def train_step4a_fold(
                 "global_step": global_step,
                 "model": unwrap_model(model).state_dict(),
                 "ema_state": ema.state_dict(),
-                "ema": {k: v.cpu() for k, v in ema.shadow.items()},
                 "optimizer": optimizer.state_dict(),
                 "scheduler": scheduler.state_dict(),
                 "scaler": scaler.state_dict() if hw.use_grad_scaler else None,
@@ -1286,20 +1495,27 @@ def train_step4a_fold(
                 if device.type == "cuda":
                     torch.cuda.reset_peak_memory_stats(device)
 
-                loss_total_sum = 0.0
-                loss_v_sum = 0.0
-                loss_x1_sum = 0.0
+                loss_total_sum = torch.zeros((), dtype=torch.float64, device=device)
+                loss_v_sum = torch.zeros((), dtype=torch.float64, device=device)
+                loss_x1_sum = torch.zeros((), dtype=torch.float64, device=device)
+                gnorm_sum = torch.zeros((), dtype=torch.float64, device=device)
+                gnorm_cnt = torch.zeros((), dtype=torch.int64, device=device)
+                zero_f64 = torch.zeros((), dtype=torch.float64, device=device)
+                one_i64 = torch.ones((), dtype=torch.int64, device=device)
+                zero_i64 = torch.zeros((), dtype=torch.int64, device=device)
                 n_steps_ep = 0
-                last_gnorm = 0.0
                 next_log_pct = 10
                 next_hb_pct = 25
 
+                nb = device.type == "cuda"
+                use_cl = device.type == "cuda"
                 loader = threaded_batches(
                     train_ds,
                     order,
                     batch_size=hw.micro_batch_size,
                     workers=hw.loader_threads,
                     prefetch=hw.loader_prefetch,
+                    pin_memory=nb,
                 )
                 bar = tqdm(
                     loader,
@@ -1309,24 +1525,28 @@ def train_step4a_fold(
                     leave=False,
                 )
 
-                for step_i, (cond, target, eval_mask) in enumerate(bar, start=1):
+                for step_i, (win_raw, cloud_mask) in enumerate(bar, start=1):
                     # 1-epoch linear warmup
                     if epoch == 0:
                         warm_lr = cfg.lr * min(1.0, float(step_i) / max(1.0, float(n_micro_batches)))
                         for pg in optimizer.param_groups:
                             pg["lr"] = warm_lr
 
-                    cond_g = cond.to(device=device, memory_format=mem_fmt, non_blocking=(device.type == "cuda"))
-                    x1 = target.to(device=device, non_blocking=(device.type == "cuda"))
-                    mask_g = eval_mask.to(device=device, non_blocking=(device.type == "cuda"))
+                    cond_g, x1, mask_g = build_train_val_batch_gpu(
+                        ctx,
+                        win_raw.to(device=device, non_blocking=nb),
+                        cloud_mask.to(device=device, non_blocking=nb),
+                        fa,
+                        tr_fold_land_gpu,
+                        channels_last=use_cl,
+                    )
 
                     bsz = x1.size(0)
                     x0 = torch.randn_like(x1)
                     tau = torch.sigmoid(torch.randn((bsz,), device=device, dtype=torch.float32))
                     is_low = torch.rand((bsz,), device=device) < cfg.tau_low_frac
-                    if is_low.any():
-                        tau_low = torch.rand((bsz,), device=device, dtype=torch.float32) * cfg.tau_low_max
-                        tau = torch.where(is_low, tau_low, tau)
+                    tau_low = torch.rand((bsz,), device=device, dtype=torch.float32) * cfg.tau_low_max
+                    tau = torch.where(is_low, tau_low, tau)
 
                     tau_4d = tau.view(bsz, 1, 1, 1)
                     x_tau = (1.0 - tau_4d) * x0 + tau_4d * x1
@@ -1335,7 +1555,7 @@ def train_step4a_fold(
                     with amp_autocast(device, enabled=hw.use_amp, dtype=hw.amp_dtype):
                         v_pred = model(x_tau.to(memory_format=mem_fmt), tau, cond_g).float()
                         loss_v = _masked_elementwise_loss(v_pred, v_target, mask_g, kind=cfg.vel_loss)
-                        if is_low.any() and cfg.lambda_mean > 0.0:
+                        if cfg.lambda_mean > 0.0:
                             x1_hat = x_tau + (1.0 - tau_4d) * v_pred
                             low_mask = mask_g * is_low.float().view(bsz, 1, 1, 1)
                             loss_x1 = _masked_elementwise_loss(x1_hat, x1, low_mask, kind="mse")
@@ -1354,7 +1574,9 @@ def train_step4a_fold(
                         if hw.use_grad_scaler:
                             scaler.unscale_(optimizer)
                         gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-                        last_gnorm = float(gnorm.detach().cpu()) if torch.isfinite(gnorm) else float("nan")
+                        gn_fin = torch.isfinite(gnorm)
+                        gnorm_sum += torch.where(gn_fin, gnorm.to(torch.float64), zero_f64)
+                        gnorm_cnt += torch.where(gn_fin, one_i64, zero_i64)
                         if hw.use_grad_scaler:
                             scaler.step(optimizer)
                             scaler.update()
@@ -1364,25 +1586,26 @@ def train_step4a_fold(
                         ema.update(model)
                         global_step += 1
 
-                    loss_total_sum += float(loss.detach())
-                    loss_v_sum += float(loss_v.detach())
-                    loss_x1_sum += float(loss_x1.detach())
+                    loss_total_sum += loss.detach().to(torch.float64)
+                    loss_v_sum += loss_v.detach().to(torch.float64)
+                    loss_x1_sum += loss_x1.detach().to(torch.float64)
                     n_steps_ep += 1
 
                     pct = int(100.0 * step_i / n_micro_batches)
-                    if is_tty:
+                    if is_tty and ((step_i % 25 == 0) or (step_i == n_micro_batches)):
                         vram_gb = (
                             torch.cuda.max_memory_allocated(device) / (1024.0 ** 3) if device.type == "cuda" else 0.0
                         )
                         bar.set_postfix(
-                            loss=f"{loss_total_sum / n_steps_ep:.4f}",
+                            loss=f"{float(loss_total_sum.item()) / n_steps_ep:.4f}",
                             lr=f"{optimizer.param_groups[0]['lr']:.1e}",
                             vram=f"{vram_gb:.2f}G",
+                            refresh=False,
                         )
-                    elif pct >= next_hb_pct and next_hb_pct < 100:
+                    elif (not is_tty) and pct >= next_hb_pct and next_hb_pct < 100:
                         print(
                             f"  [Fold {val_fold} Ep {epoch + 1}/{max_epochs} | {pct}%] "
-                            f"loss={loss_total_sum / n_steps_ep:.4f} lr={optimizer.param_groups[0]['lr']:.2e}",
+                            f"loss={float(loss_total_sum.item()) / n_steps_ep:.4f} lr={optimizer.param_groups[0]['lr']:.2e}",
                             flush=True,
                         )
                         next_hb_pct += 25
@@ -1390,16 +1613,17 @@ def train_step4a_fold(
                     if pct >= next_log_pct:
                         mlog.log_progress_line(
                             f"Fold {val_fold} Ep {epoch + 1}/{max_epochs} [{step_i}/{n_micro_batches} | {pct:3d}%] "
-                            f"loss={loss_total_sum / n_steps_ep:.4f}"
+                            f"loss={float(loss_total_sum.item()) / n_steps_ep:.4f}"
                         )
                         next_log_pct += 10
 
-                    if cfg.save_every_steps > 0 and (step_i % cfg.save_every_steps == 0):
+                    if hw.save_last_every_epochs == 1 and cfg.save_every_steps > 0 and (step_i % cfg.save_every_steps == 0):
                         _save_last(epoch)
 
-                avg_total = loss_total_sum / max(1, n_steps_ep)
-                avg_v = loss_v_sum / max(1, n_steps_ep)
-                avg_x1 = loss_x1_sum / max(1, n_steps_ep)
+                avg_total = float(loss_total_sum.item()) / max(1, n_steps_ep)
+                avg_v = float(loss_v_sum.item()) / max(1, n_steps_ep)
+                avg_x1 = float(loss_x1_sum.item()) / max(1, n_steps_ep)
+                last_gnorm = float(gnorm_sum.item()) / max(1, int(gnorm_cnt.item())) if int(gnorm_cnt.item()) > 0 else 0.0
                 peak_vram_gb = (
                     torch.cuda.max_memory_allocated(device) / (1024.0 ** 3) if device.type == "cuda" else 0.0
                 )
@@ -1410,7 +1634,17 @@ def train_step4a_fold(
                 run_val = ((epoch + 1) % max(1, cfg.val_every_epochs) == 0) or (epoch + 1 == max_epochs)
                 if run_val:
                     with ema.average_parameters(model):
-                        m_mean1 = _evaluate_step4a(model, val_ds, device, hw, cfg, mode="mean1", seed=cfg.seed + val_fold)
+                        m_mean1 = _evaluate_step4a(
+                            model,
+                            val_ds,
+                            device,
+                            hw,
+                            cfg,
+                            mode="mean1",
+                            seed=cfg.seed + val_fold,
+                            fa=fa,
+                            fold_land_gpu=val_fold_land_gpu,
+                        )
                         val_metrics = m_mean1
                         chosen_mode = "mean1"
                         if cfg.point_estimate == "ensemble" or (
@@ -1418,7 +1652,15 @@ def train_step4a_fold(
                             and (((epoch + 1) % max(1, cfg.ens_val_every) == 0) or (epoch + 1 == max_epochs))
                         ):
                             m_ens = _evaluate_step4a(
-                                model, val_ds, device, hw, cfg, mode="ensemble", seed=cfg.seed + val_fold
+                                model,
+                                val_ds,
+                                device,
+                                hw,
+                                cfg,
+                                mode="ensemble",
+                                seed=cfg.seed + val_fold,
+                                fa=fa,
+                                fold_land_gpu=val_fold_land_gpu,
                             )
                             if cfg.point_estimate == "ensemble" or m_ens["mean_rmse"] < m_mean1["mean_rmse"]:
                                 val_metrics = m_ens
@@ -1453,7 +1695,8 @@ def train_step4a_fold(
                             epochs_no_improve += 1
                             epochs_since_best += 1
 
-                _save_last(epoch + 1)
+                if ((epoch + 1) % max(1, hw.save_last_every_epochs) == 0) or (epoch + 1 == max_epochs):
+                    _save_last(epoch + 1)
                 ep_sec = time.monotonic() - t_ep
                 rem_ep = max_epochs - (epoch + 1)
                 eta_s = rem_ep * ((time.monotonic() - t_fold_start) / max(1, (epoch + 1 - start_epoch)))
@@ -1502,6 +1745,7 @@ def train_step4a_fold(
                     and (epoch + 1) >= cfg.min_epochs
                     and (epochs_no_improve >= cfg.early_stop_patience or epochs_since_best >= cfg.hard_stop_epochs)
                 ):
+                    _save_last(epoch + 1)
                     print(
                         f"[Step4A Fold {val_fold}] Early stopping at epoch {epoch + 1} "
                         f"(no_improve={epochs_no_improve}, since_best={epochs_since_best}).",
@@ -1624,12 +1868,14 @@ def run_step4a_inference(
 
     inf_ds = LST3DayDataset(ctx, np.arange(start_day, ctx.t_len), val_fold=models[0][0], mode="infer", raw_infer=True)
     batch_size = hw.infer_batch_size
+    nb = device.type == "cuda"
     inf_loader = threaded_batches(
         inf_ds,
         np.arange(len(inf_ds)),
         batch_size=batch_size,
         workers=hw.loader_threads,
         prefetch=hw.loader_prefetch,
+        pin_memory=nb,
     )
 
     lst_path = ctx.compiled_dir / "lst_recon_4a.dat"
@@ -1638,8 +1884,12 @@ def run_step4a_inference(
     lst_mm = np.memmap(lst_path, dtype=lst_dtype, mode=mm_mode, shape=(ctx.t_len, 5, ctx.h, ctx.w))
     gen = torch.Generator(device=device.type)
     gen.manual_seed(cfg.seed + start_day)
+    water_gpu = torch.from_numpy(ctx.water_mask).to(device)
+    torch_out_dtype = torch.float16 if np.dtype(lst_dtype) == np.float16 else torch.float32
 
     t_cursor = start_day
+    last_flush_day = start_day
+    next_log_pct = 10
     is_tty = bool(sys.stdout.isatty())
     try:
         for win_raw, obs_lst, obs_valid in tqdm(
@@ -1649,79 +1899,89 @@ def run_step4a_inference(
             disable=not is_tty,
         ):
             b = win_raw.size(0)
-            win_gpu = win_raw.to(device, non_blocking=(device.type == "cuda"))
-            valid_gpu = obs_valid.to(device, non_blocking=(device.type == "cuda"))
+            win_gpu = win_raw.to(device, non_blocking=nb)
+            valid_gpu = obs_valid.to(device, non_blocking=nb)
+            obs_gpu = obs_lst.to(device, non_blocking=nb)
             cond_cache: dict[int, torch.Tensor] = {}
 
             def _cond_for(fk: int) -> torch.Tensor:
                 if fk not in cond_cache:
-                    cond_cache[fk] = build_cond_gpu(ctx, win_gpu, valid_gpu, fold_gpu[fk])
+                    c = build_cond_gpu(ctx, win_gpu, valid_gpu, fold_gpu[fk])
+                    cond_cache[fk] = c.contiguous(memory_format=mem_fmt) if mem_fmt == torch.channels_last else c
                 return cond_cache[fk]
 
-            samples_list: list[np.ndarray] = []
-            for s_idx in range(n_samples):
-                fk, m = models[s_idx % len(models)]
-                rm, rs = fold_res[fk]
-                samples_list.append(
+            samples_t = torch.stack(
+                [
                     sample_rectified_flow(
-                        m,
-                        _cond_for(fk),
-                        rm,
-                        rs,
+                        models[s_idx % len(models)][1],
+                        _cond_for(models[s_idx % len(models)][0]),
+                        fold_gpu[models[s_idx % len(models)][0]]["rm"],
+                        fold_gpu[models[s_idx % len(models)][0]]["rs"],
                         steps=n_steps,
                         generator=gen,
                         use_amp=hw.use_amp,
                         amp_dtype=hw.amp_dtype,
                     )
-                    .cpu()
-                    .numpy()
-                )
-            samples = np.stack(samples_list, axis=0)
-            std_res = samples.std(axis=0, ddof=1) if n_samples > 1 else np.zeros_like(samples[0])
+                    for s_idx in range(n_samples)
+                ],
+                dim=0,
+            )
+            std_res = samples_t.std(dim=0, unbiased=True) if n_samples > 1 else torch.zeros_like(samples_t[0])
 
             if mode == "ensemble":
-                mean_res = samples.mean(axis=0)
+                mean_res = samples_t.mean(dim=0)
             else:
-                ests = [
-                    posterior_mean_estimate(
-                        m,
-                        _cond_for(fk),
-                        fold_res[fk][0],
-                        fold_res[fk][1],
-                        n_draws=n_mean_draws,
-                        generator=gen,
-                        use_amp=hw.use_amp,
-                        amp_dtype=hw.amp_dtype,
-                    )
-                    .cpu()
-                    .numpy()
-                    for fk, m in models
-                ]
-                mean_res = np.mean(ests, axis=0)
+                mean_res = torch.stack(
+                    [
+                        posterior_mean_estimate(
+                            m,
+                            _cond_for(fk),
+                            fold_gpu[fk]["rm"],
+                            fold_gpu[fk]["rs"],
+                            n_draws=n_mean_draws,
+                            generator=gen,
+                            use_amp=hw.use_amp,
+                            amp_dtype=hw.amp_dtype,
+                        )
+                        for fk, m in models
+                    ],
+                    dim=0,
+                ).mean(dim=0)
 
-            del win_gpu, valid_gpu, cond_cache
-            obs_np = obs_lst.numpy()
-            val_np = obs_valid.numpy()
-            day_obs, night_obs, skt = obs_np[:, 0], obs_np[:, 1], obs_np[:, 2]
+            day_obs, night_obs, skt = obs_gpu[:, 0], obs_gpu[:, 1], obs_gpu[:, 2]
+            skt_fin = torch.isfinite(skt)
+            if skt_fin.all():
+                skt_safe = skt
+            elif skt_fin.any():
+                skt_safe = torch.where(skt_fin, skt, skt[skt_fin].median())
+            else:
+                skt_safe = torch.full_like(skt, 290.0)
 
-            # Guard against any rare non-finite skt on land pixels
-            skt_safe = np.where(np.isfinite(skt), skt, np.nanmedian(skt) if np.isfinite(skt).any() else 290.0)
-            lst_day = np.where(val_np[:, 0], day_obs, skt_safe + mean_res[:, 0])
-            lst_night = np.where(val_np[:, 1], night_obs, skt_safe + mean_res[:, 1])
+            v_d, v_n = valid_gpu[:, 0], valid_gpu[:, 1]
+            lst_day = torch.where(v_d, day_obs, skt_safe + mean_res[:, 0])
+            lst_night = torch.where(v_n, night_obs, skt_safe + mean_res[:, 1])
             dtr = lst_day - lst_night
             lst_unc = 0.5 * (
-                np.where(val_np[:, 0], 0.0, std_res[:, 0]) + np.where(val_np[:, 1], 0.0, std_res[:, 1])
+                torch.where(v_d, torch.zeros_like(std_res[:, 0]), std_res[:, 0])
+                + torch.where(v_n, torch.zeros_like(std_res[:, 1]), std_res[:, 1])
             )
-            imp_mask = (~(val_np[:, 0] & val_np[:, 1])).astype(np.float32)
+            imp_mask = (~(v_d & v_n)).float()
+            out_gpu = torch.stack([lst_day, lst_night, dtr, lst_unc, imp_mask], dim=1)
+            out_gpu[:, :, water_gpu] = float("nan")
+            lst_mm[t_cursor : t_cursor + b] = out_gpu.to(dtype=torch_out_dtype).cpu().numpy()
 
-            out_batch = np.stack([lst_day, lst_night, dtr, lst_unc, imp_mask], axis=1).astype(np.float32)
-            out_batch[:, :, ctx.water_mask] = np.nan
-            lst_mm[t_cursor : t_cursor + b] = out_batch.astype(lst_mm.dtype, copy=False)
+            del win_gpu, valid_gpu, obs_gpu, cond_cache, samples_t, out_gpu
             t_cursor += b
 
-            if t_cursor % 128 == 0:
+            if (t_cursor - last_flush_day) >= 256:
                 lst_mm.flush()
                 _atomic_write_json(prog_path, {"completed_days": t_cursor, "tag": tag})
+                last_flush_day = t_cursor
+
+            pct = int(100.0 * t_cursor / max(1, ctx.t_len))
+            if (not is_tty) and pct >= next_log_pct and next_log_pct < 100:
+                print(f"  [Step4A Infer] {t_cursor}/{ctx.t_len} days ({pct}%)", flush=True)
+                next_log_pct += 10
 
         lst_mm.flush()
         _atomic_write_json(prog_path, {"completed_days": t_cursor, "tag": tag})
@@ -1805,57 +2065,111 @@ def _streaming_fold_stats(
 
 
 def compute_step4b_scalers(ctx: Step4AContext, chunk_t: int = 256) -> dict[str, dict[str, dict[str, float]]]:
-    """Compute fold-strict `scalers_4b.json` directly from `Compiled/` files and verify zero land NaNs."""
+    """Compute fold-strict `scalers_4b.json` in two single-pass chunked sweeps and verify zero land NaNs."""
     lst_path = ctx.compiled_dir / "lst_recon_4a.dat"
     if not lst_path.exists():
         raise FileNotFoundError(f"Missing {lst_path}; run Step 4A inference first.")
 
     lst_mm = open_lst_4a_memmap(ctx.compiled_dir, ctx.meta, mode="r")
-    # Verify zero land NaNs across all 5 reconstructed LST channels
-    for i, name in enumerate(ctx.lst_4a_names):
-        land_nans = sum(
-            int(np.isnan(lst_mm[t0 : t0 + chunk_t, i][:, ctx.land_mask]).sum())
-            for t0 in range(0, ctx.t_len, chunk_t)
-        )
-        if land_nans > 0:
-            del lst_mm
-            raise RuntimeError(f"lst_recon_4a.dat channel {name!r} has {land_nans} NaNs on land pixels!")
-
     scalers: dict[str, dict[str, dict[str, float]]] = {f"fold_{f}": {} for f in range(ctx.n_folds)}
     step_4b_dyn = list(ctx.meta["step_4b_dyn"])
     step_4b_static = list(ctx.meta["step_4b_static"])
+    fold_masks = [(ctx.folds == f) for f in range(ctx.n_folds)]
+    step_t = max(1, int(chunk_t))
 
-    for name in step_4b_dyn:
-        stats = _streaming_fold_stats(
-            ctx.dyn_mm_ro,
-            ctx.dyn_names.index(name),
-            name,
-            ctx.folds,
-            ctx.n_folds,
-            ctx.log1p_set,
-            ctx.log_static_set,
-            apply_skew=True,
-            chunk_t=chunk_t,
-        )
-        for f in range(ctx.n_folds):
-            scalers[f"fold_{f}"][name] = stats[f]
+    def _finalize_from_acc(
+        n_arr: np.ndarray,
+        sum_arr: np.ndarray,
+        sq_arr: np.ndarray,
+        ref_val: float | None,
+    ) -> dict[int, dict[str, float]]:
+        out: dict[int, dict[str, float]] = {}
+        for val_fold in range(ctx.n_folds):
+            other = [f for f in range(ctx.n_folds) if f != val_fold]
+            n = int(n_arr[other].sum())
+            if n == 0:
+                out[val_fold] = {"mean": 0.0, "std": 1.0}
+                continue
+            s, sq = float(sum_arr[other].sum()), float(sq_arr[other].sum())
+            mean_shifted = s / n
+            var = max((sq / n) - (mean_shifted ** 2), 1e-12)
+            out[val_fold] = {"mean": float((ref_val or 0.0) + mean_shifted), "std": float(np.sqrt(var))}
+        return out
 
-    for name in ctx.lst_4a_names:
+    # Pass 1: single sequential sweep over lst_recon_4a.dat (NaN check + stats)
+    n_lst = len(ctx.lst_4a_names)
+    lst_n = np.zeros((n_lst, ctx.n_folds), dtype=np.int64)
+    lst_sum = np.zeros((n_lst, ctx.n_folds), dtype=np.float64)
+    lst_sq = np.zeros((n_lst, ctx.n_folds), dtype=np.float64)
+    lst_ref: list[float | None] = [None] * n_lst
+
+    for t0 in range(0, ctx.t_len, step_t):
+        t1 = min(ctx.t_len, t0 + step_t)
+        chunk_all = np.asarray(lst_mm[t0:t1], dtype=np.float32)
+        for i, name in enumerate(ctx.lst_4a_names):
+            ch = chunk_all[:, i]
+            land_nans = int(np.isnan(ch[:, ctx.land_mask]).sum())
+            if land_nans > 0:
+                del lst_mm
+                raise RuntimeError(f"lst_recon_4a.dat channel {name!r} has {land_nans} NaNs on land pixels!")
+            if name == "lst_imputed_mask":
+                continue
+            if lst_ref[i] is None:
+                fin = ch[np.isfinite(ch)]
+                lst_ref[i] = float(np.mean(fin)) if fin.size > 0 else 0.0
+            ref_i = lst_ref[i] or 0.0
+            for f in range(ctx.n_folds):
+                vals = ch[:, fold_masks[f]]
+                vals = vals[np.isfinite(vals)]
+                if vals.size == 0:
+                    continue
+                shifted = vals.astype(np.float64) - ref_i
+                lst_n[i, f] += vals.size
+                lst_sum[i, f] += float(shifted.sum())
+                lst_sq[i, f] += float(np.dot(shifted, shifted))
+        del chunk_all
+        _madvise_dontneed(lst_mm, t0, t1)
+
+    for i, name in enumerate(ctx.lst_4a_names):
         if name == "lst_imputed_mask":
             for f in range(ctx.n_folds):
                 scalers[f"fold_{f}"][name] = {"mean": 0.0, "std": 1.0}
-            continue
-        stats = _streaming_fold_stats(
-            lst_mm,
-            ctx.lst_4a_names.index(name),
-            name,
-            ctx.folds,
-            ctx.n_folds,
-            ctx.log1p_set,
-            ctx.log_static_set,
-            apply_skew=False,
-            chunk_t=chunk_t,
-        )
+        else:
+            stats = _finalize_from_acc(lst_n[i], lst_sum[i], lst_sq[i], lst_ref[i])
+            for f in range(ctx.n_folds):
+                scalers[f"fold_{f}"][name] = stats[f]
+
+    # Pass 2: single sequential sweep over dynamic_base.dat for step_4b_dyn
+    n_dyn = len(step_4b_dyn)
+    dyn_indices = [ctx.dyn_names.index(n) for n in step_4b_dyn]
+    dyn_n = np.zeros((n_dyn, ctx.n_folds), dtype=np.int64)
+    dyn_sum = np.zeros((n_dyn, ctx.n_folds), dtype=np.float64)
+    dyn_sq = np.zeros((n_dyn, ctx.n_folds), dtype=np.float64)
+    dyn_ref: list[float | None] = [None] * n_dyn
+
+    for t0 in range(0, ctx.t_len, step_t):
+        t1 = min(ctx.t_len, t0 + step_t)
+        chunk_all = np.asarray(ctx.dyn_mm_ro[t0:t1, dyn_indices], dtype=np.float32)
+        for i, name in enumerate(step_4b_dyn):
+            ch = _apply_skew(chunk_all[:, i], name, ctx.log1p_set, ctx.log_static_set)
+            if dyn_ref[i] is None:
+                fin = ch[np.isfinite(ch)]
+                dyn_ref[i] = float(np.mean(fin)) if fin.size > 0 else 0.0
+            ref_i = dyn_ref[i] or 0.0
+            for f in range(ctx.n_folds):
+                vals = ch[:, fold_masks[f]]
+                vals = vals[np.isfinite(vals)]
+                if vals.size == 0:
+                    continue
+                shifted = vals.astype(np.float64) - ref_i
+                dyn_n[i, f] += vals.size
+                dyn_sum[i, f] += float(shifted.sum())
+                dyn_sq[i, f] += float(np.dot(shifted, shifted))
+        del chunk_all
+        _madvise_dontneed(ctx.dyn_mm_ro, t0, t1)
+
+    for i, name in enumerate(step_4b_dyn):
+        stats = _finalize_from_acc(dyn_n[i], dyn_sum[i], dyn_sq[i], dyn_ref[i])
         for f in range(ctx.n_folds):
             scalers[f"fold_{f}"][name] = stats[f]
 
@@ -1906,18 +2220,32 @@ def run_step4a_pipeline(
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    seed_everything(tcfg.seed)
     device = get_device(tcfg.device)
+    with (region_cfg.compiled_dir / "metadata.json").open("r", encoding="utf-8") as f:
+        meta_hdr = json.load(f)
+    grid_shape = (int(meta_hdr["grid_shape"][0]), int(meta_hdr["grid_shape"][1]))
+    n_days_hdr = int(meta_hdr["n_days"])
+    n_4a_dyn = len(meta_hdr["step_4a_dyn"])
+    dyn_dtype_hdr = resolve_memmap_dtype(meta_hdr, "dynamic_dtype", "float32")
+    subcube_bytes = n_days_hdr * n_4a_dyn * grid_shape[0] * grid_shape[1] * np.dtype(dyn_dtype_hdr).itemsize
+
     hw = resolve_step4a_hardware(
         override=tcfg.hardware,
         batch_size=tcfg.batch_size,
         force_compile=tcfg.force_compile,
         device=device,
+        grid_shape=grid_shape,
+        dataset_bytes=subcube_bytes,
     )
 
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
     print(
         f"=== Step 4A LST Reconstruction ({region_cfg.region.name}) ===\n"
         f"  Device         : {device} ({gpu_name}) | profile={hw.name} | AMP={hw.use_amp} ({hw.amp_dtype})\n"
+        f"  Grid / Runtime : grid={grid_shape} | bs={hw.micro_batch_size}x{hw.grad_accum_steps} "
+        f"eval_bs={hw.eval_batch_size} infer_bs={hw.infer_batch_size} | ckpt={hw.use_ckpt} "
+        f"ram_resident={hw.ram_resident} save_every={hw.save_last_every_epochs}ep\n"
         f"  Compiled Dir   : {region_cfg.compiled_dir}\n"
         f"  Checkpoints    : {ckpt_dir}\n"
         f"  Outputs/MLflow : {output_dir} (db={output_dir / 'mlflow.db'})\n"
@@ -1933,7 +2261,7 @@ def run_step4a_pipeline(
             flush=True,
         )
 
-    ctx = Step4AContext(region_cfg.compiled_dir, output_dir)
+    ctx = Step4AContext(region_cfg.compiled_dir, output_dir, ram_resident=hw.ram_resident)
     try:
         folds_to_run = (tcfg.folds[0],) if (tcfg.smoke_test and not tcfg.infer_only) else tuple(tcfg.folds)
         fold_summaries: list[dict[str, Any]] = []

@@ -13,12 +13,17 @@ import torch
 from thesis_sm.cli import build_parser
 from thesis_sm.config import PipelineConfig
 from thesis_sm.modeling.step4a_lst import (
+    LST3DayDataset,
     ResidualFlowUNet,
     Step4AContext,
     Step4ATrainConfig,
+    _streaming_fold_stats,
+    build_train_val_batch_gpu,
     check_gpu_cond,
     compute_pad_tuple,
+    compute_step4b_scalers,
     default_step4a_dirs,
+    make_fold_gpu,
     resolve_step4a_hardware,
     run_step4a_pipeline,
 )
@@ -308,6 +313,90 @@ class TestStep4ALST(unittest.TestCase):
         self.assertTrue(args.smoke_test)
         self.assertTrue(args.infer_only)
         self.assertTrue(args.no_mlflow_ui)
+
+    def test_gpu_train_val_cond_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = _build_synthetic_compiled_region(tmp_path, region_name="ParityGrid", t_len=8, h=43, w=61)
+            ctx = Step4AContext(cfg.compiled_dir, tmp_path / "out_parity", ram_resident=True)
+            try:
+                dev = torch.device("cpu")
+                fa = make_fold_gpu(ctx, 0, dev)
+                for mode in ("train", "val"):
+                    ds_cpu = LST3DayDataset(ctx, [0, 3, 7], val_fold=0, mode=mode, seed=42, gpu_cond=False)
+                    ds_gpu = LST3DayDataset(ctx, [0, 3, 7], val_fold=0, mode=mode, seed=42, gpu_cond=True)
+                    fl_gpu = torch.from_numpy(ds_gpu.fold_land_mask).to(dev)
+                    cpu_items = [ds_cpu[i] for i in range(len(ds_cpu))]
+                    cond_cpu = torch.stack([x[0] for x in cpu_items])
+                    targ_cpu = torch.stack([x[1] for x in cpu_items])
+                    mask_cpu = torch.stack([x[2] for x in cpu_items])
+
+                    gpu_items = [ds_gpu[i] for i in range(len(ds_gpu))]
+                    win_raw = torch.stack([x[0] for x in gpu_items])
+                    cmask = torch.stack([x[1] for x in gpu_items])
+                    cond_gpu, targ_gpu, mask_gpu = build_train_val_batch_gpu(ctx, win_raw, cmask, fa, fl_gpu)
+
+                    self.assertLess(float((cond_cpu - cond_gpu).abs().max()), 1e-3)
+                    self.assertLess(float((targ_cpu - targ_gpu).abs().max()), 1e-4)
+                    self.assertLess(float((mask_cpu - mask_gpu).abs().max()), 1e-6)
+            finally:
+                ctx.close()
+
+    def test_grid_aware_hardware_scaling(self) -> None:
+        dev_cpu = torch.device("cpu")
+        p_ok = resolve_step4a_hardware(override="colab_l4", device=dev_cpu, grid_shape=(167, 278))
+        self.assertEqual(p_ok.micro_batch_size, 16)
+        self.assertEqual(p_ok.eval_batch_size, 24)
+        self.assertEqual(p_ok.infer_batch_size, 32)
+        self.assertFalse(p_ok.use_ckpt)
+
+        p_fu = resolve_step4a_hardware(override="colab_l4", device=dev_cpu, grid_shape=(600, 800))
+        self.assertTrue(p_fu.use_ckpt)
+        self.assertLess(p_fu.micro_batch_size, p_ok.micro_batch_size)
+        self.assertGreaterEqual(p_fu.micro_batch_size * p_fu.grad_accum_steps, 16)
+        self.assertLess(p_fu.eval_batch_size, p_ok.eval_batch_size)
+        self.assertLess(p_fu.infer_batch_size, p_ok.infer_batch_size)
+
+    def test_single_pass_scalers_4b_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = _build_synthetic_compiled_region(tmp_path, region_name="ScalerParity", t_len=10, h=43, w=61)
+            res = run_step4a_pipeline(
+                cfg,
+                Step4ATrainConfig(
+                    folds=(0,),
+                    epochs=1,
+                    batch_size=2,
+                    hardware="cpu",
+                    base_ch=16,
+                    smoke_test=True,
+                    enable_mlflow=False,
+                    start_mlflow_ui=False,
+                    device="cpu",
+                    progress_log_path=tmp_path / "prog.log",
+                ),
+            )
+            self.assertIsNotNone(res["scalers_4b_path"])
+            ctx = Step4AContext(cfg.compiled_dir, tmp_path / "out_sc")
+            try:
+                sc = compute_step4b_scalers(ctx, chunk_t=4)
+                for name in ctx.meta["step_4b_dyn"]:
+                    ref = _streaming_fold_stats(
+                        ctx.dyn_mm_ro,
+                        ctx.dyn_names.index(name),
+                        name,
+                        ctx.folds,
+                        ctx.n_folds,
+                        ctx.log1p_set,
+                        ctx.log_static_set,
+                        apply_skew=True,
+                        chunk_t=4,
+                    )
+                    for f in range(ctx.n_folds):
+                        self.assertAlmostEqual(sc[f"fold_{f}"][name]["mean"], ref[f]["mean"], places=5)
+                        self.assertAlmostEqual(sc[f"fold_{f}"][name]["std"], ref[f]["std"], places=5)
+            finally:
+                ctx.close()
 
 
 if __name__ == "__main__":
