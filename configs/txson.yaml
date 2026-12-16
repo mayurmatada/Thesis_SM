@@ -43,10 +43,6 @@ datasets:
     - MODIS_MOD11A1
     - MODIS_MYD11A1
     - MODIS_MCD43A4
-    - MERIT_Hydro
-    - POLARIS_Extra
-    - USDA_CDL
-    - NLCD
     - MODIS_MCD43A4_SWIR
     - SMAP_L4_Fluxes
     - ERA5_Land_Fluxes
@@ -54,6 +50,7 @@ datasets:
   extra_sources: []
 
 ground:
+  ismn_parquet: Data/Shared/Ground_SM/ISMN_ground_data.parquet
   primary_networks: auto
   cosmos_networks: []
   excluded_networks: [PBO_H2O, COSMOS, ARM, Mesonet, SCAN, SOILSCAPE, TWDB, USCRN, WTM]
@@ -74,3 +71,5 @@ compile:
   fold_seed: 42
   chunk_t: 256
   log_static_channels: []
+  dynamic_dtype: float16
+  lst_4a_dtype: float16

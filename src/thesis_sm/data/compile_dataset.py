@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import gc
 import json
+import math
 import os
 import time
 from collections import defaultdict
@@ -33,6 +34,52 @@ except ImportError:
     import xarray as xr
 
     HAS_NC4 = False
+
+try:
+    from numba import njit, prange
+
+    _HAS_NUMBA = True
+except ImportError:  # pragma: no cover
+    _HAS_NUMBA = False
+
+
+if _HAS_NUMBA:
+
+    @njit(parallel=True, nogil=True, cache=True)
+    def _fold_stats_chunk_numba(
+        blk: np.ndarray,
+        ch_indices: np.ndarray,
+        is_log1p: np.ndarray,
+        is_log_static: np.ndarray,
+        folds: np.ndarray,
+        n_folds: int,
+        refs: np.ndarray,
+        fold_n: np.ndarray,
+        fold_sum: np.ndarray,
+        fold_sq: np.ndarray,
+    ) -> None:
+        t_c, _, h, w = blk.shape
+        n_ch = ch_indices.shape[0]
+        for k in prange(n_ch):
+            c_idx = ch_indices[k]
+            ref_k = refs[k]
+            do_log1p = is_log1p[k]
+            do_log_static = is_log_static[k]
+            for t in range(t_c):
+                for r in range(h):
+                    for c in range(w):
+                        f = folds[r, c]
+                        if 0 <= f < n_folds:
+                            v = np.float64(blk[t, c_idx, r, c])
+                            if math.isfinite(v):
+                                if do_log1p:
+                                    v = math.log1p(v if v > 0.0 else 0.0)
+                                elif do_log_static:
+                                    v = math.log(v if v > 1e-6 else 1e-6)
+                                d = v - ref_k
+                                fold_n[k, f] += 1
+                                fold_sum[k, f] += d
+                                fold_sq[k, f] += d * d
 
 
 _PROGRESS_LOG_PATH = Path("/tmp/thesis_sm_progress.log")
@@ -202,6 +249,24 @@ def compile_dynamic_base(
 
     dyn_dtype = np.dtype(cfg.compile.dynamic_dtype)
     dyn_path = out_dir / "dynamic_base.dat"
+    lst_4a_names = cfg.compile.lst_4a_names
+    lst_4a_dtype = np.dtype(cfg.compile.lst_4a_dtype)
+    lst_4a_path = out_dir / "lst_recon_4a.dat"
+    expected_dyn_bytes = int(t_len) * int(c_base) * int(h) * int(w) * int(dyn_dtype.itemsize)
+    expected_lst_bytes = int(t_len) * int(len(lst_4a_names)) * int(h) * int(w) * int(lst_4a_dtype.itemsize)
+    if (
+        not overwrite
+        and dyn_path.exists()
+        and dyn_path.stat().st_size == expected_dyn_bytes
+        and lst_4a_path.exists()
+        and lst_4a_path.stat().st_size == expected_lst_bytes
+    ):
+        _log_compile(
+            f"[{cfg.region.name}][compile_dynamic] [SKIP] Preserved completed dynamic_base.dat "
+            f"({expected_dyn_bytes / 1e9:.2f} GB) and lst_recon_4a.dat"
+        )
+        return dynamic_names
+
     dyn_mm = np.memmap(dyn_path, dtype=dyn_dtype, mode="w+", shape=(t_len, c_base, h, w))
 
     doy = dates_pl.dt.ordinal_day().to_numpy().astype(np.float32)
@@ -348,25 +413,51 @@ def compile_ground_targets(
 
     no_snow = valid_spatial.copy()
     if valid_spatial.any():
-        dyn_mm = np.memmap(
-            out_dir / "dynamic_base.dat",
-            dtype=np.dtype(cfg.compile.dynamic_dtype),
-            mode="r",
-            shape=(t_len, len(dynamic_names), h, w),
-        )
-        if "swe" in dynamic_names:
-            swe_idx = dynamic_names.index("swe")
-            sat_swe = dyn_mm[t_idx_arr[valid_spatial], swe_idx, rows_i[valid_spatial], cols_i[valid_spatial]].astype(
-                np.float32
+        swe_idx = dynamic_names.index("swe") if "swe" in dynamic_names else -1
+        snow_idx = dynamic_names.index("snow_cover") if "snow_cover" in dynamic_names else -1
+        if swe_idx >= 0 or snow_idx >= 0:
+            dyn_mm = np.memmap(
+                out_dir / "dynamic_base.dat",
+                dtype=np.dtype(cfg.compile.dynamic_dtype),
+                mode="r",
+                shape=(t_len, len(dynamic_names), h, w),
             )
-            no_snow[valid_spatial] &= ~(sat_swe > 0.0)
-        if "snow_cover" in dynamic_names:
-            snow_idx = dynamic_names.index("snow_cover")
-            sat_snow = dyn_mm[t_idx_arr[valid_spatial], snow_idx, rows_i[valid_spatial], cols_i[valid_spatial]].astype(
-                np.float32
+            valid_pos = np.flatnonzero(valid_spatial)
+            v_t = t_idx_arr[valid_pos]
+            v_r = rows_i[valid_pos]
+            v_c = cols_i[valid_pos]
+            order = np.argsort(v_t, kind="mergesort")
+            s_pos = valid_pos[order]
+            s_t = v_t[order]
+            s_r = v_r[order]
+            s_c = v_c[order]
+            uniq_t, first_idx = np.unique(s_t, return_index=True)
+            t0_snow = time.monotonic()
+            last_evict_t = 0
+            n_uniq = len(uniq_t)
+            for u_i, t_val in enumerate(uniq_t):
+                i0 = int(first_idx[u_i])
+                i1 = int(first_idx[u_i + 1]) if (u_i + 1) < n_uniq else len(s_t)
+                r_sub = s_r[i0:i1]
+                c_sub = s_c[i0:i1]
+                keep = np.ones(i1 - i0, dtype=bool)
+                if swe_idx >= 0:
+                    swe_slice = dyn_mm[int(t_val), swe_idx]
+                    keep &= ~(swe_slice[r_sub, c_sub].astype(np.float32) > 0.0)
+                if snow_idx >= 0:
+                    snow_slice = dyn_mm[int(t_val), snow_idx]
+                    keep &= ~(snow_slice[r_sub, c_sub].astype(np.float32) > 0.0)
+                if not keep.all():
+                    no_snow[s_pos[i0:i1][~keep]] = False
+                if int(t_val) - last_evict_t >= 128:
+                    evict_memmap_pages(dyn_mm, last_evict_t, int(t_val) + 1)
+                    last_evict_t = int(t_val) + 1
+            evict_memmap_pages(dyn_mm, last_evict_t, t_len)
+            del dyn_mm
+            _log_compile(
+                f"[{cfg.region.name}][ground] Snow-masked {len(valid_pos):,} obs across {n_uniq:,} days "
+                f"in {time.monotonic() - t0_snow:.1f}s"
             )
-            no_snow[valid_spatial] &= ~(sat_snow > 0.0)
-        del dyn_mm
 
     df_clean = df_clean.with_columns(
         [
@@ -391,11 +482,14 @@ def compile_ground_targets(
         if g_gb >= 1.0:
             evict_memmap_pages(g_mm, t0, t1)
     if pixel_daily.height > 0:
+        pixel_daily = pixel_daily.sort("time_idx")
         g_mm[
             pixel_daily["time_idx"].to_numpy(),
             pixel_daily["row"].to_numpy(),
             pixel_daily["col"].to_numpy(),
         ] = pixel_daily["soil_moisture"].to_numpy()
+    if g_gb >= 1.0:
+        evict_memmap_pages(g_mm, 0, t_len)
     g_mm.flush()
     del g_mm
 
@@ -497,27 +591,61 @@ def _streaming_fold_stats_multi(
     step_t = min(max(1, int(chunk_t)), 64)
     starts = list(range(0, t_len, step_t))
     t0_wall = time.monotonic()
+    ch_indices_arr = np.asarray([c_idx for c_idx, _ in ch_specs], dtype=np.int64)
+    is_log1p_arr = np.asarray([apply_skew and (name in log1p_set) for _, name in ch_specs], dtype=np.bool_)
+    is_log_static_arr = np.asarray([apply_skew and (name in log_static_set) for _, name in ch_specs], dtype=np.bool_)
+    refs_arr = np.zeros(n_ch, dtype=np.float64)
+    refs_init = np.zeros(n_ch, dtype=np.bool_)
+    folds_i32 = np.ascontiguousarray(folds, dtype=np.int32)
+
     for idx_s, t0 in enumerate(starts, start=1):
         t1 = min(t0 + step_t, t_len)
         blk = mm_arr[t0:t1]
-        for k, (c_idx, name) in enumerate(ch_specs):
-            ch_arr = blk[:, c_idx, :, :].astype(np.float32, copy=False)
-            if apply_skew:
-                ch_arr = apply_skew_transform(ch_arr, name, log1p_set, log_static_set)
-            if refs[k] is None:
-                finite = ch_arr[np.isfinite(ch_arr)]
-                refs[k] = float(np.mean(finite)) if finite.size > 0 else 0.0
-            ref_k = refs[k]
-            assert ref_k is not None
-            for f in active_folds:
-                vals = ch_arr[:, fold_masks[f]]
-                vals = vals[np.isfinite(vals)]
-                if vals.size == 0:
-                    continue
-                shifted = vals.astype(np.float64) - ref_k
-                fold_n[k, f] += vals.size
-                fold_sum[k, f] += shifted.sum()
-                fold_sq[k, f] += np.dot(shifted, shifted)
+        if _HAS_NUMBA:
+            if not refs_init.all():
+                for k, (c_idx, name) in enumerate(ch_specs):
+                    if not refs_init[k]:
+                        ch_arr = blk[:, c_idx, :, :].astype(np.float32, copy=False)
+                        if apply_skew:
+                            ch_arr = apply_skew_transform(ch_arr, name, log1p_set, log_static_set)
+                        finite = ch_arr[np.isfinite(ch_arr)]
+                        if finite.size > 0:
+                            refs_arr[k] = float(np.mean(finite))
+                            refs_init[k] = True
+            _fold_stats_chunk_numba(
+                blk.astype(np.float32, copy=False),
+                ch_indices_arr,
+                is_log1p_arr,
+                is_log_static_arr,
+                folds_i32,
+                n_folds,
+                refs_arr,
+                fold_n,
+                fold_sum,
+                fold_sq,
+            )
+            for k in range(n_ch):
+                if refs_init[k]:
+                    refs[k] = float(refs_arr[k])
+        else:
+            for k, (c_idx, name) in enumerate(ch_specs):
+                ch_arr = blk[:, c_idx, :, :].astype(np.float32, copy=False)
+                if apply_skew:
+                    ch_arr = apply_skew_transform(ch_arr, name, log1p_set, log_static_set)
+                if refs[k] is None:
+                    finite = ch_arr[np.isfinite(ch_arr)]
+                    refs[k] = float(np.mean(finite)) if finite.size > 0 else 0.0
+                ref_k = refs[k]
+                assert ref_k is not None
+                for f in active_folds:
+                    vals = ch_arr[:, fold_masks[f]]
+                    vals = vals[np.isfinite(vals)]
+                    if vals.size == 0:
+                        continue
+                    shifted = vals.astype(np.float64) - ref_k
+                    fold_n[k, f] += vals.size
+                    fold_sum[k, f] += shifted.sum()
+                    fold_sq[k, f] += np.dot(shifted, shifted)
         del blk
         if isinstance(mm_arr, np.memmap):
             evict_memmap_pages(mm_arr, t0, t1)
