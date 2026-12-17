@@ -113,6 +113,7 @@ def resolve_step4a_hardware(
     grid_shape: tuple[int, int] | None = None,
     dataset_bytes: int = 0,
     crop_size: int = 0,
+    vram_gb: float | None = None,
 ) -> Step4AHardwareProfile:
     """Resolve adaptive Step 4A precision, batch size, checkpointing, RAM residency, and thread counts."""
     dev = get_device(device)
@@ -197,21 +198,52 @@ def resolve_step4a_hardware(
 
     if grid_shape is not None:
         gh, gw = int(grid_shape[0]), int(grid_shape[1])
-        if _is_crop_tiling_active(gh, gw, crop_size):
+        if _is_crop_tiling_active(gh, gw, crop_size) and prof.name != "cpu":
             eff_h, eff_w = min(gh, int(crop_size)), min(gw, int(crop_size))
-            area_ratio = (eff_h * eff_w) / float(167 * 278)
+            if str(batch_size).strip().lower() == "auto":
+                if vram_gb is not None:
+                    resolved_vram = float(vram_gb)
+                elif dev.type == "cuda":
+                    try:
+                        resolved_vram = float(torch.cuda.get_device_properties(dev).total_memory) / (1024.0 ** 3)
+                    except Exception:
+                        resolved_vram = 12.0
+                else:
+                    resolved_vram = {
+                        "rtx_4gb": 4.0,
+                        "gpu_12gb": 12.0,
+                        "colab_t4": 15.0,
+                        "colab_l4": 22.5,
+                        "colab_a100_g4": 40.0,
+                    }.get(prof.name, 12.0)
+
+                crop_area_scale = (eff_h * eff_w) / float(256 * 256)
+                if resolved_vram < 8.0:
+                    use_ckpt = True
+                    micro_bs = max(2, min(8, int(4.0 / max(0.5, crop_area_scale))))
+                    grad_accum = max(1, math.ceil(16 / micro_bs))
+                    eval_bs = max(4, min(12, micro_bs * 2))
+                    infer_bs = max(4, min(16, micro_bs * 2))
+                else:
+                    use_ckpt = False
+                    usable_gb = max(2.0, resolved_vram * 0.55 - 1.2)
+                    raw_bs = int(usable_gb / (0.38 * max(0.25, crop_area_scale)))
+                    micro_bs = max(8, min(64, (raw_bs // 4) * 4))
+                    grad_accum = max(1, math.ceil(16 / micro_bs))
+                    eval_bs = max(16, min(96, ((micro_bs * 3 // 2) // 4) * 4))
+                    infer_bs = max(16, min(96, ((micro_bs * 2) // 4) * 4))
         else:
             area_ratio = (gh * gw) / float(167 * 278)
-        if area_ratio >= 4.0 and prof.name != "cpu":
-            use_ckpt = True
-        if str(batch_size).strip().lower() == "auto" and area_ratio > 1.25:
-            target_eff_bs = prof.micro_batch_size * prof.grad_accum_steps
-            eff_ratio = area_ratio / (2.5 if (use_ckpt and not prof.use_ckpt) else 1.0)
-            micro_bs = max(1, min(prof.micro_batch_size, int(prof.micro_batch_size / eff_ratio)))
-            grad_accum = max(1, math.ceil(target_eff_bs / micro_bs))
-        if area_ratio > 1.0:
-            eval_bs = max(1, min(prof.eval_batch_size, int(prof.eval_batch_size / max(1.0, area_ratio))))
-            infer_bs = max(1, min(prof.infer_batch_size, int(prof.infer_batch_size / max(1.0, area_ratio))))
+            if area_ratio >= 4.0 and prof.name != "cpu":
+                use_ckpt = True
+            if str(batch_size).strip().lower() == "auto" and area_ratio > 1.25:
+                target_eff_bs = prof.micro_batch_size * prof.grad_accum_steps
+                eff_ratio = area_ratio / (2.5 if (use_ckpt and not prof.use_ckpt) else 1.0)
+                micro_bs = max(1, min(prof.micro_batch_size, int(prof.micro_batch_size / eff_ratio)))
+                grad_accum = max(1, math.ceil(target_eff_bs / micro_bs))
+            if area_ratio > 1.0:
+                eval_bs = max(1, min(prof.eval_batch_size, int(prof.eval_batch_size / max(1.0, area_ratio))))
+                infer_bs = max(1, min(prof.infer_batch_size, int(prof.infer_batch_size / max(1.0, area_ratio))))
 
     if str(batch_size).strip().lower() != "auto":
         micro_bs = max(1, int(batch_size))
@@ -821,6 +853,24 @@ class LST3DayDataset(Dataset):
         t_win = [max(0, t - 1), t, min(ctx.t_len - 1, t + 1)]
         return np.ascontiguousarray(np.stack([mm[ti, ctx.dyn_idx, r0:r1, c0:c1] for ti in t_win], axis=0))
 
+    def _sample_crop_window(self, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray, int, int]:
+        ctx = self.ctx
+        m_d = self._sample_cloud_mask(rng, is_day=True)
+        m_n = self._sample_cloud_mask(rng, is_day=False)
+        max_r0 = max(0, ctx.h - self.crop_h)
+        max_c0 = max(0, ctx.w - self.crop_w)
+        best_r0, best_c0, best_score = 0, 0, -1
+        valid_cloud_land = (m_d | m_n) & self.fold_land_mask
+        for _ in range(4):
+            r0 = int(rng.integers(0, max_r0 + 1)) if max_r0 > 0 else 0
+            c0 = int(rng.integers(0, max_c0 + 1)) if max_c0 > 0 else 0
+            score = int(valid_cloud_land[r0 : r0 + self.crop_h, c0 : c0 + self.crop_w].sum())
+            if score > best_score:
+                best_r0, best_c0, best_score = r0, c0, score
+            if score >= 64:
+                break
+        return m_d, m_n, best_r0, best_c0
+
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, ...]:
         ctx = self.ctx
         if self.crop_active and self.gpu_cond:
@@ -828,21 +878,7 @@ class LST3DayDataset(Dataset):
             crop_k = int(idx) % self.crops_per_day
             t = int(self.day_indices[day_pos])
             rng = np.random.default_rng([self.seed, self.val_fold, self.epoch, t, crop_k])
-            m_d = self._sample_cloud_mask(rng, is_day=True)
-            m_n = self._sample_cloud_mask(rng, is_day=False)
-            max_r0 = max(0, ctx.h - self.crop_h)
-            max_c0 = max(0, ctx.w - self.crop_w)
-            best_r0, best_c0, best_score = 0, 0, -1
-            valid_cloud_land = (m_d | m_n) & self.fold_land_mask
-            for _ in range(4):
-                r0 = int(rng.integers(0, max_r0 + 1)) if max_r0 > 0 else 0
-                c0 = int(rng.integers(0, max_c0 + 1)) if max_c0 > 0 else 0
-                score = int(valid_cloud_land[r0 : r0 + self.crop_h, c0 : c0 + self.crop_w].sum())
-                if score > best_score:
-                    best_r0, best_c0, best_score = r0, c0, score
-                if score >= 64:
-                    break
-            r0, c0 = best_r0, best_c0
+            m_d, m_n, r0, c0 = self._sample_crop_window(rng)
             win_native = self._read_window_raw_crop(t, r0, c0, self.crop_h, self.crop_w)
             cloud_crop = np.stack(
                 [m_d[r0 : r0 + self.crop_h, c0 : c0 + self.crop_w], m_n[r0 : r0 + self.crop_h, c0 : c0 + self.crop_w]],
@@ -1011,6 +1047,95 @@ def threaded_batches(
             if c is not None:
                 q.append(pool.submit(_build, c))
             yield fut.result()
+
+
+def _resolve_slab_days(ctx: Step4AContext, avail_ram_gb: float | None = None) -> int:
+    """Choose contiguous slab length (days) bounded by <=12% free RAM (0.5-4.0 GB/slab)."""
+    bytes_per_day = max(1, len(ctx.dyn_idx) * ctx.h * ctx.w * ctx.dyn_mm_ro.dtype.itemsize)
+    ram_gb = float(avail_ram_gb) if avail_ram_gb is not None else get_available_ram_gb()
+    target_bytes = min(4.0, max(0.5, ram_gb * 0.12)) * (1024.0 ** 3)
+    return max(16, min(256, int(target_bytes // bytes_per_day)))
+
+
+def iter_slab_crop_batches(
+    train_ds: LST3DayDataset,
+    epoch_seed: int,
+    batch_size: int,
+    slab_days: int,
+    pin_memory: bool = False,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Yield `(win_crop, cloud_crop, coords)` batches via sequential slab reads + 1-slab prefetch."""
+    ctx = train_ds.ctx
+    t_len = ctx.t_len
+    s_days = max(1, int(slab_days))
+    slabs: list[tuple[int, int, list[int]]] = []
+    days_arr = np.sort(train_ds.day_indices)
+    for s0 in range(0, t_len, s_days):
+        s1 = min(t_len, s0 + s_days)
+        sub_days = [int(d) for d in days_arr[(days_arr >= s0) & (days_arr < s1)]]
+        if sub_days:
+            slabs.append((s0, s1, sub_days))
+    if not slabs:
+        return
+
+    rng_slab = np.random.default_rng(int(epoch_seed))
+    slab_order = rng_slab.permutation(len(slabs))
+    use_pin = bool(pin_memory and torch.cuda.is_available())
+
+    def _load_slab(s0: int, s1: int) -> tuple[int, np.ndarray]:
+        r_lo = max(0, s0 - 1)
+        r_hi = min(t_len, s1 + 1)
+        arr = np.ascontiguousarray(ctx.dyn_mm_ro[r_lo:r_hi, ctx.dyn_idx])
+        _madvise_dontneed(ctx.dyn_mm_ro, r_lo, r_hi)
+        return r_lo, arr
+
+    carry: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(_load_slab, slabs[int(slab_order[0])][0], slabs[int(slab_order[0])][1])
+        for pos_i, slab_idx in enumerate(slab_order):
+            s0, s1, sub_days = slabs[int(slab_idx)]
+            r_lo, arr = fut.result()
+            if pos_i + 1 < len(slab_order):
+                nxt = slabs[int(slab_order[pos_i + 1])]
+                fut = pool.submit(_load_slab, nxt[0], nxt[1])
+
+            pairs = [(t, ck) for t in sub_days for ck in range(train_ds.crops_per_day)]
+            perm = rng_slab.permutation(len(pairs))
+            for pi in perm:
+                t, ck = pairs[int(pi)]
+                rng = np.random.default_rng([train_ds.seed, train_ds.val_fold, train_ds.epoch, t, ck])
+                m_d, m_n, r0, c0 = train_ds._sample_crop_window(rng)
+                t_win = [max(0, t - 1) - r_lo, t - r_lo, min(t_len - 1, t + 1) - r_lo]
+                win_crop = np.ascontiguousarray(arr[t_win, :, r0 : r0 + train_ds.crop_h, c0 : c0 + train_ds.crop_w])
+                cloud_crop = np.ascontiguousarray(
+                    np.stack(
+                        [
+                            m_d[r0 : r0 + train_ds.crop_h, c0 : c0 + train_ds.crop_w],
+                            m_n[r0 : r0 + train_ds.crop_h, c0 : c0 + train_ds.crop_w],
+                        ],
+                        axis=0,
+                    )
+                )
+                carry.append(
+                    (
+                        torch.from_numpy(win_crop),
+                        torch.from_numpy(cloud_crop),
+                        torch.tensor([r0, c0], dtype=torch.int64),
+                    )
+                )
+                if len(carry) == batch_size:
+                    stacked = tuple(torch.stack(z) for z in zip(*carry))
+                    if use_pin:
+                        stacked = tuple(x.pin_memory() for x in stacked)
+                    yield stacked  # type: ignore[misc]
+                    carry.clear()
+            del arr
+
+    if carry:
+        stacked = tuple(torch.stack(z) for z in zip(*carry))
+        if use_pin:
+            stacked = tuple(x.pin_memory() for x in stacked)
+        yield stacked  # type: ignore[misc]
 
 
 def _make_gauss_1d(device: torch.device, sigma: float = 6.0, truncate: float = 3.0) -> tuple[torch.Tensor, torch.Tensor, int]:
@@ -1696,14 +1821,23 @@ def train_step4a_fold(
 
                 nb = device.type == "cuda"
                 use_cl = device.type == "cuda"
-                loader = threaded_batches(
-                    train_ds,
-                    order,
-                    batch_size=hw.micro_batch_size,
-                    workers=hw.loader_threads,
-                    prefetch=hw.loader_prefetch,
-                    pin_memory=nb,
-                )
+                if train_ds.crop_active and ctx.dyn_4a_ram is None:
+                    loader = iter_slab_crop_batches(
+                        train_ds,
+                        epoch_seed=cfg.seed + val_fold * 1000 + epoch,
+                        batch_size=hw.micro_batch_size,
+                        slab_days=_resolve_slab_days(ctx),
+                        pin_memory=nb,
+                    )
+                else:
+                    loader = threaded_batches(
+                        train_ds,
+                        order,
+                        batch_size=hw.micro_batch_size,
+                        workers=hw.loader_threads,
+                        prefetch=hw.loader_prefetch,
+                        pin_memory=nb,
+                    )
                 bar = tqdm(
                     loader,
                     total=n_micro_batches,

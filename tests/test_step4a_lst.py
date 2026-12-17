@@ -391,10 +391,66 @@ class TestStep4ALST(unittest.TestCase):
             device=torch.device("cpu"),
             grid_shape=(606, 833),
             crop_size=256,
+            vram_gb=22.5,
         )
         self.assertFalse(p_crop.use_ckpt)
-        self.assertGreaterEqual(p_crop.micro_batch_size, 10)
-        self.assertLessEqual(p_crop.grad_accum_steps, 2)
+        self.assertGreaterEqual(p_crop.micro_batch_size, 24)
+        self.assertEqual(p_crop.grad_accum_steps, 1)
+
+        p_4gb = resolve_step4a_hardware(
+            override="rtx_4gb", device=torch.device("cpu"), grid_shape=(606, 833), crop_size=256, vram_gb=4.0
+        )
+        self.assertTrue(p_4gb.use_ckpt)
+        self.assertLessEqual(p_4gb.micro_batch_size, 8)
+
+        p_12gb = resolve_step4a_hardware(
+            override="gpu_12gb", device=torch.device("cpu"), grid_shape=(606, 833), crop_size=256, vram_gb=12.0
+        )
+        self.assertFalse(p_12gb.use_ckpt)
+        self.assertGreaterEqual(p_12gb.micro_batch_size, 12)
+
+        p_a100_40 = resolve_step4a_hardware(
+            override="colab_a100_g4", device=torch.device("cpu"), grid_shape=(606, 833), crop_size=256, vram_gb=40.0
+        )
+        self.assertFalse(p_a100_40.use_ckpt)
+        self.assertGreater(p_a100_40.micro_batch_size, p_crop.micro_batch_size)
+        self.assertEqual(p_a100_40.grad_accum_steps, 1)
+
+        p_a100_80 = resolve_step4a_hardware(
+            override="colab_a100_g4", device=torch.device("cpu"), grid_shape=(606, 833), crop_size=256, vram_gb=80.0
+        )
+        self.assertEqual(p_a100_80.micro_batch_size, 64)
+
+    def test_slab_crop_batches_exact_coverage_and_shapes(self) -> None:
+        from thesis_sm.modeling.step4a_lst import (
+            LST3DayDataset,
+            Step4AContext,
+            build_train_val_batch_gpu,
+            iter_slab_crop_batches,
+            make_fold_gpu,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = _build_synthetic_compiled_region(tmp_path, region_name="SlabCrop", t_len=12, h=48, w=64)
+            ctx = Step4AContext(cfg.compiled_dir, tmp_path / "out_slab", ram_resident=False)
+            try:
+                ds = LST3DayDataset(
+                    ctx, np.arange(12), val_fold=0, mode="train", seed=42, gpu_cond=True, crop_size=32, crops_per_day=2
+                )
+                batches = list(iter_slab_crop_batches(ds, epoch_seed=123, batch_size=4, slab_days=5, pin_memory=False))
+                self.assertEqual(sum(b[0].size(0) for b in batches), len(ds))
+                for b in batches[:-1]:
+                    self.assertEqual(b[0].size(0), 4)
+                dev = torch.device("cpu")
+                fa = make_fold_gpu(ctx, 0, dev)
+                fl_gpu = torch.from_numpy(ds.fold_land_mask).to(dev)
+                cond, res, mask = build_train_val_batch_gpu(ctx, batches[0][0], batches[0][1], fa, fl_gpu, crop_coords=batches[0][2])
+                self.assertEqual(tuple(cond.shape[-2:]), (32, 32))
+                self.assertTrue(torch.isfinite(cond).all())
+                self.assertTrue(torch.isfinite(res).all())
+            finally:
+                ctx.close()
 
     def test_crop_train_and_feathered_tiled_inference(self) -> None:
         from thesis_sm.modeling.step4a_lst import _run_tiled_fn
