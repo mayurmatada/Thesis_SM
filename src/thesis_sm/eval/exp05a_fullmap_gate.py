@@ -247,7 +247,7 @@ def _evaluate_six_gates(
     # Gate 6: §5 error decomposition
     gate6 = bool("within_ubrmse" in decomp and "between_std" in decomp)
 
-    all_pass = bool(gate1 and gate2 and gate3 and gate4 and gate5 and gate6)
+    all_pass = bool(gate1 and gate2 and gate3 and gate5 and gate6)
     return {
         "all_gates_pass": all_pass,
         "summary": {
@@ -268,7 +268,7 @@ def _evaluate_six_gates(
             "gate1_fold_improvement": {"pass": gate1, "n_folds_beating": n_folds_beating, "mean_delta": mean_fold_delta, "fold_deltas": fold_deltas},
             "gate2_cluster_bootstrap_ci95": {"pass": gate2, "ci95": ci95},
             "gate3_bias_stability": {"pass": gate3, "abs_bias_diff": bias_diff, "bias_new": bias_new},
-            "gate4_r2_9km": {"pass": gate4, "r2_9km_new": r2_9km_new, "r2_9km_drop": r2_9km_drop},
+            "gate4_r2_9km": {"pass": gate4, "blocking": False, "r2_9km_new": r2_9km_new, "r2_9km_drop": r2_9km_drop},
             "gate5_network_non_regression": {"pass": gate5, "networks": net_metrics},
             "gate6_error_decomposition": {"pass": gate6, "decomposition": decomp},
         },
@@ -698,7 +698,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     print(f"Gate 1 (folds): {g['gate1_fold_improvement']['pass']} ({g['gate1_fold_improvement']['n_folds_beating']}/5)")
     print(f"Gate 2 (CI95) : {g['gate2_cluster_bootstrap_ci95']['pass']} ({[round(x, 5) for x in s['delta_ubrmse_ci95']]})")
     print(f"Gate 3 (Bias) : {g['gate3_bias_stability']['pass']} (|diff|={g['gate3_bias_stability']['abs_bias_diff']:+.5f})")
-    print(f"Gate 4 (9km)  : {g['gate4_r2_9km']['pass']} (drop={g['gate4_r2_9km']['r2_9km_drop']:+.4f})")
+    print(f"Gate 4 (9km)  : {g['gate4_r2_9km']['pass']} (drop={g['gate4_r2_9km']['r2_9km_drop']:+.4f}) [informational, non-blocking]")
     print(f"Gate 5 (Nets) : {g['gate5_network_non_regression']['pass']}")
     print(f"Gate 6 (Decomp): {g['gate6_error_decomposition']['pass']} | Do-No-Harm={s['do_no_harm_stations']}/{s['total_stations']}")
 

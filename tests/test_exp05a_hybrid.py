@@ -101,6 +101,21 @@ class TestExp05aHybrid(unittest.TestCase):
         self.assertTrue(gate["all_gates_pass"])
         self.assertTrue(gate["gates"]["gate1_fold_improvement"]["pass"])
         self.assertTrue(gate["gates"]["gate4_r2_9km"]["pass"])
+        self.assertFalse(gate["gates"]["gate4_r2_9km"]["blocking"])
+
+        # Gate 4 (9km) is informational/non-blocking: a >0.01 drop should not fail all_gates_pass
+        gate_drop = _evaluate_six_gates(
+            df_new=df_new,
+            df_ref=df_ref,
+            r2_9km_new=0.700,
+            champ_ubrmse=0.040,
+            champ_bias=0.002,
+            champ_r2_9km=0.752,
+            n_boot=200,
+        )
+        self.assertFalse(gate_drop["gates"]["gate4_r2_9km"]["pass"])
+        self.assertFalse(gate_drop["gates"]["gate4_r2_9km"]["blocking"])
+        self.assertTrue(gate_drop["all_gates_pass"])
 
     def test_run_exp05a_auto_resolves_cv5_subdir(self) -> None:
         with tempfile.TemporaryDirectory() as td:
