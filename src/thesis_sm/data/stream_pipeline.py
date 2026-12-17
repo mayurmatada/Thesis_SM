@@ -207,6 +207,7 @@ def _stream_upload_zst(
     *,
     max_attempts: int = 4,
     retry_backoff_sec: float = 60.0,
+    bwlimit: str | None = "15M",
 ) -> None:
     """Compress ``src_path`` to a temp ``.zst`` file and upload via resumable ``rclone copyto``."""
     raw_bytes = src_path.stat().st_size
@@ -217,10 +218,10 @@ def _stream_upload_zst(
         "copyto",
         str(tmp_zst),
         remote_zst_path,
-        "--drive-chunk-size=128M",
+        "--drive-chunk-size=256M",
         "--tpslimit=2",
         "--tpslimit-burst=2",
-        "--drive-pacer-min-sleep=100ms",
+        "--drive-pacer-min-sleep=200ms",
         "--drive-pacer-burst=50",
         "--low-level-retries=20",
         "--retries=10",
@@ -229,6 +230,8 @@ def _stream_upload_zst(
         "--stats-one-line",
         "--stats-log-level=NOTICE",
     ]
+    if bwlimit:
+        copyto_cmd.append(f"--bwlimit={bwlimit}")
     attempts = max(1, int(max_attempts))
     try:
         comp_start = f"UPLOAD_ZST_COMPRESS_START file={src_path.name} raw_gb={raw_bytes / 1e9:.2f} -> {tmp_zst.name}"

@@ -107,9 +107,14 @@ if (( FREE_GB < REQ_FREE_GB )); then
 fi
 
 # 2. Install system packages
-log "Installing system dependencies (rclone, zstd, tmux, git, python3-venv, libgdal-dev)..."
+log "Installing system dependencies (zstd, tmux, git, python3-venv, libgdal-dev, current rclone)..."
 sudo apt-get update -qq
-sudo apt-get install -y -qq rclone zstd tmux git python3-venv python3-dev build-essential libgdal-dev curl
+sudo apt-get install -y -qq zstd tmux git python3-venv python3-dev build-essential libgdal-dev curl unzip
+
+if ! command -v rclone >/dev/null 2>&1 || rclone version | head -n 1 | grep -q 'v1\.60\.'; then
+  log "Installing latest rclone (replacing outdated apt rclone if present)..."
+  curl -fsSL https://rclone.org/install.sh | sudo bash
+fi
 
 if [[ ! -f "${HOME}/.config/rclone/rclone.conf" ]]; then
   log "ERROR: Missing ~/.config/rclone/rclone.conf"
