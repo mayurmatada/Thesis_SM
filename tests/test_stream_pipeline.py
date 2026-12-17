@@ -364,10 +364,14 @@ class TestStreamPipeline(unittest.TestCase):
 
             mock_sleep.assert_called_once_with(5.0)
             rcat_cmds = [c for c in recorded_cmds if c[0] == "rclone"]
+            zstd_cmds = [c for c in recorded_cmds if c[0] == "zstd"]
             self.assertEqual(len(rcat_cmds), 2)
             self.assertIn("--drive-chunk-size=128M", rcat_cmds[0])
             self.assertIn("--tpslimit=2", rcat_cmds[0])
             self.assertIn("--low-level-retries=20", rcat_cmds[0])
+            self.assertIn("--stats=15s", rcat_cmds[0])
+            self.assertIn("--stats-log-level=NOTICE", rcat_cmds[0])
+            self.assertEqual(zstd_cmds[0], ["zstd", "-3", "-T0", "-c"])
 
             # Exhausted retries must raise CalledProcessError for rclone rcat, not zstd SIGPIPE
             def fake_popen_fail(cmd: list[str], **kwargs):
@@ -442,6 +446,52 @@ class TestStreamPipeline(unittest.TestCase):
                 )
 
             self.assertEqual(attempts_run2, ["dynamic_base.dat"])
+
+    def test_stream_upload_zst_emits_progress_and_feeds_all_bytes(self) -> None:
+        import io
+        from unittest.mock import MagicMock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "dynamic_base.dat"
+            payload = b"x" * (1024 * 64)
+            src.write_bytes(payload)
+
+            fed_chunks: list[bytes] = []
+            eof_event = __import__("threading").Event()
+
+            class _FakeStdin:
+                def write(self, data: bytes) -> int:
+                    fed_chunks.append(data)
+                    return len(data)
+
+                def close(self) -> None:
+                    eof_event.set()
+
+            def fake_popen(cmd: list[str], **kwargs):
+                proc = MagicMock()
+                if cmd[0] == "zstd":
+                    proc.stdin = _FakeStdin()
+                    proc.stdout = MagicMock()
+                    proc.poll.return_value = 0
+                    proc.wait.return_value = 0
+                else:
+                    proc.wait.side_effect = lambda: (eof_event.wait(timeout=2.0), 0)[1]
+                return proc
+
+            logged: list[str] = []
+            with (
+                patch("thesis_sm.data.stream_pipeline.subprocess.Popen", side_effect=fake_popen),
+                patch("thesis_sm.data.stream_pipeline._log_progress", side_effect=logged.append),
+                patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                sp._stream_upload_zst(
+                    src,
+                    "gdrive:Dest/dynamic_base.dat.zst",
+                    progress_interval_sec=0.0,
+                )
+
+            self.assertEqual(b"".join(fed_chunks), payload)
+            self.assertTrue(any("UPLOAD_ZST_PROGRESS" in m and "pct=" in m and "raw=" in m and "rate=" in m and "eta=" in m for m in logged))
 
 
 if __name__ == "__main__":

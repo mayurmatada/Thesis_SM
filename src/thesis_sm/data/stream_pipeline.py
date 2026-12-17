@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import threading
 import time
 from typing import Any, Iterator, Sequence
 
@@ -169,7 +170,9 @@ def _build_rclone_upload_cmd(
         "--retries=10",
         "--retries-sleep=15s",
         "--fast-list",
-        "--progress",
+        "--stats=15s",
+        "--stats-one-line",
+        "--stats-log-level=NOTICE",
     ])
     return cmd
 
@@ -205,9 +208,10 @@ def _stream_upload_zst(
     *,
     max_attempts: int = 4,
     retry_backoff_sec: float = 60.0,
+    progress_interval_sec: float = 15.0,
 ) -> None:
     """Stream-compress ``src_path`` via zstd directly into ``rclone rcat`` (0 extra disk space)."""
-    zstd_cmd = ["zstd", f"-{int(zstd_level)}", "-T0", "-c", str(src_path)]
+    zstd_cmd = ["zstd", f"-{int(zstd_level)}", "-T0", "-c"]
     rcat_cmd = [
         "rclone",
         "rcat",
@@ -220,21 +224,79 @@ def _stream_upload_zst(
         "--low-level-retries=20",
         "--retries=10",
         "--retries-sleep=30s",
-        "--stats=30s",
+        "--stats=15s",
         "--stats-one-line",
+        "--stats-log-level=NOTICE",
     ]
+    total_bytes = src_path.stat().st_size
     attempts = max(1, int(max_attempts))
     for attempt in range(1, attempts + 1):
-        zstd_proc = subprocess.Popen(zstd_cmd, stdout=subprocess.PIPE)
+        zstd_proc = subprocess.Popen(zstd_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        rcat_proc = None
+        stop_event = threading.Event()
+
+        def _feed_zstd() -> None:
+            bytes_fed = 0
+            t_start = time.monotonic()
+            last_log = t_start
+            chunk_size = 4 * 1024 * 1024
+            try:
+                assert zstd_proc.stdin is not None
+                with src_path.open("rb") as f:
+                    while not stop_event.is_set():
+                        chunk = f.read(chunk_size)
+                        if not chunk:
+                            break
+                        try:
+                            zstd_proc.stdin.write(chunk)
+                        except (BrokenPipeError, OSError):
+                            break
+                        bytes_fed += len(chunk)
+                        now = time.monotonic()
+                        if progress_interval_sec >= 0 and (now - last_log) >= progress_interval_sec and bytes_fed > 0:
+                            last_log = now
+                            pct = (100.0 * bytes_fed / total_bytes) if total_bytes > 0 else 100.0
+                            elapsed = max(now - t_start, 1e-6)
+                            rate_mbs = (bytes_fed / 1e6) / elapsed
+                            eta_s = ((total_bytes - bytes_fed) / (bytes_fed / elapsed)) if total_bytes > bytes_fed else 0.0
+                            prog_msg = (
+                                f"UPLOAD_ZST_PROGRESS file={src_path.name} pct={pct:.1f}% "
+                                f"raw={bytes_fed / 1e9:.2f}/{total_bytes / 1e9:.2f}GB "
+                                f"rate={rate_mbs:.1f}MB/s elapsed={elapsed:.0f}s eta={eta_s:.0f}s"
+                            )
+                            print(f"[stream-process] {prog_msg}", flush=True)
+                            _log_progress(prog_msg)
+            finally:
+                try:
+                    if zstd_proc.stdin is not None:
+                        zstd_proc.stdin.close()
+                except OSError:
+                    pass
+                if bytes_fed == total_bytes and total_bytes >= 100_000_000 and not stop_event.is_set():
+                    eof_msg = (
+                        f"UPLOAD_ZST_READ_EOF file={src_path.name} "
+                        f"raw={total_bytes / 1e9:.2f}GB flushing_rclone=true"
+                    )
+                    print(f"[stream-process] {eof_msg}", flush=True)
+                    _log_progress(eof_msg)
+
+        feeder = threading.Thread(target=_feed_zstd, daemon=True)
         try:
             rcat_proc = subprocess.Popen(rcat_cmd, stdin=zstd_proc.stdout)
             assert zstd_proc.stdout is not None
             zstd_proc.stdout.close()
+            feeder.start()
             rcat_rc = rcat_proc.wait()
+            stop_event.set()
             if rcat_rc != 0 and zstd_proc.poll() is None:
                 zstd_proc.terminate()
+            feeder.join(timeout=10.0)
             zstd_rc = zstd_proc.wait()
-        except Exception:
+        except BaseException:
+            stop_event.set()
+            if rcat_proc is not None and rcat_proc.poll() is None:
+                rcat_proc.kill()
+                rcat_proc.wait()
             zstd_proc.kill()
             zstd_proc.wait()
             raise
@@ -541,7 +603,14 @@ def stream_process_regions(
                     cmd = _build_rclone_upload_cmd(
                         cfg.compiled_dir, dest, rclone_transfers, exclude_dat=compress_upload
                     )
+                    meta_start = f"UPLOAD_META_START region={cfg.region.name} dest={dest}"
+                    print(f"[stream-process] {meta_start}", flush=True)
+                    _log_progress(meta_start)
+                    t_meta = time.monotonic()
                     subprocess.run(cmd, check=True)
+                    meta_done = f"UPLOAD_META_DONE region={cfg.region.name} elapsed_s={time.monotonic() - t_meta:.1f}"
+                    print(f"[stream-process] {meta_done}", flush=True)
+                    _log_progress(meta_done)
                     executed_rclone_cmds.append(cmd)
                     if compress_upload and cfg.compiled_dir.exists():
                         dat_files = sorted(
