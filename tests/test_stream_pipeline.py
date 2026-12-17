@@ -332,6 +332,117 @@ class TestStreamPipeline(unittest.TestCase):
                 ],
             )
 
+    def test_stream_upload_zst_retries_and_reports_rcat_error(self) -> None:
+        import subprocess
+        from unittest.mock import MagicMock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "dynamic_base.dat"
+            src.write_bytes(b"abc")
+
+            recorded_cmds: list[list[str]] = []
+            rcat_rcs = [1, 0]
+
+            def fake_popen(cmd: list[str], **kwargs):
+                recorded_cmds.append(cmd)
+                proc = MagicMock()
+                if cmd[0] == "zstd":
+                    proc.stdout = MagicMock()
+                    # Simulate zstd dying with SIGPIPE (-13) when rcat fails on attempt 1
+                    proc.poll.return_value = None
+                    proc.wait.return_value = -13 if len(rcat_rcs) == 2 else 0
+                else:
+                    rc = rcat_rcs.pop(0)
+                    proc.wait.return_value = rc
+                return proc
+
+            with (
+                patch("thesis_sm.data.stream_pipeline.subprocess.Popen", side_effect=fake_popen),
+                patch("thesis_sm.data.stream_pipeline.time.sleep") as mock_sleep,
+            ):
+                sp._stream_upload_zst(src, "gdrive:Dest/dynamic_base.dat.zst", max_attempts=3, retry_backoff_sec=5.0)
+
+            mock_sleep.assert_called_once_with(5.0)
+            rcat_cmds = [c for c in recorded_cmds if c[0] == "rclone"]
+            self.assertEqual(len(rcat_cmds), 2)
+            self.assertIn("--drive-chunk-size=128M", rcat_cmds[0])
+            self.assertIn("--tpslimit=2", rcat_cmds[0])
+            self.assertIn("--low-level-retries=20", rcat_cmds[0])
+
+            # Exhausted retries must raise CalledProcessError for rclone rcat, not zstd SIGPIPE
+            def fake_popen_fail(cmd: list[str], **kwargs):
+                proc = MagicMock()
+                if cmd[0] == "zstd":
+                    proc.stdout = MagicMock()
+                    proc.poll.return_value = None
+                    proc.wait.return_value = -13
+                else:
+                    proc.wait.return_value = 1
+                return proc
+
+            with (
+                patch("thesis_sm.data.stream_pipeline.subprocess.Popen", side_effect=fake_popen_fail),
+                patch("thesis_sm.data.stream_pipeline.time.sleep"),
+                self.assertRaises(subprocess.CalledProcessError) as ctx,
+            ):
+                sp._stream_upload_zst(src, "gdrive:Dest/dynamic_base.dat.zst", max_attempts=2, retry_backoff_sec=1.0)
+            self.assertEqual(ctx.exception.cmd[0], "rclone")
+
+    def test_upload_stage_resumes_uploaded_zst_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _make_region_cfg(root, "ParentReg", [-100.0, 34.0, -98.0, 36.0])
+            cdir = cfg.compiled_dir
+            (cdir / "downscale" / "extra_features" / "mrms_precip").mkdir(parents=True, exist_ok=True)
+            np.ones((4, 2, 4, 4), dtype=np.float16).tofile(cdir / "dynamic_base.dat")
+            np.zeros((4, 2, 4, 4), dtype=np.float16).tofile(
+                cdir / "downscale" / "extra_features" / "mrms_precip" / "mrms_precip_fp16.dat"
+            )
+
+            attempts_run1: list[str] = []
+
+            def fail_second(src_path: Path, remote_zst_path: str, zstd_level: int = 3) -> None:
+                attempts_run1.append(src_path.name)
+                if src_path.name == "dynamic_base.dat":
+                    raise RuntimeError("simulated 429")
+
+            with (
+                patch("thesis_sm.data.stream_pipeline.subprocess.run"),
+                patch("thesis_sm.data.stream_pipeline._stream_upload_zst", side_effect=fail_second),
+                self.assertRaises(RuntimeError),
+            ):
+                sp.stream_process_regions(
+                    primary_cfg=cfg,
+                    stages=["upload"],
+                    upload_dest="gdrive:Thesis_SM_Regions",
+                    compress_upload=True,
+                )
+
+            self.assertEqual(attempts_run1, ["mrms_precip_fp16.dat", "dynamic_base.dat"])
+            state = json.loads((cfg.region_dir / "stream_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                state["uploaded_zst_files"],
+                ["gdrive:Thesis_SM_Regions/ParentReg/Compiled/downscale/extra_features/mrms_precip/mrms_precip_fp16.dat.zst"],
+            )
+
+            attempts_run2: list[str] = []
+
+            def succeed_all(src_path: Path, remote_zst_path: str, zstd_level: int = 3) -> None:
+                attempts_run2.append(src_path.name)
+
+            with (
+                patch("thesis_sm.data.stream_pipeline.subprocess.run"),
+                patch("thesis_sm.data.stream_pipeline._stream_upload_zst", side_effect=succeed_all),
+            ):
+                sp.stream_process_regions(
+                    primary_cfg=cfg,
+                    stages=["upload"],
+                    upload_dest="gdrive:Thesis_SM_Regions",
+                    compress_upload=True,
+                )
+
+            self.assertEqual(attempts_run2, ["dynamic_base.dat"])
+
 
 if __name__ == "__main__":
     unittest.main()

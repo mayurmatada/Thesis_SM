@@ -101,8 +101,9 @@ def _load_stream_state(state_path: Path) -> dict[str, Any]:
         if isinstance(data, dict):
             data.setdefault("regions", {})
             data.setdefault("completed_stages", [])
+            data.setdefault("uploaded_zst_files", [])
             return data
-    return {"regions": {}, "completed_stages": []}
+    return {"regions": {}, "completed_stages": [], "uploaded_zst_files": []}
 
 
 def _stage_already_completed(state: dict[str, Any], stage: str, region_names: Sequence[str]) -> bool:
@@ -160,6 +161,13 @@ def _build_rclone_upload_cmd(
     cmd.extend([
         "--transfers",
         str(int(transfers)),
+        "--drive-chunk-size=128M",
+        "--tpslimit=4",
+        "--tpslimit-burst=4",
+        "--drive-pacer-min-sleep=100ms",
+        "--low-level-retries=20",
+        "--retries=10",
+        "--retries-sleep=15s",
         "--fast-list",
         "--progress",
     ])
@@ -190,25 +198,64 @@ def _is_all_nan_fp16_or_fp32_placeholder(path: Path) -> bool:
         return False
 
 
-def _stream_upload_zst(src_path: Path, remote_zst_path: str, zstd_level: int = 3) -> None:
+def _stream_upload_zst(
+    src_path: Path,
+    remote_zst_path: str,
+    zstd_level: int = 3,
+    *,
+    max_attempts: int = 4,
+    retry_backoff_sec: float = 60.0,
+) -> None:
     """Stream-compress ``src_path`` via zstd directly into ``rclone rcat`` (0 extra disk space)."""
     zstd_cmd = ["zstd", f"-{int(zstd_level)}", "-T0", "-c", str(src_path)]
-    rcat_cmd = ["rclone", "rcat", remote_zst_path, "--stats=30s", "--stats-one-line"]
-    zstd_proc = subprocess.Popen(zstd_cmd, stdout=subprocess.PIPE)
-    try:
-        rcat_proc = subprocess.Popen(rcat_cmd, stdin=zstd_proc.stdout)
-        assert zstd_proc.stdout is not None
-        zstd_proc.stdout.close()
-        rcat_rc = rcat_proc.wait()
-        zstd_rc = zstd_proc.wait()
-    except Exception:
-        zstd_proc.kill()
-        zstd_proc.wait()
-        raise
-    if zstd_rc != 0:
+    rcat_cmd = [
+        "rclone",
+        "rcat",
+        remote_zst_path,
+        "--drive-chunk-size=128M",
+        "--tpslimit=2",
+        "--tpslimit-burst=2",
+        "--drive-pacer-min-sleep=100ms",
+        "--drive-pacer-burst=50",
+        "--low-level-retries=20",
+        "--retries=10",
+        "--retries-sleep=30s",
+        "--stats=30s",
+        "--stats-one-line",
+    ]
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        zstd_proc = subprocess.Popen(zstd_cmd, stdout=subprocess.PIPE)
+        try:
+            rcat_proc = subprocess.Popen(rcat_cmd, stdin=zstd_proc.stdout)
+            assert zstd_proc.stdout is not None
+            zstd_proc.stdout.close()
+            rcat_rc = rcat_proc.wait()
+            if rcat_rc != 0 and zstd_proc.poll() is None:
+                zstd_proc.terminate()
+            zstd_rc = zstd_proc.wait()
+        except Exception:
+            zstd_proc.kill()
+            zstd_proc.wait()
+            raise
+
+        if rcat_rc == 0 and zstd_rc == 0:
+            return
+
+        if rcat_rc != 0:
+            if attempt < attempts:
+                sleep_s = retry_backoff_sec * (2 ** (attempt - 1))
+                retry_msg = (
+                    f"UPLOAD_ZST_RETRY file={src_path.name} attempt={attempt}/{attempts} "
+                    f"sleep_s={sleep_s:.1f}"
+                )
+                print(f"[stream-process] {retry_msg}", flush=True)
+                _log_progress(retry_msg)
+                time.sleep(sleep_s)
+                continue
+            raise subprocess.CalledProcessError(rcat_rc, rcat_cmd)
+
         raise subprocess.CalledProcessError(zstd_rc, zstd_cmd)
-    if rcat_rc != 0:
-        raise subprocess.CalledProcessError(rcat_rc, rcat_cmd)
 
 
 def _cleanup_matching_tifs(scratch_raw_dir: Path, patterns: Sequence[str]) -> int:
@@ -510,6 +557,14 @@ def stream_process_regions(
                                 _log_progress(msg)
                                 continue
                             remote_zst = f"{dest}/{rel}.zst"
+                            if not overwrite and remote_zst in state.get("uploaded_zst_files", []):
+                                skip_msg = (
+                                    f"UPLOAD_ZST_SKIP [{idx}/{len(dat_files)}] region={cfg.region.name} "
+                                    f"file={rel} reason=already_uploaded"
+                                )
+                                print(f"[stream-process] {skip_msg}", flush=True)
+                                _log_progress(skip_msg)
+                                continue
                             raw_gb = dat_p.stat().st_size / 1e9
                             t_up = time.monotonic()
                             start_msg = (
@@ -519,6 +574,10 @@ def stream_process_regions(
                             print(f"[stream-process] {start_msg}", flush=True)
                             _log_progress(start_msg)
                             _stream_upload_zst(dat_p, remote_zst, zstd_level=zstd_level)
+                            uploaded_zst = state.setdefault("uploaded_zst_files", [])
+                            if remote_zst not in uploaded_zst:
+                                uploaded_zst.append(remote_zst)
+                            _atomic_write_json(state_path, state)
                             executed_rclone_cmds.append(["zstd+rcat", str(dat_p), remote_zst])
                             done_msg = (
                                 f"UPLOAD_ZST_DONE [{idx}/{len(dat_files)}] region={cfg.region.name} "
