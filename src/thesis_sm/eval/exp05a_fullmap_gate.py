@@ -562,10 +562,14 @@ def run_fullmap_promotion_gate(
     porosity_viol_rate = float(total_por_viol / max(total_por_count, 1))
 
     # 4. Re-score station-days with exact full-map mu_hat_UNet(pixel)
-    df_hyb = pd.concat([pd.read_parquet(hdir / f"preds_fold_{k}.parquet") for k in range(n_folds)], ignore_index=True)
+    hyb_dfs = [pd.read_parquet(hdir / f"preds_fold_{k}.parquet") for k in range(n_folds)]
+    non_empty_hyb = [d for d in hyb_dfs if not d.empty]
+    df_hyb = pd.concat(non_empty_hyb if non_empty_hyb else hyb_dfs, ignore_index=True)
     mu_exact = np.empty(len(df_hyb), dtype=np.float64)
     for k in range(n_folds):
         mk = (df_hyb["fold"].to_numpy(np.int64) == k)
+        if not np.any(mk):
+            continue
         r_idx = df_hyb.loc[mk, "row"].to_numpy(np.int64)
         c_idx = df_hyb.loc[mk, "col"].to_numpy(np.int64)
         mu_phys_k = mu_unet_maps[k][r_idx, c_idx].astype(np.float64)

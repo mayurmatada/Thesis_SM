@@ -222,7 +222,9 @@ def run_exp05a_anomaly_hybrid(
 
     _log(f"=== EXP-05A Decomposed Anomaly Hybrid (preds_dir={pdir}, downscale_dir={downscale_dir}) ===", mode="w")
 
-    df_champ = pd.concat([pd.read_parquet(pdir / f"preds_fold_{k}.parquet") for k in range(n_folds)], ignore_index=True)
+    fold_dfs = [pd.read_parquet(pdir / f"preds_fold_{k}.parquet") for k in range(n_folds)]
+    non_empty_folds = [d for d in fold_dfs if not d.empty]
+    df_champ = pd.concat(non_empty_folds if non_empty_folds else fold_dfs, ignore_index=True)
     if features_df is not None:
         key_cols = ["time_idx", "network", "station_id"]
         extra_cols = [c for c in features_df.columns if c not in df_champ.columns or c in key_cols]
@@ -275,24 +277,26 @@ def run_exp05a_anomaly_hybrid(
     for k in range(n_folds):
         tr = fold_arr != k
         te = fold_arr == k
+        n_te = int(te.sum())
 
-        if full_map_mu is not None and int(k) in full_map_mu:
-            mu_grid = np.asarray(full_map_mu[int(k)], dtype=np.float64)
-            r_te = df.loc[te, "row"].to_numpy(np.int64)
-            c_te = df.loc[te, "col"].to_numpy(np.int64)
-            mu_raw = mu_grid[r_te, c_te]
-            tr_fallback = float(np.mean(u_pred[tr]))
-            mu_te_pix = np.where(np.isfinite(mu_raw), mu_raw, tr_fallback)
-        elif full_map_preds is not None:
-            tr_days = df.loc[tr, "time_idx"].unique().tolist()
-            clim_df = compute_full_map_train_climatology(full_map_preds, train_time_indices=tr_days)
-            merged_te = df.loc[te, ["row", "col"]].merge(clim_df, on=["row", "col"], how="left")
-            mu_te_pix = merged_te["mu_unet_pixel"].fillna(float(np.mean(u_pred[tr]))).to_numpy(np.float64)
-        else:
-            # Per-pixel temporal mean of the fold-k U-Net's own predictions (uses zero obs labels;
-            # preserves U-Net spatial mean between_std exactly on unseen spatial CV blocks)
-            mu_te_pix = df.loc[te].groupby(["row", "col"])[pred_col].transform("mean").to_numpy(np.float64)
-        mu_unet[te] = mu_te_pix
+        if n_te > 0:
+            if full_map_mu is not None and int(k) in full_map_mu:
+                mu_grid = np.asarray(full_map_mu[int(k)], dtype=np.float64)
+                r_te = df.loc[te, "row"].to_numpy(np.int64)
+                c_te = df.loc[te, "col"].to_numpy(np.int64)
+                mu_raw = mu_grid[r_te, c_te]
+                tr_fallback = float(np.mean(u_pred[tr]))
+                mu_te_pix = np.where(np.isfinite(mu_raw), mu_raw, tr_fallback)
+            elif full_map_preds is not None:
+                tr_days = df.loc[tr, "time_idx"].unique().tolist()
+                clim_df = compute_full_map_train_climatology(full_map_preds, train_time_indices=tr_days)
+                merged_te = df.loc[te, ["row", "col"]].merge(clim_df, on=["row", "col"], how="left")
+                mu_te_pix = merged_te["mu_unet_pixel"].fillna(float(np.mean(u_pred[tr]))).to_numpy(np.float64)
+            else:
+                # Per-pixel temporal mean of the fold-k U-Net's own predictions (uses zero obs labels;
+                # preserves U-Net spatial mean between_std exactly on unseen spatial CV blocks)
+                mu_te_pix = df.loc[te].groupby(["row", "col"])[pred_col].transform("mean").to_numpy(np.float64)
+            mu_unet[te] = mu_te_pix
 
         # Train LightGBM on within-pixel observation anomaly strictly in training folds
         tr_obs_pix = df.loc[tr].groupby(["row", "col"])["obs"].transform("mean").to_numpy(np.float64)
@@ -314,14 +318,15 @@ def run_exp05a_anomaly_hybrid(
         reg.fit(X_mat[tr][fin_tr], y_anom_tr[fin_tr])
         reg.booster_.save_model(str(odir / f"lgbm_fold_{k}.txt"))
         importances += np.asarray(reg.feature_importances_, dtype=np.float64) / float(n_folds)
-        raw_anom_te = reg.predict(X_mat[te]).astype(np.float64)
-        # Center a_lgbm per pixel (zero obs used) so LGBM contributes pure zero-mean temporal anomaly
-        te_pix_keys = df.loc[te, "pix"].to_numpy()
-        a_lgbm[te] = raw_anom_te - pd.Series(raw_anom_te).groupby(te_pix_keys).transform("mean").to_numpy(np.float64)
-        _log(
-            f"[fold {k + 1}/{n_folds}] done | te_rows={int(te.sum())} "
-            f"a_lgbm_std={float(np.std(a_lgbm[te])):.4f}"
-        )
+        if n_te > 0:
+            raw_anom_te = reg.predict(X_mat[te]).astype(np.float64)
+            # Center a_lgbm per pixel (zero obs used) so LGBM contributes pure zero-mean temporal anomaly
+            te_pix_keys = df.loc[te, "pix"].to_numpy()
+            a_lgbm[te] = raw_anom_te - pd.Series(raw_anom_te).groupby(te_pix_keys).transform("mean").to_numpy(np.float64)
+            a_std = float(np.std(a_lgbm[te]))
+        else:
+            a_std = 0.0
+        _log(f"[fold {k + 1}/{n_folds}] done | te_rows={n_te} a_lgbm_std={a_std:.4f}")
 
     a_unet = u_pred - mu_unet
     y_hybrid = np.empty(len(df), dtype=np.float64)
@@ -335,9 +340,13 @@ def run_exp05a_anomaly_hybrid(
             key=lambda w: ubrmse((mu_unet[tr] + (1.0 - w) * a_unet[tr] + w * a_lgbm[tr]) - y_obs[tr]),
         )
         chosen_w[int(k)] = float(best_w)
-        y_hybrid[te] = mu_unet[te] + (1.0 - best_w) * a_unet[te] + best_w * a_lgbm[te]
-        u_f = ubrmse(u_pred[te] - y_obs[te])
-        h_f = ubrmse(y_hybrid[te] - y_obs[te])
+        if int(te.sum()) > 0:
+            y_hybrid[te] = mu_unet[te] + (1.0 - best_w) * a_unet[te] + best_w * a_lgbm[te]
+            u_f = ubrmse(u_pred[te] - y_obs[te])
+            h_f = ubrmse(y_hybrid[te] - y_obs[te])
+        else:
+            u_f = float("nan")
+            h_f = float("nan")
         fold_deltas[int(k)] = {
             "champ_ubrmse": u_f,
             "hybrid_ubrmse": h_f,
