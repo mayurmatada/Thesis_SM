@@ -1472,7 +1472,7 @@ def _evaluate_step4a(
         n_tiles = len(_compute_tile_starts(ctx.h, min(ctx.h, cfg.crop_size), cfg.tile_overlap)) * len(
             _compute_tile_starts(ctx.w, min(ctx.w, cfg.crop_size), cfg.tile_overlap)
         )
-        day_bs = max(1, min(2, hw.eval_batch_size // max(1, n_tiles)))
+        day_bs = max(1, min(8, hw.eval_batch_size // max(1, n_tiles)))
     else:
         day_bs = hw.eval_batch_size
     loader = threaded_batches(
@@ -2202,7 +2202,7 @@ def run_step4a_inference(
         n_tiles = len(_compute_tile_starts(ctx.h, min(ctx.h, eff_crop_size), eff_overlap)) * len(
             _compute_tile_starts(ctx.w, min(ctx.w, eff_crop_size), eff_overlap)
         )
-        batch_size = max(1, min(2, hw.infer_batch_size // max(1, n_tiles)))
+        batch_size = max(1, min(8, hw.infer_batch_size // max(1, n_tiles)))
     else:
         batch_size = hw.infer_batch_size
     nb = device.type == "cuda"
@@ -2612,6 +2612,10 @@ def run_step4a_pipeline(
             tcfg.unc_steps = 2
         if tcfg.mean_draws == 2:
             tcfg.mean_draws = 1
+        if tcfg.n_ensemble == 6:
+            tcfg.n_ensemble = 3
+        if tcfg.rf_infer_steps == 4:
+            tcfg.rf_infer_steps = 3
 
     hw = resolve_step4a_hardware(
         override=tcfg.hardware,
