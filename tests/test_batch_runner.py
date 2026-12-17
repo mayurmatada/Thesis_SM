@@ -221,6 +221,37 @@ class TestBatchRunner(unittest.TestCase):
             run_batch_queue(sp, hardware="cpu", fold_runner=fake_runner, disable_tensorboard=True)
             self.assertIsNone(seen[0][3])
 
+    def test_nan_fold_metrics_do_not_poison_leaderboard(self) -> None:
+        import math
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            lb_path = tdir / "lb.md"
+            sp = tdir / "sweep.yaml"
+            sp.write_text(
+                yaml.safe_dump(
+                    {
+                        "base_config": "configs/exp00_v2_local_unet.yaml",
+                        "leaderboard_path": str(lb_path),
+                        "experiments": [{"id": "e_test", "always_full": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def fake_runner(exp_cfg, fold, mode, smoke_test, resume, overwrite, enable_mlflow):
+                if fold == 4:
+                    fm = {"cal_ubrmse": float("nan"), "cal_bias": float("nan"), "r2_9km": float("nan")}
+                else:
+                    fm = {"cal_ubrmse": 0.06, "cal_bias": 0.01, "r2_9km": 0.80}
+                return {"completed": True, "fold": fold, "final_metrics": fm}
+
+            rows = run_batch_queue(sp, hardware="cpu", enable_mlflow=False, fold_runner=fake_runner)
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(math.isfinite(rows[0]["bias"]))
+            self.assertAlmostEqual(rows[0]["bias"], 0.01, places=6)
+            self.assertAlmostEqual(rows[0]["r2_9km"], 0.80, places=6)
+            self.assertNotIn("nan", lb_path.read_text(encoding="utf-8").lower())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -243,10 +243,15 @@ def run_batch_queue(
             else:
                 decomp = {}
 
+            def _finite_mean(vals: list[float]) -> float:
+                import math
+                fin = [v for v in vals if math.isfinite(v)]
+                return float(sum(fin) / len(fin)) if fin else float("nan")
+
             fm_list = [s.get("final_metrics", {}) for s in fold_summaries.values()]
-            mean_bias = float(sum(float(m.get("cal_bias", m.get("bias", 0.0))) for m in fm_list) / max(1, len(fm_list)))
-            mean_r2_9k = float(sum(float(m.get("r2_9km", 0.0)) for m in fm_list) / max(1, len(fm_list)))
-            mean_ub = float(sum(_extract_fold_ubrmse(s) for s in fold_summaries.values()) / max(1, len(fold_summaries)))
+            mean_bias = _finite_mean([float(m.get("cal_bias", m.get("bias", float("nan")))) for m in fm_list])
+            mean_r2_9k = _finite_mean([float(m.get("r2_9km", float("nan"))) for m in fm_list])
+            mean_ub = _finite_mean([float(_extract_fold_ubrmse(s)) for s in fold_summaries.values()])
 
             row = {
                 "id": exp_cfg.name,

@@ -169,6 +169,14 @@ def compile_static_and_folds(
     block_id = (rows_grid // block_km) * block_stride + (cols_grid // block_km)
     unique_blocks = np.unique(block_id)
 
+    if len(unique_blocks) < n_folds:
+        import warnings
+        warnings.warn(
+            f"Only {len(unique_blocks)} spatial blocks for n_folds={n_folds} (block_size_km={block_km}); "
+            "some folds will have 0 pixels. Consider reducing compile.block_size_km.",
+            UserWarning,
+            stacklevel=2,
+        )
     rng = np.random.default_rng(seed=cfg.compile.fold_seed)
     shuffled_blocks = rng.permutation(unique_blocks)
     block_to_fold = {int(b): int(i % n_folds) for i, b in enumerate(shuffled_blocks)}

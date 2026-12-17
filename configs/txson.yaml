@@ -66,7 +66,7 @@ processing:
   overwrite: false
 
 compile:
-  block_size_km: 40
+  block_size_km: 8
   n_folds: 5
   fold_seed: 42
   chunk_t: 256
