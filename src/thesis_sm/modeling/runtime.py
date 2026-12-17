@@ -750,12 +750,21 @@ class MLflowRunLogger:
         if self.enabled:
             import mlflow
 
+            from mlflow.exceptions import MlflowException
+
             self.tracking_db.parent.mkdir(parents=True, exist_ok=True)
             mlflow.set_tracking_uri(self.tracking_uri)
             mlflow.set_experiment(self.experiment_name)
             self._mlflow = mlflow
             if self.run_id is not None:
-                self._active_run = mlflow.start_run(run_id=self.run_id)
+                try:
+                    self._active_run = mlflow.start_run(run_id=self.run_id)
+                except MlflowException as exc:
+                    print(
+                        f"[MLflowRunLogger] Warning: could not resume run_id={self.run_id} ({exc}); starting a new run.",
+                        flush=True,
+                    )
+                    self._active_run = mlflow.start_run(run_name=self.run_name)
             else:
                 self._active_run = mlflow.start_run(run_name=self.run_name)
             self.run_id = str(self._active_run.info.run_id)
@@ -793,8 +802,18 @@ class MLflowRunLogger:
         flat = _flatten_dict(params)
         cleaned = {k: (str(v)[:500] if v is not None else "None") for k, v in flat.items()}
         items = list(cleaned.items())
+        from mlflow.exceptions import MlflowException
+
         for i in range(0, len(items), 100):
-            self._mlflow.log_params(dict(items[i : i + 100]))
+            batch = dict(items[i : i + 100])
+            try:
+                self._mlflow.log_params(batch)
+            except MlflowException:
+                for k, v in batch.items():
+                    try:
+                        self._mlflow.log_param(k, v)
+                    except MlflowException:
+                        pass
 
     def log_metrics(self, metrics: dict[str, float], step: int | None = None) -> None:
         if not self.enabled or self._mlflow is None:

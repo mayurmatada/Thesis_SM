@@ -591,6 +591,36 @@ class TestModelingConfigRuntimeAndDataset(unittest.TestCase):
         self.assertGreaterEqual(scale_eval_batch_size_for_grid(64, (606, 833)), 2)
         self.assertLessEqual(scale_eval_batch_size_for_grid(96, (606, 833)), 12)
 
+    def test_mlflow_run_logger_missing_run_id_fallback(self) -> None:
+        from thesis_sm.modeling.runtime import MLflowRunLogger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "mlflow.db"
+            # Attempting to resume a non-existent run_id (e.g., checkpoint copied to fresh runtime)
+            # must fall back cleanly to starting a new run instead of raising MlflowException.
+            with MLflowRunLogger(
+                tracking_db=db_path,
+                experiment_name="TestFallbackExp",
+                run_name="test_fallback_run",
+                run_id="00000000000000000000000000000000",
+                enabled=True,
+            ) as mlog:
+                self.assertIsNotNone(mlog.run_id)
+                self.assertNotEqual(mlog.run_id, "00000000000000000000000000000000")
+                mlog.log_params({"hardware": "L4", "batch_size": 28})
+                saved_id = mlog.run_id
+
+            # Resuming an existing run_id with changed hardware params must also not crash.
+            with MLflowRunLogger(
+                tracking_db=db_path,
+                experiment_name="TestFallbackExp",
+                run_name="test_fallback_run",
+                run_id=saved_id,
+                enabled=True,
+            ) as mlog2:
+                self.assertEqual(mlog2.run_id, saved_id)
+                mlog2.log_params({"hardware": "A100", "batch_size": 52, "new_param": 1})
+
 
 if __name__ == "__main__":
     unittest.main()
