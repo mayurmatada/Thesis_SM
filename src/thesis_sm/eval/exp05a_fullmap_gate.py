@@ -349,14 +349,26 @@ def run_fullmap_promotion_gate(
     sampled_set = set(sampled_days.tolist())
     n_samp = len(sampled_days)
 
-    # 1. Load SMAP 9 km reference for sampled days
-    dyn_mm = open_dynamic_base_memmap(cdir, meta, mode="r")
+    # 1. Load SMAP 9 km reference for sampled days (prefer v2_raw_fp16.dat so dynamic_base.dat can be freed on Colab)
+    sources, doy_arr, doy_names, _, _ = _open_memmap_sources(ddir)
     smap_sampled = np.empty((n_samp, h, w), dtype=np.float32)
-    try:
+    v2_src = next((s for s in sources if "sm_surface" in s["channels"]), None)
+    if v2_src is not None:
+        sm_ch_idx = v2_src["channels"].index("sm_surface")
+        sm_off = float(v2_src["offsets"][sm_ch_idx])
+        sm_mm = v2_src["mm"]
         for idx_t, t_val in enumerate(sampled_days.tolist()):
-            smap_sampled[idx_t] = np.where(valid_mask, dyn_mm[t_val, i_sm], np.nan)
-    finally:
-        del dyn_mm
+            sm_raw = np.asarray(sm_mm[t_val, sm_ch_idx], dtype=np.float32)
+            if sm_off != 0.0:
+                sm_raw = sm_raw + sm_off
+            smap_sampled[idx_t] = np.where(valid_mask, sm_raw, np.nan)
+    else:
+        dyn_mm = open_dynamic_base_memmap(cdir, meta, mode="r")
+        try:
+            for idx_t, t_val in enumerate(sampled_days.tolist()):
+                smap_sampled[idx_t] = np.where(valid_mask, dyn_mm[t_val, i_sm], np.nan)
+        finally:
+            del dyn_mm
 
     # 2. Precompute full-map LGBM feature means & causal EWM across all days, predicting on sampled days
     pxanom_cols = [c[:-7] for c in x_cols if c.endswith("_pxanom")]
@@ -372,7 +384,6 @@ def run_fullmap_promotion_gate(
     needed_base.update(pxanom_cols)
     needed_base.update(ewm_targets)
 
-    sources, doy_arr, doy_names, _, _ = _open_memmap_sources(ddir)
     px_sum = {b: np.zeros(n_land, dtype=np.float64) for b in pxanom_cols}
     px_cnt = {b: np.zeros(n_land, dtype=np.int32) for b in pxanom_cols}
 
@@ -599,13 +610,17 @@ def run_fullmap_promotion_gate(
         lchamp = lchamp / "cv5"
     is_default_ok_champ = (region_config is None) and (Path(locked_champ_dir) == DEFAULT_LOCKED_CHAMP_PREDS)
     if (lchamp / "preds_fold_0.parquet").exists():
-        df_ref = pd.concat([pd.read_parquet(lchamp / f"preds_fold_{k}.parquet") for k in range(n_folds)], ignore_index=True)
+        ref_dfs = [pd.read_parquet(lchamp / f"preds_fold_{k}.parquet") for k in range(n_folds)]
+        non_empty_ref = [d for d in ref_dfs if not d.empty]
+        df_ref = pd.concat(non_empty_ref if non_empty_ref else ref_dfs, ignore_index=True)
         champ_fold_map = DEFAULT_CHAMP_FOLD_UBRMSE if is_default_ok_champ else None
     else:
         pdir = Path(rep.get("preds_dir", hdir))
         if not (pdir / "preds_fold_0.parquet").exists() and (pdir / "cv5" / "preds_fold_0.parquet").exists():
             pdir = pdir / "cv5"
-        df_ref = pd.concat([pd.read_parquet(pdir / f"preds_fold_{k}.parquet") for k in range(n_folds)], ignore_index=True)
+        ref_dfs = [pd.read_parquet(pdir / f"preds_fold_{k}.parquet") for k in range(n_folds)]
+        non_empty_ref = [d for d in ref_dfs if not d.empty]
+        df_ref = pd.concat(non_empty_ref if non_empty_ref else ref_dfs, ignore_index=True)
         champ_fold_map = None
 
     if is_default_ok_champ:
