@@ -304,6 +304,22 @@ class TestStep4ALST(unittest.TestCase):
                 "--smoke-test",
                 "--infer-only",
                 "--no-mlflow-ui",
+                "--crop-size",
+                "256",
+                "--tile-overlap",
+                "64",
+                "--crops-per-day",
+                "2",
+                "--val-every-epochs",
+                "2",
+                "--max-val-days",
+                "128",
+                "--n-unc-samples",
+                "3",
+                "--unc-steps",
+                "2",
+                "--mean-draws",
+                "1",
             ]
         )
         self.assertEqual(args.command, "train-step4a")
@@ -313,6 +329,14 @@ class TestStep4ALST(unittest.TestCase):
         self.assertTrue(args.smoke_test)
         self.assertTrue(args.infer_only)
         self.assertTrue(args.no_mlflow_ui)
+        self.assertEqual(args.crop_size, 256)
+        self.assertEqual(args.tile_overlap, 64)
+        self.assertEqual(args.crops_per_day, 2)
+        self.assertEqual(args.val_every_epochs, 2)
+        self.assertEqual(args.max_val_days, 128)
+        self.assertEqual(args.n_unc_samples, 3)
+        self.assertEqual(args.unc_steps, 2)
+        self.assertEqual(args.mean_draws, 1)
 
     def test_gpu_train_val_cond_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -356,6 +380,55 @@ class TestStep4ALST(unittest.TestCase):
         self.assertGreaterEqual(p_fu.micro_batch_size * p_fu.grad_accum_steps, 16)
         self.assertLess(p_fu.eval_batch_size, p_ok.eval_batch_size)
         self.assertLess(p_fu.infer_batch_size, p_ok.infer_batch_size)
+
+    def test_crop_hardware_profile_and_small_grid_bypass(self) -> None:
+        from thesis_sm.modeling.step4a_lst import _is_crop_tiling_active
+
+        self.assertFalse(_is_crop_tiling_active(167, 278, 256))
+        self.assertTrue(_is_crop_tiling_active(606, 833, 256))
+        p_crop = resolve_step4a_hardware(
+            override="colab_l4",
+            device=torch.device("cpu"),
+            grid_shape=(606, 833),
+            crop_size=256,
+        )
+        self.assertFalse(p_crop.use_ckpt)
+        self.assertGreaterEqual(p_crop.micro_batch_size, 10)
+        self.assertLessEqual(p_crop.grad_accum_steps, 2)
+
+    def test_crop_train_and_feathered_tiled_inference(self) -> None:
+        from thesis_sm.modeling.step4a_lst import _run_tiled_fn
+
+        cond = torch.zeros((2, 4, 80, 100), dtype=torch.float32)
+        out = _run_tiled_fn(
+            cond,
+            tile_h=32,
+            tile_w=32,
+            overlap=8,
+            tile_batch_size=5,
+            fn=lambda c: torch.full((c.size(0), 2, c.size(2), c.size(3)), 3.25, dtype=torch.float32),
+        )
+        self.assertLess(float((out - 3.25).abs().max()), 1e-5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = _build_synthetic_compiled_region(tmp_path, region_name="CropTile", t_len=8, h=48, w=64)
+            res = run_step4a_pipeline(
+                cfg,
+                Step4ATrainConfig(
+                    folds=(0,),
+                    epochs=1,
+                    smoke_test=True,
+                    crop_size=32,
+                    tile_overlap=8,
+                    crops_per_day=2,
+                    device="cpu",
+                    enable_mlflow=False,
+                    start_mlflow_ui=False,
+                ),
+            )
+            self.assertTrue(Path(res["lst_recon_path"]).exists())
+            self.assertTrue(Path(res["scalers_4b_path"]).exists())
 
     def test_single_pass_scalers_4b_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

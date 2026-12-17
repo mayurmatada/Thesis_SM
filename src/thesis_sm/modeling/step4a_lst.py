@@ -97,6 +97,14 @@ class Step4AHardwareProfile:
     ram_resident: bool = False
 
 
+def _is_crop_tiling_active(h: int, w: int, crop_size: int) -> bool:
+    """Return True when spatial crop training + feathered tiled inference should activate."""
+    cs = int(crop_size)
+    if cs <= 0:
+        return False
+    return (int(h) * int(w)) > (cs * cs) and (int(h) > cs or int(w) > cs)
+
+
 def resolve_step4a_hardware(
     override: str = "auto",
     batch_size: str | int = "auto",
@@ -104,6 +112,7 @@ def resolve_step4a_hardware(
     device: torch.device | None = None,
     grid_shape: tuple[int, int] | None = None,
     dataset_bytes: int = 0,
+    crop_size: int = 0,
 ) -> Step4AHardwareProfile:
     """Resolve adaptive Step 4A precision, batch size, checkpointing, RAM residency, and thread counts."""
     dev = get_device(device)
@@ -187,7 +196,12 @@ def resolve_step4a_hardware(
     use_ckpt = prof.use_ckpt
 
     if grid_shape is not None:
-        area_ratio = (int(grid_shape[0]) * int(grid_shape[1])) / float(167 * 278)
+        gh, gw = int(grid_shape[0]), int(grid_shape[1])
+        if _is_crop_tiling_active(gh, gw, crop_size):
+            eff_h, eff_w = min(gh, int(crop_size)), min(gw, int(crop_size))
+            area_ratio = (eff_h * eff_w) / float(167 * 278)
+        else:
+            area_ratio = (gh * gw) / float(167 * 278)
         if area_ratio >= 4.0 and prof.name != "cpu":
             use_ckpt = True
         if str(batch_size).strip().lower() == "auto" and area_ratio > 1.25:
@@ -266,6 +280,11 @@ class Step4ATrainConfig:
     n_val_ensemble: int = 3
     vel_loss: str = "mse"
     block_days: int = 16
+    crop_size: int = 256
+    tile_overlap: int = 64
+    crops_per_day: int = 2
+    max_val_days: int | None = None
+    auto_large_grid_tuning: bool = True
     seed: int = 42
     smoke_test: bool = False
     infer_only: bool = False
@@ -736,6 +755,8 @@ class LST3DayDataset(Dataset):
         seed: int = 42,
         raw_infer: bool = False,
         gpu_cond: bool = False,
+        crop_size: int = 0,
+        crops_per_day: int = 1,
     ) -> None:
         self.ctx = ctx
         self.day_indices = np.asarray(day_indices, dtype=np.int32)
@@ -745,6 +766,10 @@ class LST3DayDataset(Dataset):
         self.epoch = 0
         self.raw_infer = bool(raw_infer)
         self.gpu_cond = bool(gpu_cond)
+        self.crop_active = (mode == "train") and bool(gpu_cond) and _is_crop_tiling_active(ctx.h, ctx.w, crop_size)
+        self.crop_h = min(ctx.h, int(crop_size)) if self.crop_active else ctx.h
+        self.crop_w = min(ctx.w, int(crop_size)) if self.crop_active else ctx.w
+        self.crops_per_day = max(1, int(crops_per_day)) if self.crop_active else 1
         self.dyn_mean, self.dyn_std, self.dyn_log1p, self.static_norm = ctx.build_fold_arrays(self.val_fold)
         self.res_mean, self.res_std = ctx.get_residual_stats(self.val_fold)
         self.log_idx = np.flatnonzero(self.dyn_log1p)
@@ -756,7 +781,7 @@ class LST3DayDataset(Dataset):
         self.epoch = int(epoch)
 
     def __len__(self) -> int:
-        return int(len(self.day_indices))
+        return int(len(self.day_indices) * self.crops_per_day)
 
     def _sample_cloud_mask(self, rng: np.random.Generator, is_day: bool) -> np.ndarray:
         ctx = self.ctx
@@ -784,8 +809,51 @@ class LST3DayDataset(Dataset):
         t_win = [max(0, t - 1), t, min(ctx.t_len - 1, t + 1)]
         return np.ascontiguousarray(np.stack([mm[ti, ctx.dyn_idx] for ti in t_win], axis=0))
 
+    def _read_window_raw_crop(self, t: int, r0: int, c0: int, ch: int, cw: int) -> np.ndarray:
+        ctx = self.ctx
+        r1, c1 = r0 + ch, c0 + cw
+        if ctx.dyn_4a_ram is not None:
+            t_win = [max(0, t - 1), t, min(ctx.t_len - 1, t + 1)]
+            return np.ascontiguousarray(ctx.dyn_4a_ram[t_win, :, r0:r1, c0:c1])
+        mm = ctx.dyn_mm_ro
+        if 0 < t < ctx.t_len - 1:
+            return np.ascontiguousarray(mm[t - 1 : t + 2, ctx.dyn_idx, r0:r1, c0:c1])
+        t_win = [max(0, t - 1), t, min(ctx.t_len - 1, t + 1)]
+        return np.ascontiguousarray(np.stack([mm[ti, ctx.dyn_idx, r0:r1, c0:c1] for ti in t_win], axis=0))
+
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, ...]:
         ctx = self.ctx
+        if self.crop_active and self.gpu_cond:
+            day_pos = int(idx) // self.crops_per_day
+            crop_k = int(idx) % self.crops_per_day
+            t = int(self.day_indices[day_pos])
+            rng = np.random.default_rng([self.seed, self.val_fold, self.epoch, t, crop_k])
+            m_d = self._sample_cloud_mask(rng, is_day=True)
+            m_n = self._sample_cloud_mask(rng, is_day=False)
+            max_r0 = max(0, ctx.h - self.crop_h)
+            max_c0 = max(0, ctx.w - self.crop_w)
+            best_r0, best_c0, best_score = 0, 0, -1
+            valid_cloud_land = (m_d | m_n) & self.fold_land_mask
+            for _ in range(4):
+                r0 = int(rng.integers(0, max_r0 + 1)) if max_r0 > 0 else 0
+                c0 = int(rng.integers(0, max_c0 + 1)) if max_c0 > 0 else 0
+                score = int(valid_cloud_land[r0 : r0 + self.crop_h, c0 : c0 + self.crop_w].sum())
+                if score > best_score:
+                    best_r0, best_c0, best_score = r0, c0, score
+                if score >= 64:
+                    break
+            r0, c0 = best_r0, best_c0
+            win_native = self._read_window_raw_crop(t, r0, c0, self.crop_h, self.crop_w)
+            cloud_crop = np.stack(
+                [m_d[r0 : r0 + self.crop_h, c0 : c0 + self.crop_w], m_n[r0 : r0 + self.crop_h, c0 : c0 + self.crop_w]],
+                axis=0,
+            )
+            return (
+                torch.from_numpy(win_native),
+                torch.from_numpy(np.ascontiguousarray(cloud_crop)),
+                torch.tensor([r0, c0], dtype=torch.int64),
+            )
+
         t = int(self.day_indices[idx])
         win_native = self._read_window_raw(t)
 
@@ -1026,17 +1094,30 @@ def build_train_val_batch_gpu(
     fa: dict[str, Any],
     fold_land_gpu: torch.Tensor,
     channels_last: bool = False,
+    crop_coords: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """GPU twin of `LST3DayDataset`'s train/val conditioning + target + eval_mask."""
     win_f = win_raw.float()
     b = win_f.size(0)
-    land_gpu = fa["land"]
+    if crop_coords is None:
+        land_b = fa["land"][None]  # (1, H, W)
+        fold_land_b = fold_land_gpu[None]  # (1, H, W)
+        static_b = fa["static"].expand(b, -1, -1, -1)
+    else:
+        ch, cw = int(win_f.shape[-2]), int(win_f.shape[-1])
+        coords_list = crop_coords.tolist()
+        land_b = torch.stack([fa["land"][r0 : r0 + ch, c0 : c0 + cw] for r0, c0 in coords_list], dim=0)
+        fold_land_b = torch.stack([fold_land_gpu[r0 : r0 + ch, c0 : c0 + cw] for r0, c0 in coords_list], dim=0)
+        static_b = torch.stack(
+            [fa["static"][0, :, r0 : r0 + ch, c0 : c0 + cw] for r0, c0 in coords_list], dim=0
+        )
+
     skt_c = win_f[:, 1, ctx.c_skt_pos : ctx.c_skt_pos + 1]
     lst_c = torch.stack([win_f[:, 1, ctx.c_day_pos], win_f[:, 1, ctx.c_night_pos]], dim=1)
-    valid = torch.isfinite(lst_c) & torch.isfinite(skt_c) & land_gpu[None, None]
+    valid = torch.isfinite(lst_c) & torch.isfinite(skt_c) & land_b[:, None]
     res = torch.where(valid, (lst_c - skt_c - fa["rm"]) / fa["rs"], torch.zeros_like(lst_c))
 
-    eval_mask = (valid & cloud_mask & fold_land_gpu[None, None]).float()
+    eval_mask = (valid & cloud_mask & fold_land_b[:, None]).float()
     cond_valid = valid & (~cloud_mask)
     obs_res = torch.where(cond_valid, res, torch.zeros_like(res))
     sm_res = _smooth_res_gpu(res, cond_valid, fa["gk_x"], fa["gk_y"], fa["gk_rad"])
@@ -1046,7 +1127,7 @@ def build_train_val_batch_gpu(
         skt_w = win_f[:, w_i, ctx.c_skt_pos]
         for pos, ch_i in ((ctx.c_day_pos, 0), (ctx.c_night_pos, 1)):
             lst_w = win_f[:, w_i, pos]
-            vw = torch.isfinite(lst_w) & torch.isfinite(skt_w) & land_gpu[None]
+            vw = torch.isfinite(lst_w) & torch.isfinite(skt_w) & land_b
             nb_list.append(
                 torch.where(vw, (lst_w - skt_w - fa["rm"][:, ch_i]) / fa["rs"][:, ch_i], torch.zeros_like(lst_w))
             )
@@ -1054,13 +1135,13 @@ def build_train_val_batch_gpu(
 
     x = torch.where(fa["log"], torch.log1p(win_f.clamp(min=0.0)), win_f)
     x = (x - fa["mean"]) / fa["std"]
-    x = torch.where(torch.isfinite(x) & land_gpu[None, None, None], x, torch.zeros_like(x))
+    x = torch.where(torch.isfinite(x) & land_b[:, None, None], x, torch.zeros_like(x))
     x[:, 1, ctx.c_day_pos] = torch.where(cond_valid[:, 0], x[:, 1, ctx.c_day_pos], torch.zeros_like(x[:, 1, ctx.c_day_pos]))
     x[:, 1, ctx.c_night_pos] = torch.where(cond_valid[:, 1], x[:, 1, ctx.c_night_pos], torch.zeros_like(x[:, 1, ctx.c_night_pos]))
-    x[:, 1, ctx.c_mask_pos] = (~(cond_valid[:, 0] & cond_valid[:, 1]) & land_gpu[None]).float()
+    x[:, 1, ctx.c_mask_pos] = (~(cond_valid[:, 0] & cond_valid[:, 1]) & land_b).float()
 
     cond = torch.cat(
-        [x.flatten(1, 2), fa["static"].expand(b, -1, -1, -1), cond_valid.float(), obs_res, sm_res, nb_res],
+        [x.flatten(1, 2), static_b, cond_valid.float(), obs_res, sm_res, nb_res],
         dim=1,
     )
     if channels_last and cond.device.type == "cuda":
@@ -1159,6 +1240,73 @@ def posterior_mean_estimate(
     return mean_x1 * rs + rm
 
 
+def _compute_tile_starts(length: int, tile_size: int, overlap: int) -> list[int]:
+    """Return sorted 1D tile start indices covering `[0, length)` with `tile_size` and `overlap`."""
+    if length <= tile_size:
+        return [0]
+    stride = max(1, int(tile_size) - int(overlap))
+    starts = list(range(0, length - tile_size, stride))
+    last = length - tile_size
+    if not starts or starts[-1] != last:
+        starts.append(last)
+    return starts
+
+
+def _make_feather_window(th: int, tw: int, device: torch.device) -> torch.Tensor:
+    """2D separable Hann/raised-cosine feathering window `(1, 1, th, tw)` clamped >= 1e-3."""
+    def _w1d(n: int) -> torch.Tensor:
+        if n <= 1:
+            return torch.ones((n,), device=device, dtype=torch.float32)
+        idx = torch.arange(n, device=device, dtype=torch.float32) + 0.5
+        w = 0.5 - 0.5 * torch.cos(2.0 * math.pi * idx / float(n))
+        return w.clamp_min(1e-3)
+
+    return (_w1d(th)[:, None] * _w1d(tw)[None, :]).view(1, 1, th, tw)
+
+
+@torch.inference_mode()
+def _run_tiled_fn(
+    cond_full: torch.Tensor,
+    tile_h: int,
+    tile_w: int,
+    overlap: int,
+    tile_batch_size: int,
+    fn: Any,
+) -> torch.Tensor:
+    """Run `fn(cond_tiles) -> (N, 2, tile_h, tile_w)` over overlapping tiles with feathered blending."""
+    b, _, h, w = cond_full.shape
+    th = min(h, int(tile_h))
+    tw = min(w, int(tile_w))
+    r_starts = _compute_tile_starts(h, th, overlap)
+    c_starts = _compute_tile_starts(w, tw, overlap)
+    coords = [(r0, c0) for r0 in r_starts for c0 in c_starts]
+
+    dev = cond_full.device
+    mem_fmt = torch.channels_last if dev.type == "cuda" else torch.contiguous_format
+    win = _make_feather_window(th, tw, dev)
+
+    tiles: list[torch.Tensor] = []
+    tile_meta: list[tuple[int, int, int]] = []
+    for bi in range(b):
+        for r0, c0 in coords:
+            tiles.append(cond_full[bi, :, r0 : r0 + th, c0 : c0 + tw])
+            tile_meta.append((bi, r0, c0))
+
+    pred_sum = torch.zeros((b, 2, h, w), device=dev, dtype=torch.float32)
+    w_sum = torch.zeros((b, 1, h, w), device=dev, dtype=torch.float32)
+    step = max(1, int(tile_batch_size))
+    for i0 in range(0, len(tiles), step):
+        chunk = torch.stack(tiles[i0 : i0 + step], dim=0)
+        if mem_fmt == torch.channels_last:
+            chunk = chunk.contiguous(memory_format=torch.channels_last)
+        out_chunk = fn(chunk).float()
+        for k, (bi, r0, c0) in enumerate(tile_meta[i0 : i0 + step]):
+            pred_sum[bi, :, r0 : r0 + th, c0 : c0 + tw] += out_chunk[k] * win[0]
+            w_sum[bi, :, r0 : r0 + th, c0 : c0 + tw] += win[0]
+
+    return pred_sum / w_sum.clamp_min(1e-6)
+
+
 @torch.inference_mode()
 def _evaluate_step4a(
     model: nn.Module,
@@ -1193,10 +1341,19 @@ def _evaluate_step4a(
     use_gpu_cond = bool(val_ds.gpu_cond)
     use_cl = device.type == "cuda"
     nb = device.type == "cuda"
+    ctx = val_ds.ctx
+    tiled = _is_crop_tiling_active(ctx.h, ctx.w, cfg.crop_size)
+    if tiled:
+        n_tiles = len(_compute_tile_starts(ctx.h, min(ctx.h, cfg.crop_size), cfg.tile_overlap)) * len(
+            _compute_tile_starts(ctx.w, min(ctx.w, cfg.crop_size), cfg.tile_overlap)
+        )
+        day_bs = max(1, min(2, hw.eval_batch_size // max(1, n_tiles)))
+    else:
+        day_bs = hw.eval_batch_size
     loader = threaded_batches(
         val_ds,
         np.arange(len(val_ds)),
-        batch_size=hw.eval_batch_size,
+        batch_size=day_bs,
         workers=hw.loader_threads,
         prefetch=hw.loader_prefetch,
         pin_memory=nb,
@@ -1218,25 +1375,25 @@ def _evaluate_step4a(
             target_g = target.to(device, non_blocking=nb)
             eval_mask_g = eval_mask.to(device, non_blocking=nb)
 
-        if mode == "ensemble":
-            draws = [
-                sample_rectified_flow(
-                    model,
-                    cond_g,
-                    rm_t,
-                    rs_t,
-                    steps=cfg.rf_infer_steps,
-                    generator=gen,
-                    use_amp=hw.use_amp,
-                    amp_dtype=hw.amp_dtype,
-                )
-                for _ in range(max(1, cfg.n_val_ensemble))
-            ]
-            pred_phys = torch.stack(draws, dim=0).mean(dim=0)
-        else:
-            pred_phys = posterior_mean_estimate(
+        def _predict_chunk(cond_in: torch.Tensor) -> torch.Tensor:
+            if mode == "ensemble":
+                draws = [
+                    sample_rectified_flow(
+                        model,
+                        cond_in,
+                        rm_t,
+                        rs_t,
+                        steps=cfg.rf_infer_steps,
+                        generator=gen,
+                        use_amp=hw.use_amp,
+                        amp_dtype=hw.amp_dtype,
+                    )
+                    for _ in range(max(1, cfg.n_val_ensemble))
+                ]
+                return torch.stack(draws, dim=0).mean(dim=0)
+            return posterior_mean_estimate(
                 model,
-                cond_g,
+                cond_in,
                 rm_t,
                 rs_t,
                 n_draws=cfg.mean_draws,
@@ -1244,6 +1401,18 @@ def _evaluate_step4a(
                 use_amp=hw.use_amp,
                 amp_dtype=hw.amp_dtype,
             )
+
+        if tiled:
+            pred_phys = _run_tiled_fn(
+                cond_g,
+                tile_h=min(ctx.h, cfg.crop_size),
+                tile_w=min(ctx.w, cfg.crop_size),
+                overlap=cfg.tile_overlap,
+                tile_batch_size=hw.eval_batch_size,
+                fn=_predict_chunk,
+            )
+        else:
+            pred_phys = _predict_chunk(cond_g)
 
         targ_phys = target_g.float() * rs_t + rm_t
         m = (eval_mask_g > 0.5) & torch.isfinite(pred_phys) & torch.isfinite(targ_phys)
@@ -1288,7 +1457,7 @@ def _evaluate_step4a(
 # ---------------------------------------------------------------------------
 
 def _build_recipe(ctx: Step4AContext, cfg: Step4ATrainConfig) -> dict[str, Any]:
-    return {
+    recipe: dict[str, Any] = {
         "version": 5,
         "time_scale": TIME_EMB_SCALE,
         "vel_loss": cfg.vel_loss,
@@ -1299,6 +1468,10 @@ def _build_recipe(ctx: Step4AContext, cfg: Step4ATrainConfig) -> dict[str, Any]:
         "tau_low": [float(cfg.tau_low_frac), float(cfg.tau_low_max)],
         "lam_mean": float(cfg.lambda_mean),
     }
+    if _is_crop_tiling_active(ctx.h, ctx.w, cfg.crop_size):
+        recipe["crop_size"] = int(cfg.crop_size)
+        recipe["tile_overlap"] = int(cfg.tile_overlap)
+    return recipe
 
 
 def _masked_elementwise_loss(
@@ -1332,11 +1505,25 @@ def train_step4a_fold(
     recipe = _build_recipe(ctx, cfg)
 
     tr_days, val_days, val_sub = ctx.make_day_split(val_fold, block_days=cfg.block_days, seed=cfg.seed)
+    crop_active = _is_crop_tiling_active(ctx.h, ctx.w, cfg.crop_size)
     if cfg.smoke_test:
         tr_days = tr_days[: max(2, min(len(tr_days), hw.micro_batch_size * 2))]
         val_sub = val_sub[: max(1, min(len(val_sub), hw.eval_batch_size))]
+    elif cfg.max_val_days is not None and int(cfg.max_val_days) > 0 and len(val_sub) > int(cfg.max_val_days):
+        idx_v = np.linspace(0, len(val_sub) - 1, int(cfg.max_val_days), dtype=int)
+        val_sub = val_sub[idx_v]
 
-    train_ds = LST3DayDataset(ctx, tr_days, val_fold=val_fold, mode="train", seed=cfg.seed, gpu_cond=True)
+    eff_crops_per_day = 1 if cfg.smoke_test else int(cfg.crops_per_day)
+    train_ds = LST3DayDataset(
+        ctx,
+        tr_days,
+        val_fold=val_fold,
+        mode="train",
+        seed=cfg.seed,
+        gpu_cond=True,
+        crop_size=cfg.crop_size,
+        crops_per_day=eff_crops_per_day,
+    )
     val_ds = LST3DayDataset(ctx, val_sub, val_fold=val_fold, mode="val", seed=cfg.seed + 999, gpu_cond=True)
     fa = make_fold_gpu(ctx, val_fold, device)
     tr_fold_land_gpu = torch.from_numpy(train_ds.fold_land_mask).to(device)
@@ -1525,7 +1712,12 @@ def train_step4a_fold(
                     leave=False,
                 )
 
-                for step_i, (win_raw, cloud_mask) in enumerate(bar, start=1):
+                for step_i, batch in enumerate(bar, start=1):
+                    if len(batch) == 3:
+                        win_raw, cloud_mask, crop_coords = batch
+                    else:
+                        win_raw, cloud_mask = batch
+                        crop_coords = None
                     # 1-epoch linear warmup
                     if epoch == 0:
                         warm_lr = cfg.lr * min(1.0, float(step_i) / max(1.0, float(n_micro_batches)))
@@ -1539,6 +1731,7 @@ def train_step4a_fold(
                         fa,
                         tr_fold_land_gpu,
                         channels_last=use_cl,
+                        crop_coords=crop_coords,
                     )
 
                     bsz = x1.size(0)
@@ -1842,7 +2035,11 @@ def run_step4a_inference(
     n_samples = 2 if cfg.smoke_test else (cfg.n_ensemble if mode == "ensemble" else cfg.n_unc_samples)
     n_steps = 2 if cfg.smoke_test else (cfg.rf_infer_steps if mode == "ensemble" else cfg.unc_steps)
     n_mean_draws = 1 if cfg.smoke_test else cfg.mean_draws
-    tag = f"v5|{mode}|{n_samples}x{n_steps}|" + ";".join(ckpt_ids)
+    eff_crop_size = int(ck_recipe.get("crop_size", cfg.crop_size))
+    eff_overlap = int(ck_recipe.get("tile_overlap", cfg.tile_overlap))
+    tiled = _is_crop_tiling_active(ctx.h, ctx.w, eff_crop_size)
+    tile_tag = f"|crop{eff_crop_size}_ov{eff_overlap}" if tiled else ""
+    tag = f"v5|{mode}|{n_samples}x{n_steps}{tile_tag}|" + ";".join(ckpt_ids)
 
     check_days = sorted({0, ctx.t_len // 2, max(0, ctx.t_len - 1)})
     cond_err = check_gpu_cond(ctx, models[0][0], check_days, device)
@@ -1867,7 +2064,13 @@ def run_step4a_inference(
             print("[Step4A Infer] Model/settings changed -> restarting from day 0.", flush=True)
 
     inf_ds = LST3DayDataset(ctx, np.arange(start_day, ctx.t_len), val_fold=models[0][0], mode="infer", raw_infer=True)
-    batch_size = hw.infer_batch_size
+    if tiled:
+        n_tiles = len(_compute_tile_starts(ctx.h, min(ctx.h, eff_crop_size), eff_overlap)) * len(
+            _compute_tile_starts(ctx.w, min(ctx.w, eff_crop_size), eff_overlap)
+        )
+        batch_size = max(1, min(2, hw.infer_batch_size // max(1, n_tiles)))
+    else:
+        batch_size = hw.infer_batch_size
     nb = device.type == "cuda"
     inf_loader = threaded_batches(
         inf_ds,
@@ -1910,43 +2113,76 @@ def run_step4a_inference(
                     cond_cache[fk] = c.contiguous(memory_format=mem_fmt) if mem_fmt == torch.channels_last else c
                 return cond_cache[fk]
 
-            samples_t = torch.stack(
-                [
-                    sample_rectified_flow(
-                        models[s_idx % len(models)][1],
-                        _cond_for(models[s_idx % len(models)][0]),
-                        fold_gpu[models[s_idx % len(models)][0]]["rm"],
-                        fold_gpu[models[s_idx % len(models)][0]]["rs"],
-                        steps=n_steps,
-                        generator=gen,
-                        use_amp=hw.use_amp,
-                        amp_dtype=hw.amp_dtype,
+            def _sample_one(s_idx: int) -> torch.Tensor:
+                fk, m = models[s_idx % len(models)]
+                cond_f = _cond_for(fk)
+                if tiled:
+                    return _run_tiled_fn(
+                        cond_f,
+                        tile_h=min(ctx.h, eff_crop_size),
+                        tile_w=min(ctx.w, eff_crop_size),
+                        overlap=eff_overlap,
+                        tile_batch_size=hw.infer_batch_size,
+                        fn=lambda c: sample_rectified_flow(
+                            m,
+                            c,
+                            fold_gpu[fk]["rm"],
+                            fold_gpu[fk]["rs"],
+                            steps=n_steps,
+                            generator=gen,
+                            use_amp=hw.use_amp,
+                            amp_dtype=hw.amp_dtype,
+                        ),
                     )
-                    for s_idx in range(n_samples)
-                ],
-                dim=0,
-            )
+                return sample_rectified_flow(
+                    m,
+                    cond_f,
+                    fold_gpu[fk]["rm"],
+                    fold_gpu[fk]["rs"],
+                    steps=n_steps,
+                    generator=gen,
+                    use_amp=hw.use_amp,
+                    amp_dtype=hw.amp_dtype,
+                )
+
+            samples_t = torch.stack([_sample_one(s_idx) for s_idx in range(n_samples)], dim=0)
             std_res = samples_t.std(dim=0, unbiased=True) if n_samples > 1 else torch.zeros_like(samples_t[0])
 
             if mode == "ensemble":
                 mean_res = samples_t.mean(dim=0)
             else:
-                mean_res = torch.stack(
-                    [
-                        posterior_mean_estimate(
-                            m,
-                            _cond_for(fk),
-                            fold_gpu[fk]["rm"],
-                            fold_gpu[fk]["rs"],
-                            n_draws=n_mean_draws,
-                            generator=gen,
-                            use_amp=hw.use_amp,
-                            amp_dtype=hw.amp_dtype,
+                def _post_mean(fk: int, m: nn.Module) -> torch.Tensor:
+                    cond_f = _cond_for(fk)
+                    if tiled:
+                        return _run_tiled_fn(
+                            cond_f,
+                            tile_h=min(ctx.h, eff_crop_size),
+                            tile_w=min(ctx.w, eff_crop_size),
+                            overlap=eff_overlap,
+                            tile_batch_size=hw.infer_batch_size,
+                            fn=lambda c: posterior_mean_estimate(
+                                m,
+                                c,
+                                fold_gpu[fk]["rm"],
+                                fold_gpu[fk]["rs"],
+                                n_draws=n_mean_draws,
+                                generator=gen,
+                                use_amp=hw.use_amp,
+                                amp_dtype=hw.amp_dtype,
+                            ),
                         )
-                        for fk, m in models
-                    ],
-                    dim=0,
-                ).mean(dim=0)
+                    return posterior_mean_estimate(
+                        m,
+                        cond_f,
+                        fold_gpu[fk]["rm"],
+                        fold_gpu[fk]["rs"],
+                        n_draws=n_mean_draws,
+                        generator=gen,
+                        use_amp=hw.use_amp,
+                        amp_dtype=hw.amp_dtype,
+                    )
+
+                mean_res = torch.stack([_post_mean(fk, m) for fk, m in models], dim=0).mean(dim=0)
 
             day_obs, night_obs, skt = obs_gpu[:, 0], obs_gpu[:, 1], obs_gpu[:, 2]
             skt_fin = torch.isfinite(skt)
@@ -2230,6 +2466,19 @@ def run_step4a_pipeline(
     dyn_dtype_hdr = resolve_memmap_dtype(meta_hdr, "dynamic_dtype", "float32")
     subcube_bytes = n_days_hdr * n_4a_dyn * grid_shape[0] * grid_shape[1] * np.dtype(dyn_dtype_hdr).itemsize
 
+    crop_active = _is_crop_tiling_active(grid_shape[0], grid_shape[1], tcfg.crop_size)
+    if crop_active and tcfg.auto_large_grid_tuning:
+        if tcfg.val_every_epochs == 1:
+            tcfg.val_every_epochs = 2
+        if tcfg.max_val_days is None:
+            tcfg.max_val_days = 256
+        if tcfg.n_unc_samples == 4:
+            tcfg.n_unc_samples = 3
+        if tcfg.unc_steps == 3:
+            tcfg.unc_steps = 2
+        if tcfg.mean_draws == 2:
+            tcfg.mean_draws = 1
+
     hw = resolve_step4a_hardware(
         override=tcfg.hardware,
         batch_size=tcfg.batch_size,
@@ -2237,13 +2486,21 @@ def run_step4a_pipeline(
         device=device,
         grid_shape=grid_shape,
         dataset_bytes=subcube_bytes,
+        crop_size=tcfg.crop_size,
     )
+
+    tile_info = ""
+    if crop_active:
+        n_tiles = len(_compute_tile_starts(grid_shape[0], min(grid_shape[0], tcfg.crop_size), tcfg.tile_overlap)) * len(
+            _compute_tile_starts(grid_shape[1], min(grid_shape[1], tcfg.crop_size), tcfg.tile_overlap)
+        )
+        tile_info = f" | crop={tcfg.crop_size}x{tcfg.crop_size} (overlap={tcfg.tile_overlap}, {n_tiles} tiles/day)"
 
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
     print(
         f"=== Step 4A LST Reconstruction ({region_cfg.region.name}) ===\n"
         f"  Device         : {device} ({gpu_name}) | profile={hw.name} | AMP={hw.use_amp} ({hw.amp_dtype})\n"
-        f"  Grid / Runtime : grid={grid_shape} | bs={hw.micro_batch_size}x{hw.grad_accum_steps} "
+        f"  Grid / Runtime : grid={grid_shape}{tile_info} | bs={hw.micro_batch_size}x{hw.grad_accum_steps} "
         f"eval_bs={hw.eval_batch_size} infer_bs={hw.infer_batch_size} | ckpt={hw.use_ckpt} "
         f"ram_resident={hw.ram_resident} save_every={hw.save_last_every_epochs}ep\n"
         f"  Compiled Dir   : {region_cfg.compiled_dir}\n"

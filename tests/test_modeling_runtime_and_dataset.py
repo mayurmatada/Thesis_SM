@@ -583,6 +583,14 @@ class TestModelingConfigRuntimeAndDataset(unittest.TestCase):
         a4 = parser.parse_args(["eval-4b", "--run-dir", "Outputs/Step4B/exp00", "--config", "configs/exp00_unet.yaml"])
         self.assertEqual(a4.command, "eval-4b")
 
+    def test_scale_eval_batch_size_for_grid(self) -> None:
+        from thesis_sm.modeling.train_v2 import scale_eval_batch_size_for_grid
+
+        self.assertEqual(scale_eval_batch_size_for_grid(64, (167, 278)), 64)
+        self.assertLessEqual(scale_eval_batch_size_for_grid(64, (606, 833)), 8)
+        self.assertGreaterEqual(scale_eval_batch_size_for_grid(64, (606, 833)), 2)
+        self.assertLessEqual(scale_eval_batch_size_for_grid(96, (606, 833)), 12)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -68,6 +68,17 @@ from thesis_sm.models import build_model
 from thesis_sm.models.local_unet import MultiGroupSensorAdapter, SensorPhysicsAdapter
 
 
+def scale_eval_batch_size_for_grid(eval_batch_size: int, grid_shape: tuple[int, int] | None) -> int:
+    """Scale full-grid eval batch size down by spatial area ratio on grids larger than Oklahoma (167x278)."""
+    bs = max(1, int(eval_batch_size))
+    if grid_shape is None:
+        return bs
+    area_ratio = (int(grid_shape[0]) * int(grid_shape[1])) / float(167 * 278)
+    if area_ratio <= 1.25:
+        return bs
+    return max(2, int(bs / area_ratio))
+
+
 def compute_error_decomposition(
     df_preds: pd.DataFrame,
     ref_df: pd.DataFrame | None = None,
@@ -913,6 +924,16 @@ def train_v2_fold(
         hw_name = "custom"
 
     eff_bs = eff_micro_bs * eff_accum
+    grid_shape: tuple[int, int] | None = None
+    meta_path = Path(exp_cfg.data.compiled_dir) / "metadata.json"
+    if meta_path.exists():
+        try:
+            gs = json.loads(meta_path.read_text(encoding="utf-8")).get("grid_shape")
+            if isinstance(gs, (list, tuple)) and len(gs) == 2:
+                grid_shape = (int(gs[0]), int(gs[1]))
+        except Exception:
+            grid_shape = None
+    eff_eval_bs = scale_eval_batch_size_for_grid(eff_eval_bs, grid_shape)
     effective_lr = float(v2.lr) if v2.keep_effective_batch_size else scale_lr_for_batch(v2.lr, eff_bs, ref_batch_size=16)
     effective_ema_decay = (
         float(v2.ema_decay)

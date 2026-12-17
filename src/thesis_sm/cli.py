@@ -637,6 +637,9 @@ def _cmd_train_step4a(args: argparse.Namespace) -> None:
         batch_size=args.batch_size,
         hardware=args.hardware,
         base_ch=int(args.base_ch),
+        crop_size=int(args.crop_size),
+        tile_overlap=int(args.tile_overlap),
+        crops_per_day=int(args.crops_per_day),
         smoke_test=bool(args.smoke_test),
         infer_only=bool(args.infer_only),
         run_inference=not bool(args.no_infer),
@@ -648,6 +651,17 @@ def _cmd_train_step4a(args: argparse.Namespace) -> None:
         output_dir=args.output_dir,
         device=args.device,
     )
+    if args.val_every_epochs is not None:
+        train_cfg.val_every_epochs = int(args.val_every_epochs)
+        train_cfg.auto_large_grid_tuning = False
+    if args.max_val_days is not None:
+        train_cfg.max_val_days = int(args.max_val_days)
+    if args.n_unc_samples is not None:
+        train_cfg.n_unc_samples = int(args.n_unc_samples)
+    if args.unc_steps is not None:
+        train_cfg.unc_steps = int(args.unc_steps)
+    if args.mean_draws is not None:
+        train_cfg.mean_draws = int(args.mean_draws)
     res = run_step4a_pipeline(region_cfg, train_cfg)
     print(
         f"Step 4A complete ({res['region']}, grid={res['grid_shape']}, profile={res['hardware_profile']}) -> "
@@ -872,6 +886,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Force-disable torch.compile",
     )
+    p_s4a.add_argument("--crop-size", type=int, default=256, help="Spatial crop/tile size for large grids (0 disables)")
+    p_s4a.add_argument("--tile-overlap", type=int, default=64, help="Sliding-window overlap for tiled inference")
+    p_s4a.add_argument("--crops-per-day", type=int, default=2, help="Random spatial crops per training day when cropped")
+    p_s4a.add_argument("--val-every-epochs", type=int, default=None, help="Override validation frequency (epochs)")
+    p_s4a.add_argument("--max-val-days", type=int, default=None, help="Cap validation days per epoch (0 = all)")
+    p_s4a.add_argument("--n-unc-samples", type=int, default=None, help="Override inference uncertainty sample count")
+    p_s4a.add_argument("--unc-steps", type=int, default=None, help="Override inference ODE steps")
+    p_s4a.add_argument("--mean-draws", type=int, default=None, help="Override posterior mean draw count")
     p_s4a.set_defaults(func=_cmd_train_step4a)
 
     p_run = sub.add_parser("run-local", help="Run full local pipeline: satellite -> ISMN -> ground -> compile -> verify")
