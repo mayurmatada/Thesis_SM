@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import threading
 import time
 from typing import Any, Iterator, Sequence
 
@@ -208,13 +207,15 @@ def _stream_upload_zst(
     *,
     max_attempts: int = 4,
     retry_backoff_sec: float = 60.0,
-    progress_interval_sec: float = 15.0,
 ) -> None:
-    """Stream-compress ``src_path`` via zstd directly into ``rclone rcat`` (0 extra disk space)."""
-    zstd_cmd = ["zstd", f"-{int(zstd_level)}", "-T0", "-c"]
-    rcat_cmd = [
+    """Compress ``src_path`` to a temp ``.zst`` file and upload via resumable ``rclone copyto``."""
+    raw_bytes = src_path.stat().st_size
+    tmp_zst = src_path.with_name(f".{src_path.name}.zst.tmp")
+    zstd_cmd = ["zstd", f"-{int(zstd_level)}", "-T0", "-f", str(src_path), "-o", str(tmp_zst)]
+    copyto_cmd = [
         "rclone",
-        "rcat",
+        "copyto",
+        str(tmp_zst),
         remote_zst_path,
         "--drive-chunk-size=128M",
         "--tpslimit=2",
@@ -228,96 +229,40 @@ def _stream_upload_zst(
         "--stats-one-line",
         "--stats-log-level=NOTICE",
     ]
-    total_bytes = src_path.stat().st_size
     attempts = max(1, int(max_attempts))
-    for attempt in range(1, attempts + 1):
-        zstd_proc = subprocess.Popen(zstd_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        rcat_proc = None
-        stop_event = threading.Event()
+    try:
+        comp_start = f"UPLOAD_ZST_COMPRESS_START file={src_path.name} raw_gb={raw_bytes / 1e9:.2f} -> {tmp_zst.name}"
+        print(f"[stream-process] {comp_start}", flush=True)
+        _log_progress(comp_start)
+        t_comp = time.monotonic()
+        subprocess.run(zstd_cmd, check=True)
+        zst_bytes = tmp_zst.stat().st_size if tmp_zst.exists() else 0
+        comp_done = (
+            f"UPLOAD_ZST_COMPRESS_DONE file={src_path.name} raw_gb={raw_bytes / 1e9:.2f} "
+            f"zst_gb={zst_bytes / 1e9:.2f} ratio={raw_bytes / max(zst_bytes, 1):.2f}x "
+            f"elapsed_s={time.monotonic() - t_comp:.1f}"
+        )
+        print(f"[stream-process] {comp_done}", flush=True)
+        _log_progress(comp_done)
 
-        def _feed_zstd() -> None:
-            bytes_fed = 0
-            t_start = time.monotonic()
-            last_log = t_start
-            chunk_size = 4 * 1024 * 1024
+        for attempt in range(1, attempts + 1):
             try:
-                assert zstd_proc.stdin is not None
-                with src_path.open("rb") as f:
-                    while not stop_event.is_set():
-                        chunk = f.read(chunk_size)
-                        if not chunk:
-                            break
-                        try:
-                            zstd_proc.stdin.write(chunk)
-                        except (BrokenPipeError, OSError):
-                            break
-                        bytes_fed += len(chunk)
-                        now = time.monotonic()
-                        if progress_interval_sec >= 0 and (now - last_log) >= progress_interval_sec and bytes_fed > 0:
-                            last_log = now
-                            pct = (100.0 * bytes_fed / total_bytes) if total_bytes > 0 else 100.0
-                            elapsed = max(now - t_start, 1e-6)
-                            rate_mbs = (bytes_fed / 1e6) / elapsed
-                            eta_s = ((total_bytes - bytes_fed) / (bytes_fed / elapsed)) if total_bytes > bytes_fed else 0.0
-                            prog_msg = (
-                                f"UPLOAD_ZST_PROGRESS file={src_path.name} pct={pct:.1f}% "
-                                f"raw={bytes_fed / 1e9:.2f}/{total_bytes / 1e9:.2f}GB "
-                                f"rate={rate_mbs:.1f}MB/s elapsed={elapsed:.0f}s eta={eta_s:.0f}s"
-                            )
-                            print(f"[stream-process] {prog_msg}", flush=True)
-                            _log_progress(prog_msg)
-            finally:
-                try:
-                    if zstd_proc.stdin is not None:
-                        zstd_proc.stdin.close()
-                except OSError:
-                    pass
-                if bytes_fed == total_bytes and total_bytes >= 100_000_000 and not stop_event.is_set():
-                    eof_msg = (
-                        f"UPLOAD_ZST_READ_EOF file={src_path.name} "
-                        f"raw={total_bytes / 1e9:.2f}GB flushing_rclone=true"
+                subprocess.run(copyto_cmd, check=True)
+                return
+            except subprocess.CalledProcessError:
+                if attempt < attempts:
+                    sleep_s = retry_backoff_sec * (2 ** (attempt - 1))
+                    retry_msg = (
+                        f"UPLOAD_ZST_RETRY file={src_path.name} attempt={attempt}/{attempts} "
+                        f"sleep_s={sleep_s:.1f}"
                     )
-                    print(f"[stream-process] {eof_msg}", flush=True)
-                    _log_progress(eof_msg)
-
-        feeder = threading.Thread(target=_feed_zstd, daemon=True)
-        try:
-            rcat_proc = subprocess.Popen(rcat_cmd, stdin=zstd_proc.stdout)
-            assert zstd_proc.stdout is not None
-            zstd_proc.stdout.close()
-            feeder.start()
-            rcat_rc = rcat_proc.wait()
-            stop_event.set()
-            if rcat_rc != 0 and zstd_proc.poll() is None:
-                zstd_proc.terminate()
-            feeder.join(timeout=10.0)
-            zstd_rc = zstd_proc.wait()
-        except BaseException:
-            stop_event.set()
-            if rcat_proc is not None and rcat_proc.poll() is None:
-                rcat_proc.kill()
-                rcat_proc.wait()
-            zstd_proc.kill()
-            zstd_proc.wait()
-            raise
-
-        if rcat_rc == 0 and zstd_rc == 0:
-            return
-
-        if rcat_rc != 0:
-            if attempt < attempts:
-                sleep_s = retry_backoff_sec * (2 ** (attempt - 1))
-                retry_msg = (
-                    f"UPLOAD_ZST_RETRY file={src_path.name} attempt={attempt}/{attempts} "
-                    f"sleep_s={sleep_s:.1f}"
-                )
-                print(f"[stream-process] {retry_msg}", flush=True)
-                _log_progress(retry_msg)
-                time.sleep(sleep_s)
-                continue
-            raise subprocess.CalledProcessError(rcat_rc, rcat_cmd)
-
-        raise subprocess.CalledProcessError(zstd_rc, zstd_cmd)
+                    print(f"[stream-process] {retry_msg}", flush=True)
+                    _log_progress(retry_msg)
+                    time.sleep(sleep_s)
+                    continue
+                raise
+    finally:
+        tmp_zst.unlink(missing_ok=True)
 
 
 def _cleanup_matching_tifs(scratch_raw_dir: Path, patterns: Sequence[str]) -> int:
@@ -647,7 +592,7 @@ def stream_process_regions(
                             if remote_zst not in uploaded_zst:
                                 uploaded_zst.append(remote_zst)
                             _atomic_write_json(state_path, state)
-                            executed_rclone_cmds.append(["zstd+rcat", str(dat_p), remote_zst])
+                            executed_rclone_cmds.append(["zstd+copyto", str(dat_p), remote_zst])
                             done_msg = (
                                 f"UPLOAD_ZST_DONE [{idx}/{len(dat_files)}] region={cfg.region.name} "
                                 f"file={rel} elapsed_s={time.monotonic() - t_up:.1f}"

@@ -332,65 +332,69 @@ class TestStreamPipeline(unittest.TestCase):
                 ],
             )
 
-    def test_stream_upload_zst_retries_and_reports_rcat_error(self) -> None:
+    def test_stream_upload_zst_compresses_once_and_retries_copyto(self) -> None:
+        import io
         import subprocess
-        from unittest.mock import MagicMock
 
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "dynamic_base.dat"
-            src.write_bytes(b"abc")
+            src.write_bytes(b"abc" * 100)
+            tmp_zst = src.with_name(".dynamic_base.dat.zst.tmp")
 
             recorded_cmds: list[list[str]] = []
-            rcat_rcs = [1, 0]
+            copyto_failures = [1]  # fail first copyto attempt, succeed second
+            logged: list[str] = []
 
-            def fake_popen(cmd: list[str], **kwargs):
+            def fake_run(cmd: list[str], check: bool = True):
                 recorded_cmds.append(cmd)
-                proc = MagicMock()
                 if cmd[0] == "zstd":
-                    proc.stdout = MagicMock()
-                    # Simulate zstd dying with SIGPIPE (-13) when rcat fails on attempt 1
-                    proc.poll.return_value = None
-                    proc.wait.return_value = -13 if len(rcat_rcs) == 2 else 0
-                else:
-                    rc = rcat_rcs.pop(0)
-                    proc.wait.return_value = rc
-                return proc
+                    tmp_zst.write_bytes(b"zst-bytes")
+                    return None
+                if copyto_failures:
+                    copyto_failures.pop(0)
+                    raise subprocess.CalledProcessError(1, cmd)
+                return None
 
             with (
-                patch("thesis_sm.data.stream_pipeline.subprocess.Popen", side_effect=fake_popen),
+                patch("thesis_sm.data.stream_pipeline.subprocess.run", side_effect=fake_run),
                 patch("thesis_sm.data.stream_pipeline.time.sleep") as mock_sleep,
+                patch("thesis_sm.data.stream_pipeline._log_progress", side_effect=logged.append),
+                patch("sys.stdout", new_callable=io.StringIO),
             ):
                 sp._stream_upload_zst(src, "gdrive:Dest/dynamic_base.dat.zst", max_attempts=3, retry_backoff_sec=5.0)
 
             mock_sleep.assert_called_once_with(5.0)
-            rcat_cmds = [c for c in recorded_cmds if c[0] == "rclone"]
             zstd_cmds = [c for c in recorded_cmds if c[0] == "zstd"]
-            self.assertEqual(len(rcat_cmds), 2)
-            self.assertIn("--drive-chunk-size=128M", rcat_cmds[0])
-            self.assertIn("--tpslimit=2", rcat_cmds[0])
-            self.assertIn("--low-level-retries=20", rcat_cmds[0])
-            self.assertIn("--stats=15s", rcat_cmds[0])
-            self.assertIn("--stats-log-level=NOTICE", rcat_cmds[0])
-            self.assertEqual(zstd_cmds[0], ["zstd", "-3", "-T0", "-c"])
+            copyto_cmds = [c for c in recorded_cmds if c[0] == "rclone"]
+            self.assertEqual(len(zstd_cmds), 1)
+            self.assertEqual(zstd_cmds[0], ["zstd", "-3", "-T0", "-f", str(src), "-o", str(tmp_zst)])
+            self.assertEqual(len(copyto_cmds), 2)
+            self.assertEqual(copyto_cmds[0][:4], ["rclone", "copyto", str(tmp_zst), "gdrive:Dest/dynamic_base.dat.zst"])
+            self.assertIn("--drive-chunk-size=128M", copyto_cmds[0])
+            self.assertIn("--tpslimit=2", copyto_cmds[0])
+            self.assertIn("--low-level-retries=20", copyto_cmds[0])
+            self.assertIn("--stats=15s", copyto_cmds[0])
+            self.assertIn("--stats-log-level=NOTICE", copyto_cmds[0])
+            self.assertTrue(any("UPLOAD_ZST_COMPRESS_START" in m for m in logged))
+            self.assertTrue(any("UPLOAD_ZST_COMPRESS_DONE" in m for m in logged))
+            self.assertFalse(tmp_zst.exists())
 
-            # Exhausted retries must raise CalledProcessError for rclone rcat, not zstd SIGPIPE
-            def fake_popen_fail(cmd: list[str], **kwargs):
-                proc = MagicMock()
+            # Exhausted retries must raise CalledProcessError for rclone copyto and still clean up tmp_zst
+            def fake_run_fail(cmd: list[str], check: bool = True):
                 if cmd[0] == "zstd":
-                    proc.stdout = MagicMock()
-                    proc.poll.return_value = None
-                    proc.wait.return_value = -13
-                else:
-                    proc.wait.return_value = 1
-                return proc
+                    tmp_zst.write_bytes(b"zst-bytes")
+                    return None
+                raise subprocess.CalledProcessError(1, cmd)
 
             with (
-                patch("thesis_sm.data.stream_pipeline.subprocess.Popen", side_effect=fake_popen_fail),
+                patch("thesis_sm.data.stream_pipeline.subprocess.run", side_effect=fake_run_fail),
                 patch("thesis_sm.data.stream_pipeline.time.sleep"),
+                patch("sys.stdout", new_callable=io.StringIO),
                 self.assertRaises(subprocess.CalledProcessError) as ctx,
             ):
                 sp._stream_upload_zst(src, "gdrive:Dest/dynamic_base.dat.zst", max_attempts=2, retry_backoff_sec=1.0)
-            self.assertEqual(ctx.exception.cmd[0], "rclone")
+            self.assertEqual(ctx.exception.cmd[:2], ["rclone", "copyto"])
+            self.assertFalse(tmp_zst.exists())
 
     def test_upload_stage_resumes_uploaded_zst_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -446,52 +450,6 @@ class TestStreamPipeline(unittest.TestCase):
                 )
 
             self.assertEqual(attempts_run2, ["dynamic_base.dat"])
-
-    def test_stream_upload_zst_emits_progress_and_feeds_all_bytes(self) -> None:
-        import io
-        from unittest.mock import MagicMock
-
-        with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "dynamic_base.dat"
-            payload = b"x" * (1024 * 64)
-            src.write_bytes(payload)
-
-            fed_chunks: list[bytes] = []
-            eof_event = __import__("threading").Event()
-
-            class _FakeStdin:
-                def write(self, data: bytes) -> int:
-                    fed_chunks.append(data)
-                    return len(data)
-
-                def close(self) -> None:
-                    eof_event.set()
-
-            def fake_popen(cmd: list[str], **kwargs):
-                proc = MagicMock()
-                if cmd[0] == "zstd":
-                    proc.stdin = _FakeStdin()
-                    proc.stdout = MagicMock()
-                    proc.poll.return_value = 0
-                    proc.wait.return_value = 0
-                else:
-                    proc.wait.side_effect = lambda: (eof_event.wait(timeout=2.0), 0)[1]
-                return proc
-
-            logged: list[str] = []
-            with (
-                patch("thesis_sm.data.stream_pipeline.subprocess.Popen", side_effect=fake_popen),
-                patch("thesis_sm.data.stream_pipeline._log_progress", side_effect=logged.append),
-                patch("sys.stdout", new_callable=io.StringIO),
-            ):
-                sp._stream_upload_zst(
-                    src,
-                    "gdrive:Dest/dynamic_base.dat.zst",
-                    progress_interval_sec=0.0,
-                )
-
-            self.assertEqual(b"".join(fed_chunks), payload)
-            self.assertTrue(any("UPLOAD_ZST_PROGRESS" in m and "pct=" in m and "raw=" in m and "rate=" in m and "eta=" in m for m in logged))
 
 
 if __name__ == "__main__":
