@@ -373,9 +373,8 @@ class TestStreamPipeline(unittest.TestCase):
             self.assertEqual(len(copyto_cmds), 2)
             self.assertEqual(copyto_cmds[0][:4], ["rclone", "copyto", str(tmp_zst), "gdrive:Dest/dynamic_base.dat.zst"])
             self.assertIn("--drive-chunk-size=256M", copyto_cmds[0])
-            self.assertIn("--bwlimit=15M", copyto_cmds[0])
-            self.assertIn("--tpslimit=2", copyto_cmds[0])
-            self.assertIn("--low-level-retries=20", copyto_cmds[0])
+            self.assertIn("--tpslimit=4", copyto_cmds[0])
+            self.assertIn("--low-level-retries=10", copyto_cmds[0])
             self.assertIn("--stats=15s", copyto_cmds[0])
             self.assertIn("--stats-log-level=NOTICE", copyto_cmds[0])
             self.assertTrue(any("UPLOAD_ZST_COMPRESS_START" in m for m in logged))
@@ -454,7 +453,7 @@ class TestStreamPipeline(unittest.TestCase):
 
             self.assertEqual(attempts_run2, ["dynamic_base.dat"])
 
-    def test_stream_upload_zst_splits_into_parts_on_repeated_failure(self) -> None:
+    def test_stream_upload_zst_splits_directly_into_parts_and_retries_part(self) -> None:
         import io
         import subprocess
 
@@ -465,6 +464,7 @@ class TestStreamPipeline(unittest.TestCase):
             payload = b"ABCDEFGH"  # 8 bytes -> split_part_bytes=3 -> 3 parts (3, 3, 2)
 
             uploaded_parts: list[tuple[str, bytes]] = []
+            fail_once = [True]
 
             def fake_run(cmd: list[str], check: bool = True):
                 if cmd[0] == "zstd":
@@ -472,23 +472,26 @@ class TestStreamPipeline(unittest.TestCase):
                     return None
                 local_f = Path(cmd[2])
                 remote_f = cmd[3]
-                if local_f == tmp_zst:
+                if remote_f.endswith(".part001") and fail_once[0]:
+                    fail_once[0] = False
                     raise subprocess.CalledProcessError(1, cmd)
                 uploaded_parts.append((remote_f, local_f.read_bytes()))
                 return None
 
             with (
                 patch("thesis_sm.data.stream_pipeline.subprocess.run", side_effect=fake_run),
-                patch("thesis_sm.data.stream_pipeline.time.sleep"),
+                patch("thesis_sm.data.stream_pipeline.time.sleep") as mock_sleep,
                 patch("sys.stdout", new_callable=io.StringIO),
             ):
                 sp._stream_upload_zst(
                     src,
                     "gdrive:Dest/s1_sar.dat.zst",
-                    max_attempts=1,
+                    max_attempts=3,
+                    retry_backoff_sec=2.0,
                     split_part_bytes=3,
                 )
 
+            mock_sleep.assert_called_once_with(2.0)
             self.assertEqual(
                 uploaded_parts,
                 [

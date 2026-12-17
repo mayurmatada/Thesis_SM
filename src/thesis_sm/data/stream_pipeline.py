@@ -210,10 +210,10 @@ def _stream_upload_zst(
     remote_zst_path: str,
     zstd_level: int = 3,
     *,
-    max_attempts: int = 2,
-    retry_backoff_sec: float = 60.0,
-    bwlimit: str | None = "15M",
-    split_part_bytes: int = 2 * 1024 * 1024 * 1024,
+    max_attempts: int = 6,
+    retry_backoff_sec: float = 15.0,
+    bwlimit: str | None = None,
+    split_part_bytes: int = 1024 * 1024 * 1024,
 ) -> None:
     """Compress ``src_path`` to a temp ``.zst`` file and upload via resumable ``rclone copyto``."""
     raw_bytes = src_path.stat().st_size
@@ -227,13 +227,13 @@ def _stream_upload_zst(
             str(local_file),
             remote_dest,
             "--drive-chunk-size=256M",
-            "--tpslimit=2",
-            "--tpslimit-burst=2",
-            "--drive-pacer-min-sleep=200ms",
+            "--tpslimit=4",
+            "--tpslimit-burst=4",
+            "--drive-pacer-min-sleep=100ms",
             "--drive-pacer-burst=50",
-            "--low-level-retries=20",
-            "--retries=10",
-            "--retries-sleep=30s",
+            "--low-level-retries=10",
+            "--retries=3",
+            "--retries-sleep=10s",
             "--stats=15s",
             "--stats-one-line",
             "--stats-log-level=NOTICE",
@@ -260,31 +260,14 @@ def _stream_upload_zst(
         print(f"[stream-process] {comp_done}", flush=True)
         _log_progress(comp_done)
 
-        last_err: subprocess.CalledProcessError | None = None
-        for attempt in range(1, attempts + 1):
-            try:
-                subprocess.run(copyto_cmd, check=True)
-                return
-            except subprocess.CalledProcessError as exc:
-                last_err = exc
-                if attempt < attempts:
-                    sleep_s = retry_backoff_sec * (2 ** (attempt - 1))
-                    retry_msg = (
-                        f"UPLOAD_ZST_RETRY file={src_path.name} attempt={attempt}/{attempts} "
-                        f"sleep_s={sleep_s:.1f}"
-                    )
-                    print(f"[stream-process] {retry_msg}", flush=True)
-                    _log_progress(retry_msg)
-                    time.sleep(sleep_s)
-
         if split_part_bytes > 0 and zst_bytes > split_part_bytes:
+            n_parts = (zst_bytes + split_part_bytes - 1) // split_part_bytes
             split_msg = (
-                f"UPLOAD_ZST_SPLIT_FALLBACK file={src_path.name} "
-                f"zst_gb={zst_bytes / 1e9:.2f} part_gb={split_part_bytes / 1e9:.2f}"
+                f"UPLOAD_ZST_SPLIT_START file={src_path.name} "
+                f"zst_gb={zst_bytes / 1e9:.2f} parts={n_parts} part_gb={split_part_bytes / 1e9:.2f}"
             )
             print(f"[stream-process] {split_msg}", flush=True)
             _log_progress(split_msg)
-            n_parts = (zst_bytes + split_part_bytes - 1) // split_part_bytes
             with tmp_zst.open("rb") as f_in:
                 for part_idx in range(n_parts):
                     part_path = src_path.with_name(f".{src_path.name}.zst.part{part_idx:03d}")
@@ -297,22 +280,57 @@ def _stream_upload_zst(
                                 break
                             f_out.write(buf)
                             remaining -= len(buf)
+                    part_size = part_path.stat().st_size
                     part_remote = f"{remote_zst_path}.part{part_idx:03d}"
+                    p_start = (
+                        f"UPLOAD_ZST_PART_START [{part_idx + 1}/{n_parts}] file={src_path.name} "
+                        f"part=part{part_idx:03d} gb={part_size / 1e9:.2f}"
+                    )
+                    print(f"[stream-process] {p_start}", flush=True)
+                    _log_progress(p_start)
+                    t_part = time.monotonic()
                     part_cmd = _make_copyto_cmd(part_path, part_remote)
-                    for p_attempt in range(1, 4):
+                    for p_attempt in range(1, attempts + 1):
                         try:
                             subprocess.run(part_cmd, check=True)
                             break
                         except subprocess.CalledProcessError:
-                            if p_attempt < 3:
-                                time.sleep(30.0)
+                            if p_attempt < attempts:
+                                sleep_s = min(120.0, retry_backoff_sec * (2 ** (p_attempt - 1)))
+                                p_retry = (
+                                    f"UPLOAD_ZST_PART_RETRY [{part_idx + 1}/{n_parts}] file={src_path.name} "
+                                    f"attempt={p_attempt}/{attempts} sleep_s={sleep_s:.1f}"
+                                )
+                                print(f"[stream-process] {p_retry}", flush=True)
+                                _log_progress(p_retry)
+                                time.sleep(sleep_s)
                                 continue
                             raise
+                    p_done = (
+                        f"UPLOAD_ZST_PART_DONE [{part_idx + 1}/{n_parts}] file={src_path.name} "
+                        f"part=part{part_idx:03d} elapsed_s={time.monotonic() - t_part:.1f}"
+                    )
+                    print(f"[stream-process] {p_done}", flush=True)
+                    _log_progress(p_done)
                     part_path.unlink(missing_ok=True)
             return
 
-        if last_err is not None:
-            raise last_err
+        for attempt in range(1, attempts + 1):
+            try:
+                subprocess.run(copyto_cmd, check=True)
+                return
+            except subprocess.CalledProcessError:
+                if attempt < attempts:
+                    sleep_s = min(120.0, retry_backoff_sec * (2 ** (attempt - 1)))
+                    retry_msg = (
+                        f"UPLOAD_ZST_RETRY file={src_path.name} attempt={attempt}/{attempts} "
+                        f"sleep_s={sleep_s:.1f}"
+                    )
+                    print(f"[stream-process] {retry_msg}", flush=True)
+                    _log_progress(retry_msg)
+                    time.sleep(sleep_s)
+                    continue
+                raise
     finally:
         tmp_zst.unlink(missing_ok=True)
         for p in created_parts:
