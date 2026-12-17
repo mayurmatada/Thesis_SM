@@ -155,12 +155,17 @@ def _build_rclone_upload_cmd(
         dest,
         "--exclude",
         "downscale/proxies/**",
+        "--exclude",
+        "*.zst.tmp",
+        "--exclude",
+        "*.zst.part*",
     ]
     if exclude_dat:
         cmd.extend(["--exclude", "*.dat"])
     cmd.extend([
         "--transfers",
         str(int(transfers)),
+        "--bwlimit=15M",
         "--drive-chunk-size=128M",
         "--tpslimit=4",
         "--tpslimit-burst=4",
@@ -205,34 +210,41 @@ def _stream_upload_zst(
     remote_zst_path: str,
     zstd_level: int = 3,
     *,
-    max_attempts: int = 4,
+    max_attempts: int = 2,
     retry_backoff_sec: float = 60.0,
     bwlimit: str | None = "15M",
+    split_part_bytes: int = 2 * 1024 * 1024 * 1024,
 ) -> None:
     """Compress ``src_path`` to a temp ``.zst`` file and upload via resumable ``rclone copyto``."""
     raw_bytes = src_path.stat().st_size
     tmp_zst = src_path.with_name(f".{src_path.name}.zst.tmp")
     zstd_cmd = ["zstd", f"-{int(zstd_level)}", "-T0", "-f", str(src_path), "-o", str(tmp_zst)]
-    copyto_cmd = [
-        "rclone",
-        "copyto",
-        str(tmp_zst),
-        remote_zst_path,
-        "--drive-chunk-size=256M",
-        "--tpslimit=2",
-        "--tpslimit-burst=2",
-        "--drive-pacer-min-sleep=200ms",
-        "--drive-pacer-burst=50",
-        "--low-level-retries=20",
-        "--retries=10",
-        "--retries-sleep=30s",
-        "--stats=15s",
-        "--stats-one-line",
-        "--stats-log-level=NOTICE",
-    ]
-    if bwlimit:
-        copyto_cmd.append(f"--bwlimit={bwlimit}")
+
+    def _make_copyto_cmd(local_file: Path, remote_dest: str) -> list[str]:
+        cmd = [
+            "rclone",
+            "copyto",
+            str(local_file),
+            remote_dest,
+            "--drive-chunk-size=256M",
+            "--tpslimit=2",
+            "--tpslimit-burst=2",
+            "--drive-pacer-min-sleep=200ms",
+            "--drive-pacer-burst=50",
+            "--low-level-retries=20",
+            "--retries=10",
+            "--retries-sleep=30s",
+            "--stats=15s",
+            "--stats-one-line",
+            "--stats-log-level=NOTICE",
+        ]
+        if bwlimit:
+            cmd.append(f"--bwlimit={bwlimit}")
+        return cmd
+
+    copyto_cmd = _make_copyto_cmd(tmp_zst, remote_zst_path)
     attempts = max(1, int(max_attempts))
+    created_parts: list[Path] = []
     try:
         comp_start = f"UPLOAD_ZST_COMPRESS_START file={src_path.name} raw_gb={raw_bytes / 1e9:.2f} -> {tmp_zst.name}"
         print(f"[stream-process] {comp_start}", flush=True)
@@ -248,11 +260,13 @@ def _stream_upload_zst(
         print(f"[stream-process] {comp_done}", flush=True)
         _log_progress(comp_done)
 
+        last_err: subprocess.CalledProcessError | None = None
         for attempt in range(1, attempts + 1):
             try:
                 subprocess.run(copyto_cmd, check=True)
                 return
-            except subprocess.CalledProcessError:
+            except subprocess.CalledProcessError as exc:
+                last_err = exc
                 if attempt < attempts:
                     sleep_s = retry_backoff_sec * (2 ** (attempt - 1))
                     retry_msg = (
@@ -262,10 +276,47 @@ def _stream_upload_zst(
                     print(f"[stream-process] {retry_msg}", flush=True)
                     _log_progress(retry_msg)
                     time.sleep(sleep_s)
-                    continue
-                raise
+
+        if split_part_bytes > 0 and zst_bytes > split_part_bytes:
+            split_msg = (
+                f"UPLOAD_ZST_SPLIT_FALLBACK file={src_path.name} "
+                f"zst_gb={zst_bytes / 1e9:.2f} part_gb={split_part_bytes / 1e9:.2f}"
+            )
+            print(f"[stream-process] {split_msg}", flush=True)
+            _log_progress(split_msg)
+            n_parts = (zst_bytes + split_part_bytes - 1) // split_part_bytes
+            with tmp_zst.open("rb") as f_in:
+                for part_idx in range(n_parts):
+                    part_path = src_path.with_name(f".{src_path.name}.zst.part{part_idx:03d}")
+                    created_parts.append(part_path)
+                    remaining = split_part_bytes
+                    with part_path.open("wb") as f_out:
+                        while remaining > 0:
+                            buf = f_in.read(min(8 * 1024 * 1024, remaining))
+                            if not buf:
+                                break
+                            f_out.write(buf)
+                            remaining -= len(buf)
+                    part_remote = f"{remote_zst_path}.part{part_idx:03d}"
+                    part_cmd = _make_copyto_cmd(part_path, part_remote)
+                    for p_attempt in range(1, 4):
+                        try:
+                            subprocess.run(part_cmd, check=True)
+                            break
+                        except subprocess.CalledProcessError:
+                            if p_attempt < 3:
+                                time.sleep(30.0)
+                                continue
+                            raise
+                    part_path.unlink(missing_ok=True)
+            return
+
+        if last_err is not None:
+            raise last_err
     finally:
         tmp_zst.unlink(missing_ok=True)
+        for p in created_parts:
+            p.unlink(missing_ok=True)
 
 
 def _cleanup_matching_tifs(scratch_raw_dir: Path, patterns: Sequence[str]) -> int:
@@ -546,6 +597,11 @@ def stream_process_regions(
                 if not upload_dest:
                     raise ValueError("upload_dest is required for the 'upload' stage.")
                 for cfg in all_cfgs:
+                    if cfg.compiled_dir.exists():
+                        for stale_pat in ("*.zst.tmp", "*.zst.part*"):
+                            for stale_p in cfg.compiled_dir.rglob(stale_pat):
+                                if stale_p.is_file():
+                                    stale_p.unlink(missing_ok=True)
                     dest = f"{upload_dest.rstrip('/')}/{cfg.region.name}/Compiled"
                     n_bytes = _dir_size_bytes(cfg.compiled_dir)
                     cmd = _build_rclone_upload_cmd(

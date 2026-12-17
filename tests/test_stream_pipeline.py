@@ -324,6 +324,8 @@ class TestStreamPipeline(unittest.TestCase):
             rclone_cmd = mock_run.call_args[0][0]
             self.assertIn("--exclude", rclone_cmd)
             self.assertIn("*.dat", rclone_cmd)
+            self.assertIn("*.zst.tmp", rclone_cmd)
+            self.assertIn("--bwlimit=15M", rclone_cmd)
             self.assertEqual(
                 uploaded_zst,
                 [
@@ -451,6 +453,52 @@ class TestStreamPipeline(unittest.TestCase):
                 )
 
             self.assertEqual(attempts_run2, ["dynamic_base.dat"])
+
+    def test_stream_upload_zst_splits_into_parts_on_repeated_failure(self) -> None:
+        import io
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "s1_sar.dat"
+            src.write_bytes(b"0123456789")
+            tmp_zst = src.with_name(".s1_sar.dat.zst.tmp")
+            payload = b"ABCDEFGH"  # 8 bytes -> split_part_bytes=3 -> 3 parts (3, 3, 2)
+
+            uploaded_parts: list[tuple[str, bytes]] = []
+
+            def fake_run(cmd: list[str], check: bool = True):
+                if cmd[0] == "zstd":
+                    tmp_zst.write_bytes(payload)
+                    return None
+                local_f = Path(cmd[2])
+                remote_f = cmd[3]
+                if local_f == tmp_zst:
+                    raise subprocess.CalledProcessError(1, cmd)
+                uploaded_parts.append((remote_f, local_f.read_bytes()))
+                return None
+
+            with (
+                patch("thesis_sm.data.stream_pipeline.subprocess.run", side_effect=fake_run),
+                patch("thesis_sm.data.stream_pipeline.time.sleep"),
+                patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                sp._stream_upload_zst(
+                    src,
+                    "gdrive:Dest/s1_sar.dat.zst",
+                    max_attempts=1,
+                    split_part_bytes=3,
+                )
+
+            self.assertEqual(
+                uploaded_parts,
+                [
+                    ("gdrive:Dest/s1_sar.dat.zst.part000", b"ABC"),
+                    ("gdrive:Dest/s1_sar.dat.zst.part001", b"DEF"),
+                    ("gdrive:Dest/s1_sar.dat.zst.part002", b"GH"),
+                ],
+            )
+            self.assertFalse(tmp_zst.exists())
+            self.assertEqual(list(Path(tmp).glob("*.part*")), [])
 
 
 if __name__ == "__main__":
