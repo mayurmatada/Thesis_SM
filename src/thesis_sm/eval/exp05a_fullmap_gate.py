@@ -175,8 +175,13 @@ class TorchLGBMPredictor:
         right_child = torch.zeros((self.n_trees, self.max_nodes), dtype=torch.int32)
         leaf_value = torch.zeros((self.n_trees, self.max_nodes), dtype=torch.float32)
 
+        f32_max = float(np.finfo(np.float32).max)
         for ti, (nodes, _) in enumerate(flat):
             for ni, (fi, thr, fl, lc, rc, lv) in enumerate(nodes):
+                if thr > f32_max:
+                    thr = float("inf")
+                elif thr < -f32_max:
+                    thr = float("-inf")
                 feat_idx[ti, ni] = fi
                 threshold[ti, ni] = thr
                 flags_t[ti, ni] = fl

@@ -172,6 +172,16 @@ class TestExp05aHybrid(unittest.TestCase):
             y_got = pred.predict_tensor(torch.from_numpy(X_te).to(dev)).cpu().numpy()
             np.testing.assert_allclose(y_got, y_ref, rtol=1e-5, atol=1e-5)
 
+        # Verify extreme float64 thresholds (> float32 max, e.g. 1e308) do not overflow
+        reg_ext = lgb.LGBMRegressor(n_estimators=5, num_leaves=7, min_child_samples=2, random_state=0, verbose=-1)
+        X_ext = X_tr.copy()
+        X_ext[:10, 0] = 1e35
+        reg_ext.fit(X_ext, y_tr)
+        pred_ext = TorchLGBMPredictor(reg_ext.booster_, device=devices[-1])
+        pred_ext.threshold[0, 0] = float("inf")
+        out_ext = pred_ext.predict_tensor(torch.from_numpy(X_te).to(devices[-1]))
+        self.assertTrue(torch.all(torch.isfinite(out_ext)))
+
     def test_gpu_lgbm_feature_and_predict_matches_cpu(self) -> None:
         import torch
         if not torch.cuda.is_available():
