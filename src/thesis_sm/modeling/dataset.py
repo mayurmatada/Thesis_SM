@@ -2615,34 +2615,39 @@ class PixelZGPUInputPreprocessor:
             )
             self.extra_mean = torch.tensor(ds.extra_means, dtype=torch.float32, device=self.device).view(1, -1, 1, 1, 1)
             self.extra_inv_std = torch.tensor(ds.extra_inv_stds, dtype=torch.float32, device=self.device).view(1, -1, 1, 1, 1)
-            if reuse is not None and getattr(reuse, "n_extra", 0) == self.n_extra:
-                self.has_extra_pz = reuse.has_extra_pz
+            pz_m_list = getattr(ds, "extra_pz_means", [])
+            pz_i_list = getattr(ds, "extra_pz_inv_stds", [])
+            pz_flags = [m is not None for m in pz_m_list]
+            self.has_extra_pz = any(pz_flags)
+            if self.has_extra_pz:
+                self.extra_pz_mask: torch.Tensor | None = torch.tensor(
+                    pz_flags, dtype=torch.bool, device=self.device
+                ).view(1, -1, 1, 1, 1)
+            else:
+                self.extra_pz_mask = None
+            if reuse is not None and getattr(reuse, "n_extra", 0) == self.n_extra and reuse.has_extra_pz == self.has_extra_pz:
                 self.extra_pz_mean = reuse.extra_pz_mean
                 self.extra_pz_inv_std = reuse.extra_pz_inv_std
+            elif self.has_extra_pz:
+                pz_m_full = np.stack(
+                    [
+                        m if m is not None else np.zeros((h, w), dtype=np.float32)
+                        for m in pz_m_list
+                    ],
+                    axis=0,
+                )
+                pz_i_full = np.stack(
+                    [
+                        inv_s if inv_s is not None else np.ones((h, w), dtype=np.float32)
+                        for inv_s in pz_i_list
+                    ],
+                    axis=0,
+                )
+                self.extra_pz_mean = torch.from_numpy(pz_m_full).unsqueeze(0).to(self.device)  # (1, E, H, W)
+                self.extra_pz_inv_std = torch.from_numpy(pz_i_full).unsqueeze(0).to(self.device)
             else:
-                pz_m_list = getattr(ds, "extra_pz_means", [])
-                pz_i_list = getattr(ds, "extra_pz_inv_stds", [])
-                self.has_extra_pz = any(m is not None for m in pz_m_list)
-                if self.has_extra_pz:
-                    pz_m_full = np.stack(
-                        [
-                            m if m is not None else np.full((h, w), ds.extra_means[i], dtype=np.float32)
-                            for i, m in enumerate(pz_m_list)
-                        ],
-                        axis=0,
-                    )
-                    pz_i_full = np.stack(
-                        [
-                            inv_s if inv_s is not None else np.full((h, w), ds.extra_inv_stds[i], dtype=np.float32)
-                            for i, inv_s in enumerate(pz_i_list)
-                        ],
-                        axis=0,
-                    )
-                    self.extra_pz_mean = torch.from_numpy(pz_m_full).unsqueeze(0).to(self.device)  # (1, E, H, W)
-                    self.extra_pz_inv_std = torch.from_numpy(pz_i_full).unsqueeze(0).to(self.device)
-                else:
-                    self.extra_pz_mean = None
-                    self.extra_pz_inv_std = None
+                self.extra_pz_mean = None
+                self.extra_pz_inv_std = None
 
     def _normalize_extra(
         self,
@@ -2663,6 +2668,9 @@ class PixelZGPUInputPreprocessor:
             else:
                 em = self.extra_pz_mean.unsqueeze(2)
                 ei = self.extra_pz_inv_std.unsqueeze(2)
+            if self.extra_pz_mask is not None:
+                em = torch.where(self.extra_pz_mask, em, self.extra_mean)
+                ei = torch.where(self.extra_pz_mask, ei, self.extra_inv_std)
             e_norm = (e_pos - em) * ei
         else:
             e_norm = (e_pos - self.extra_mean) * self.extra_inv_std
