@@ -9,7 +9,7 @@ from typing import Sequence
 from thesis_sm.config import load_config
 from thesis_sm.data.audit import audit_timestamps
 from thesis_sm.data.compile_dataset import compile_all, verify_compiled_dataset
-from thesis_sm.data.downscale_dataset import prepare_downscale_dataset, verify_downscale_dataset
+from thesis_sm.data.downscale_dataset import patch_downscale_ground, prepare_downscale_dataset, verify_downscale_dataset
 from thesis_sm.data.gee_export import export_all, summarize_tasks, sync_drive
 from thesis_sm.data.ground_compile import compile_total_ground
 from thesis_sm.data.ground_ismn import (
@@ -215,6 +215,11 @@ def _cmd_audit_timestamps(args: argparse.Namespace) -> None:
 def _cmd_prepare_downscale(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     prepare_downscale_dataset(cfg, overwrite=args.overwrite, show_progress=not args.no_progress)
+
+
+def _cmd_patch_downscale_ground(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    patch_downscale_ground(cfg, show_progress=not args.no_progress)
 
 
 def _cmd_verify_downscale(args: argparse.Namespace) -> None:
@@ -920,6 +925,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--overwrite", action="store_true")
     p_prep.add_argument("--no-progress", action="store_true", help="Disable tqdm progress bars")
     p_prep.set_defaults(func=_cmd_prepare_downscale)
+
+    p_patch = sub.add_parser(
+        "patch-downscale-ground",
+        help="Live-patch ground_station_obs.parquet, ground_train.dat, and metadata.json without rebuilding scalers",
+    )
+    add_cfg(p_patch)
+    p_patch.add_argument("--no-progress", action="store_true", help="Disable tqdm progress bars")
+    p_patch.set_defaults(func=_cmd_patch_downscale_ground)
 
     p_vds = sub.add_parser(
         "verify-downscale",

@@ -795,6 +795,27 @@ class TestMultiNetworkDownscaleIngestion(unittest.TestCase):
             self.assertNotIn("COSMOS", obs["network"].to_list())
             del dyn_mm
 
+    def test_patch_downscale_ground_preserves_scalers_and_mask(self) -> None:
+        from thesis_sm.data.downscale_dataset import patch_downscale_ground
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg, grid, folds, valid_land, date_strs, dyn_mm = self._make_multinet_workspace(tmp_path)
+            del dyn_mm
+            prepare_downscale_dataset(cfg, overwrite=True, show_progress=False)
+
+            mask_before = (cfg.downscale_dir / "valid_land_mask.npy").read_bytes()
+            scalers_before = (cfg.downscale_dir / "scalers.json").read_bytes()
+
+            # Exclude ARM and re-patch ground targets only
+            cfg.ground.excluded_networks = ["PBO_H2O", "COSMOS", "ARM"]
+            meta_patched = patch_downscale_ground(cfg, show_progress=False)
+
+            self.assertEqual((cfg.downscale_dir / "valid_land_mask.npy").read_bytes(), mask_before)
+            self.assertEqual((cfg.downscale_dir / "scalers.json").read_bytes(), scalers_before)
+            self.assertNotIn("ARM", meta_patched["ground_summary"]["by_network"])
+            verify_downscale_dataset(cfg, show_progress=False)
+
 
 if __name__ == "__main__":
     unittest.main()

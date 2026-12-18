@@ -1276,6 +1276,109 @@ def prepare_downscale_dataset(
     return metadata_ds
 
 
+def patch_downscale_ground(
+    cfg: PipelineConfig,
+    show_progress: bool = True,
+) -> dict[str, Any]:
+    """Live-patch ground_station_obs.parquet, ground_train.dat, and metadata.json without touching scalers or masks."""
+    compiled_dir = cfg.compiled_dir
+    out_dir = cfg.downscale_dir
+    required_files = [
+        compiled_dir / "metadata.json",
+        compiled_dir / "spatial_folds.npy",
+        compiled_dir / "dynamic_base.dat",
+        out_dir / "valid_land_mask.npy",
+        out_dir / "scalers.json",
+        out_dir / "metadata.json",
+    ]
+    missing = [str(p) for p in required_files if not p.exists()]
+    if missing:
+        raise FileNotFoundError(f"Cannot patch downscale ground; missing required artifact(s): {missing}")
+
+    status_path = cfg.outputs_root / "progress" / "patch_downscale_ground.json"
+    with ProgressTracker("patch_downscale_ground", n_stages=3, status_path=status_path, show_progress=show_progress) as tracker:
+        legacy_before = snapshot_legacy_files(compiled_dir)
+        with (compiled_dir / "metadata.json").open("r", encoding="utf-8") as f:
+            meta = json.load(f)
+        with (out_dir / "metadata.json").open("r", encoding="utf-8") as f:
+            existing_meta_ds = json.load(f)
+
+        t_len = int(meta["n_days"])
+        h, w = map(int, meta["grid_shape"])
+        date_strs: list[str] = list(meta["dates"])
+        dyn_names: list[str] = list(meta["dynamic_base_names"])
+
+        valid_land_mask = np.load(out_dir / "valid_land_mask.npy")
+        folds = np.load(compiled_dir / "spatial_folds.npy")
+        dyn_mm = open_dynamic_base_memmap(compiled_dir, meta, mode="r")
+        grid = _load_master_grid(cfg)
+
+        tracker.stage(1, "Aligning ground station observations (ISMN + configured holdouts)")
+        obs_df = load_aligned_ground_obs(cfg, grid, date_strs, valid_land_mask, folds, dyn_names, dyn_mm)
+        if obs_df.height == 0 and not cfg.ismn_parquet.exists():
+            del dyn_mm
+            gc.collect()
+            raise FileNotFoundError(
+                f"Ground alignment produced 0 observations because ISMN parquet is missing: {cfg.ismn_parquet}. "
+                f"Stage or symlink Shared_Ground to {cfg.ismn_parquet.parent} before running patch-downscale-ground."
+            )
+        _atomic_write_parquet(obs_df, out_dir / "ground_station_obs.parquet")
+
+        del dyn_mm
+        gc.collect()
+
+        tracker.stage(2, "Gridding ground_train.dat memmap")
+        pixel_daily = (
+            obs_df.group_by(["time_idx", "row", "col"])
+            .agg(pl.col("soil_moisture").mean().cast(pl.Float32))
+        )
+        g_path = out_dir / "ground_train.dat"
+        g_tmp = out_dir / "ground_train.dat.tmp"
+        g_tmp.unlink(missing_ok=True)
+        chunk_t = int(cfg.compile.chunk_t)
+        g_mm = np.memmap(g_tmp, dtype=np.float32, mode="w+", shape=(t_len, h, w))
+        for t0 in range(0, t_len, chunk_t):
+            g_mm[t0 : t0 + chunk_t] = np.nan
+        if pixel_daily.height > 0:
+            g_mm[
+                pixel_daily["time_idx"].to_numpy(),
+                pixel_daily["row"].to_numpy(),
+                pixel_daily["col"].to_numpy(),
+            ] = pixel_daily["soil_moisture"].to_numpy()
+        g_mm.flush()
+        del g_mm
+        os.replace(g_tmp, g_path)
+
+        tracker.stage(3, "Updating metadata.json")
+        obs_summary = _summarize_obs_counts(obs_df, int(cfg.compile.n_folds))
+        metadata_ds = dict(existing_meta_ds)
+        metadata_ds.update(
+            {
+                "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "primary_networks": (
+                    sorted(obs_summary["by_network"].keys())
+                    if cfg.ground.primary_networks == "auto"
+                    else list(cfg.ground.primary_networks)
+                ),
+                "excluded_networks": list(cfg.ground.excluded_networks),
+                "dead_stations": cfg.ground.dead_stations,
+                "frozen_temp_thresh_c": float(cfg.ground.frozen_temp_thresh_c),
+                "sm_valid_range": list(cfg.ground.sm_valid_range),
+                "ground_summary": obs_summary,
+                "legacy_file_snapshots": legacy_before,
+            }
+        )
+        _atomic_write_json(out_dir / "metadata.json", metadata_ds)
+        assert_legacy_files_untouched(compiled_dir, legacy_before)
+        tracker.finish("Patched downscale ground targets successfully")
+
+    print(
+        f"Patched downscale ground -> {out_dir} | Networks: {sorted(obs_summary['by_network'].keys())} | "
+        f"Obs: {obs_summary['total_station_obs']:,} | Pixel-days: {obs_summary['total_pixel_days']:,}"
+    )
+    return metadata_ds
+
+
 def verify_downscale_dataset(
     cfg: PipelineConfig,
     show_progress: bool = True,

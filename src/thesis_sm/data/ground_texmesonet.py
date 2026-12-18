@@ -7,10 +7,11 @@ import io
 import json
 import os
 import re
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -18,6 +19,7 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import requests
+from requests.adapters import HTTPAdapter
 
 from thesis_sm.progress import ProgressTracker
 
@@ -76,8 +78,8 @@ def _http_get_with_retry(
     *,
     params: dict[str, str] | None = None,
     headers: dict[str, str] | None = None,
-    timeout: float = 30.0,
-    max_retries: int = 4,
+    timeout: float = 120.0,
+    max_retries: int = 6,
 ) -> requests.Response:
     """GET a URL with exponential backoff on transient HTTP/network failures."""
     last_exc: Exception | None = None
@@ -91,7 +93,7 @@ def _http_get_with_retry(
         except Exception as exc:
             last_exc = exc
             if attempt + 1 < max_retries:
-                time.sleep(min(8.0, 0.5 * (2**attempt)))
+                time.sleep(min(30.0, 1.0 * (2**attempt)))
     assert last_exc is not None
     raise last_exc
 
@@ -294,7 +296,10 @@ def _match_variable_folder(folders: Sequence[str], kind: str) -> str | None:
 
 def _detect_csv_schema_hints(columns: Sequence[str], sample_df: pd.DataFrame) -> dict[str, Any]:
     """Infer timestamp timezone, VWC units, and soil temperature units from CSV headers & sample values."""
-    ts_col = _pick_column(columns, ["timestamp", "datetime", "date_time", "utc", "time", "date"])
+    ts_col = _pick_column(
+        columns,
+        ["date_time_utc", "datetime_utc", "timestamp_utc", "utc", "timestamp", "datetime", "date_time", "time", "date"],
+    )
     vwc_col = _pick_column(
         columns,
         ["soil volumetric water content 5 cm", "vwc_5cm", "vwc", "soil moisture", "volumetric water content", "sm"],
@@ -454,24 +459,39 @@ def _filter_overpass_window(df: pd.DataFrame, window_mins: tuple[int, int] | Non
     return df[(tod >= lo) & (tod <= hi)].copy()
 
 
-def _parse_by_variable_csv(
+def _parse_by_variable_csv_polars(
     raw_bytes: bytes,
     kind: str,
     network: str,
     window_mins: tuple[int, int] | None,
-) -> pd.DataFrame:
-    df = pd.read_csv(io.BytesIO(raw_bytes))
-    if df.empty:
-        return pd.DataFrame(columns=["network", "station_id", "timestamp", kind, "provider_flag"])
+) -> pl.DataFrame:
+    empty_schema: dict[str, pl.DataType] = {
+        "network": pl.String,
+        "station_id": pl.String,
+        "timestamp": pl.Datetime("us", "UTC"),
+        kind: pl.Float32,
+        "provider_flag": pl.String,
+        "_csv_lat": pl.Float32,
+        "_csv_lon": pl.Float32,
+    }
+    head_lines = raw_bytes[:65536].splitlines()[:55]
+    if len(head_lines) < 2:
+        return pl.DataFrame(schema=empty_schema)
 
-    cols = list(df.columns)
-    hints = _detect_csv_schema_hints(cols, df.head(50))
+    sample_df = pd.read_csv(io.BytesIO(b"\n".join(head_lines)))
+    if sample_df.empty:
+        return pl.DataFrame(schema=empty_schema)
+
+    cols = list(sample_df.columns)
+    hints = _detect_csv_schema_hints(cols, sample_df)
     ts_col = hints["timestamp_col"]
-    st_col = _pick_column(cols, ["station_id", "stationid", "station", "stid", "site", "station_name"])
+    st_col = _pick_column(cols, ["station_id", "stationid", "station", "stid", "site", "station_name", "name"])
     flag_col = _pick_column(cols, ["flag", "qc_flag", "qa_flag", "quality", "provider_flag", "status"])
+    lat_col = _pick_column(cols, ["latitude", "lat"])
+    lon_col = _pick_column(cols, ["longitude", "lon", "lng"])
 
     if ts_col is None or st_col is None:
-        return pd.DataFrame(columns=["network", "station_id", "timestamp", kind, "provider_flag"])
+        return pl.DataFrame(schema=empty_schema)
 
     if kind == "soil_moisture":
         val_col = hints["vwc_col"] or _pick_column(cols, ["value", "reading", "measurement", "val"])
@@ -479,30 +499,95 @@ def _parse_by_variable_csv(
         val_col = hints["soil_temp_col"] or _pick_column(cols, ["value", "reading", "measurement", "val"])
 
     if val_col is None:
-        return pd.DataFrame(columns=["network", "station_id", "timestamp", kind, "provider_flag"])
+        return pl.DataFrame(schema=empty_schema)
 
-    ts_utc = _parse_timestamps_utc(df[ts_col], hints["timezone"])
-    vals = _clean_numeric(df[val_col])
-    if kind == "soil_moisture" and hints["vwc_unit"] == "%":
-        vals = vals / 100.0
-    elif kind == "soil_temp_c" and hints["temp_unit"] == "F":
-        vals = (vals - 32.0) * (5.0 / 9.0)
-
-    out = pd.DataFrame(
-        {
-            "network": network,
-            "station_id": df[st_col].astype("string").str.strip(),
-            "timestamp": ts_utc,
-            kind: vals.astype("float32"),
-            "provider_flag": (
-                df[flag_col].astype("string").str.strip().fillna("OK")
-                if flag_col is not None
-                else pd.Series("OK", index=df.index, dtype="string")
-            ),
-        }
+    needed_cols = list(dict.fromkeys(c for c in (st_col, ts_col, val_col, flag_col, lat_col, lon_col) if c is not None))
+    schema_overrides = {c: pl.String for c in (st_col, ts_col, flag_col) if c is not None}
+    df = pl.read_csv(
+        io.BytesIO(raw_bytes),
+        columns=needed_cols,
+        infer_schema_length=200,
+        ignore_errors=True,
+        try_parse_dates=False,
+        schema_overrides=schema_overrides,
     )
-    out = out.dropna(subset=["station_id", "timestamp"])
-    return _filter_overpass_window(out, window_mins)
+    if df.is_empty():
+        return pl.DataFrame(schema=empty_schema)
+
+    ts_raw = pl.col(ts_col).str.strip_chars()
+    tz_hint = hints["timezone"]
+    sample_ts_vals = sample_df[ts_col].dropna().astype(str).head(5).tolist() if ts_col in sample_df.columns else []
+    has_tz_offset = any(re.search(r"(Z|[+-]\d{2}:?\d{2})$", v.strip()) for v in sample_ts_vals)
+    if tz_hint == "tz_aware" or has_tz_offset:
+        ts_expr = ts_raw.str.to_datetime(time_unit="us", time_zone="UTC", strict=False)
+    elif tz_hint == "America/Chicago":
+        ts_expr = (
+            ts_raw.str.to_datetime(time_unit="us", strict=False)
+            .dt.replace_time_zone("America/Chicago", ambiguous="null", non_existent="null")
+            .dt.convert_time_zone("UTC")
+        )
+    else:
+        ts_expr = ts_raw.str.to_datetime(time_unit="us", strict=False).dt.replace_time_zone("UTC")
+
+    sentinels = list(MISSING_SENTINELS)
+    val_num = pl.col(val_col).cast(pl.Float64, strict=False)
+    val_clean = pl.when(val_num.is_in(sentinels)).then(None).otherwise(val_num)
+    if kind == "soil_moisture" and hints["vwc_unit"] == "%":
+        val_clean = val_clean / 100.0
+    elif kind == "soil_temp_c" and hints["temp_unit"] == "F":
+        val_clean = (val_clean - 32.0) * (5.0 / 9.0)
+
+    exprs: list[pl.Expr] = [
+        pl.lit(network).cast(pl.String).alias("network"),
+        pl.col(st_col).cast(pl.String).str.strip_chars().alias("station_id"),
+        ts_expr.alias("timestamp"),
+        val_clean.cast(pl.Float32).alias(kind),
+        (
+            pl.col(flag_col).cast(pl.String).str.strip_chars().fill_null("OK").alias("provider_flag")
+            if flag_col is not None
+            else pl.lit("OK").cast(pl.String).alias("provider_flag")
+        ),
+        (
+            pl.when(pl.col(lat_col).cast(pl.Float64, strict=False).is_in(sentinels))
+            .then(None)
+            .otherwise(pl.col(lat_col).cast(pl.Float64, strict=False))
+            .cast(pl.Float32)
+            .alias("_csv_lat")
+            if lat_col is not None
+            else pl.lit(None, dtype=pl.Float32).alias("_csv_lat")
+        ),
+        (
+            pl.when(pl.col(lon_col).cast(pl.Float64, strict=False).is_in(sentinels))
+            .then(None)
+            .otherwise(pl.col(lon_col).cast(pl.Float64, strict=False))
+            .cast(pl.Float32)
+            .alias("_csv_lon")
+            if lon_col is not None
+            else pl.lit(None, dtype=pl.Float32).alias("_csv_lon")
+        ),
+    ]
+
+    out = df.select(exprs)
+    if out["timestamp"].null_count() == out.height and out.height > 0:
+        # Fallback to pandas parser for non-ISO timestamp formats
+        fallback_ts = _parse_timestamps_utc(df[ts_col].to_pandas(), tz_hint)
+        out = out.with_columns(pl.Series("timestamp", fallback_ts).cast(pl.Datetime("us", "UTC")))
+
+    out = out.filter(pl.col("station_id").is_not_null() & pl.col("timestamp").is_not_null())
+    if window_mins is not None and not out.is_empty():
+        lo, hi = window_mins
+        tod = pl.col("timestamp").dt.hour().cast(pl.Int32) * 60 + pl.col("timestamp").dt.minute().cast(pl.Int32)
+        out = out.filter((tod >= lo) & (tod <= hi))
+    return out
+
+
+def _parse_by_variable_csv(
+    raw_bytes: bytes,
+    kind: str,
+    network: str,
+    window_mins: tuple[int, int] | None,
+) -> pd.DataFrame:
+    return _parse_by_variable_csv_polars(raw_bytes, kind, network, window_mins).to_pandas()
 
 
 def _parse_by_station_csv(
@@ -573,16 +658,200 @@ def _extract_year_month(key: str) -> tuple[int, int] | None:
     return None
 
 
-def _to_standardized_polars(df: pd.DataFrame, meta_df: pd.DataFrame) -> pl.DataFrame:
+def _to_standardized_polars_from_pl(df: pl.DataFrame, meta_df: pd.DataFrame) -> pl.DataFrame:
+    """Join station metadata in Polars and emit exact standardized_parquet schema."""
+    if df.is_empty():
+        return pl.DataFrame(schema=STANDARDIZED_SCHEMA)
+
+    meta_cols = [c for c in ("network", "station_id", "station_name", "latitude", "longitude", "elevation_m", "sensor") if c in meta_df.columns]
+    meta_pl = pl.from_pandas(meta_df[meta_cols]).with_columns(
+        [
+            pl.col("network").cast(pl.String),
+            pl.col("station_id").cast(pl.String),
+            pl.col("latitude").cast(pl.Float32),
+            pl.col("longitude").cast(pl.Float32),
+            pl.col("elevation_m").cast(pl.Float32),
+            pl.col("sensor").cast(pl.String),
+        ]
+    )
+
+    joined = df.join(
+        meta_pl.select(["network", "station_id", "latitude", "longitude", "elevation_m", "sensor"]),
+        on=["network", "station_id"],
+        how="left",
+    )
+
+    if "station_name" in meta_pl.columns:
+        name_lookup = (
+            meta_pl.filter(pl.col("station_name").is_not_null())
+            .with_columns(pl.col("station_name").cast(pl.String).str.strip_chars().str.to_lowercase().alias("_name_key"))
+            .unique(subset=["network", "_name_key"], keep="first")
+            .select(
+                [
+                    "network",
+                    "_name_key",
+                    pl.col("station_id").alias("_meta_station_id"),
+                    pl.col("latitude").alias("_meta_lat"),
+                    pl.col("longitude").alias("_meta_lon"),
+                    pl.col("elevation_m").alias("_meta_elev"),
+                    pl.col("sensor").alias("_meta_sensor"),
+                ]
+            )
+        )
+        joined = joined.with_columns(
+            pl.col("station_id").cast(pl.String).str.strip_chars().str.to_lowercase().alias("_name_key")
+        ).join(name_lookup, on=["network", "_name_key"], how="left")
+
+        fill_cond = (pl.col("latitude").is_null() | pl.col("longitude").is_null()) & pl.col("_meta_lat").is_not_null() & pl.col("_meta_lon").is_not_null()
+        joined = joined.with_columns(
+            [
+                pl.when(fill_cond).then(pl.col("_meta_station_id")).otherwise(pl.col("station_id")).alias("station_id"),
+                pl.when(fill_cond).then(pl.col("_meta_lat")).otherwise(pl.col("latitude")).alias("latitude"),
+                pl.when(fill_cond).then(pl.col("_meta_lon")).otherwise(pl.col("longitude")).alias("longitude"),
+                pl.when(fill_cond).then(pl.col("_meta_elev")).otherwise(pl.col("elevation_m")).alias("elevation_m"),
+                pl.when(fill_cond).then(pl.col("_meta_sensor")).otherwise(pl.col("sensor")).alias("sensor"),
+            ]
+        ).drop(["_name_key", "_meta_station_id", "_meta_lat", "_meta_lon", "_meta_elev", "_meta_sensor"])
+
+    if "_csv_lat" in joined.columns and "_csv_lon" in joined.columns:
+        csv_cond = (pl.col("latitude").is_null() | pl.col("longitude").is_null()) & pl.col("_csv_lat").is_not_null() & pl.col("_csv_lon").is_not_null()
+        default_sensor_expr = (
+            pl.when(pl.col("network") == "TWDB")
+            .then(pl.lit(DEFAULT_SENSORS["TWDB"]))
+            .when(pl.col("network") == "WTM")
+            .then(pl.lit(DEFAULT_SENSORS["WTM"]))
+            .otherwise(pl.lit("unknown"))
+        )
+        joined = joined.with_columns(
+            [
+                pl.when(csv_cond).then(pl.col("_csv_lat")).otherwise(pl.col("latitude")).alias("latitude"),
+                pl.when(csv_cond).then(pl.col("_csv_lon")).otherwise(pl.col("longitude")).alias("longitude"),
+                pl.when(csv_cond & pl.col("sensor").is_null()).then(default_sensor_expr).otherwise(pl.col("sensor")).alias("sensor"),
+            ]
+        ).drop(["_csv_lat", "_csv_lon"])
+
+    joined = joined.filter(pl.col("latitude").is_not_null() & pl.col("longitude").is_not_null())
+    if joined.is_empty():
+        return pl.DataFrame(schema=STANDARDIZED_SCHEMA)
+
+    lf = joined.lazy().with_columns(
+        [
+            pl.col("timestamp").dt.convert_time_zone("UTC").cast(pl.Datetime("us", "UTC")),
+            pl.col("provider_flag").fill_null("OK").cast(pl.String),
+        ]
+    ).with_columns(
+        [
+            (
+                (
+                    pl.col("timestamp")
+                    - (pl.col("timestamp").dt.truncate("1d") + pl.duration(hours=12, minutes=30))
+                )
+                .dt.total_seconds()
+                .cast(pl.Float32)
+                / 60.0
+            ).alias("minutes_from_1230_utc"),
+            (
+                pl.col("soil_moisture").is_not_null()
+                & (pl.col("soil_moisture") >= 0.0)
+                & (pl.col("soil_moisture") <= 1.0)
+                & (~pl.col("provider_flag").str.to_uppercase().is_in(["BAD", "FAIL", "M", "MISSING", "INVALID"]))
+            ).alias("qa_pass"),
+        ]
+    )
+
+    return lf.select(
+        [
+            pl.lit("TexMesonet").cast(pl.String).alias("source"),
+            pl.col("network").cast(pl.String),
+            pl.col("station_id").cast(pl.String),
+            pl.lit(-1).cast(pl.Int32).alias("station_num"),
+            pl.col("latitude").cast(pl.Float32),
+            pl.col("longitude").cast(pl.Float32),
+            pl.col("elevation_m").cast(pl.Float32),
+            pl.col("timestamp"),
+            pl.col("minutes_from_1230_utc").cast(pl.Float32),
+            pl.lit(0.05).cast(pl.Float32).alias("depth_from_m"),
+            pl.lit(0.05).cast(pl.Float32).alias("depth_to_m"),
+            pl.col("soil_moisture").cast(pl.Float32),
+            pl.col("soil_temp_c").cast(pl.Float32),
+            pl.lit(None).cast(pl.Float32).alias("fwi"),
+            pl.lit(None).cast(pl.Float32).alias("matric_potential_kpa"),
+            pl.col("qa_pass").cast(pl.Boolean),
+            pl.lit(None).cast(pl.String).alias("ismn_flag"),
+            pl.col("provider_flag").cast(pl.String),
+            pl.col("sensor").fill_null("TexMesonet").cast(pl.String),
+            pl.lit(False).cast(pl.Boolean).alias("gap_before"),
+            pl.lit(None).cast(pl.String).alias("climate_division"),
+            pl.lit(None).cast(pl.String).alias("soil_texture_5cm"),
+            pl.lit(None).cast(pl.Float32).alias("tair_c"),
+            pl.lit(None).cast(pl.Float32).alias("relh_pct"),
+            pl.lit(None).cast(pl.Float32).alias("rain_mm"),
+            pl.lit(None).cast(pl.Float32).alias("srad_wm2"),
+            pl.lit(None).cast(pl.Float32).alias("vpd_kpa"),
+        ]
+    ).collect()
+
+
+def _to_standardized_polars(df: pd.DataFrame | pl.DataFrame, meta_df: pd.DataFrame) -> pl.DataFrame:
     """Join station metadata and emit exact standardized_parquet schema."""
+    if isinstance(df, pl.DataFrame):
+        return _to_standardized_polars_from_pl(df, meta_df)
     if df.empty:
         return pl.DataFrame(schema=STANDARDIZED_SCHEMA)
+    return _to_standardized_polars_from_pl(pl.from_pandas(df), meta_df)
 
     merged = df.merge(
         meta_df[["network", "station_id", "latitude", "longitude", "elevation_m", "sensor"]],
         on=["network", "station_id"],
         how="left",
     )
+
+    missing_coords = merged["latitude"].isna() | merged["longitude"].isna()
+    if missing_coords.any() and "station_name" in meta_df.columns:
+        name_lookup = (
+            meta_df[["network", "station_id", "station_name", "latitude", "longitude", "elevation_m", "sensor"]]
+            .dropna(subset=["station_name"])
+            .assign(_name_key=lambda d: d["station_name"].astype("string").str.strip().str.lower())
+            .drop_duplicates(subset=["network", "_name_key"], keep="first")
+            .rename(
+                columns={
+                    "station_id": "_meta_station_id",
+                    "latitude": "_meta_lat",
+                    "longitude": "_meta_lon",
+                    "elevation_m": "_meta_elev",
+                    "sensor": "_meta_sensor",
+                }
+            )
+        )
+        merged["_name_key"] = merged["station_id"].astype("string").str.strip().str.lower()
+        merged = merged.merge(
+            name_lookup[["network", "_name_key", "_meta_station_id", "_meta_lat", "_meta_lon", "_meta_elev", "_meta_sensor"]],
+            on=["network", "_name_key"],
+            how="left",
+        )
+        fill_mask = missing_coords & merged["_meta_lat"].notna() & merged["_meta_lon"].notna()
+        if fill_mask.any():
+            merged.loc[fill_mask, "station_id"] = merged.loc[fill_mask, "_meta_station_id"]
+            merged.loc[fill_mask, "latitude"] = merged.loc[fill_mask, "_meta_lat"]
+            merged.loc[fill_mask, "longitude"] = merged.loc[fill_mask, "_meta_lon"]
+            merged.loc[fill_mask, "elevation_m"] = merged.loc[fill_mask, "_meta_elev"]
+            merged.loc[fill_mask, "sensor"] = merged.loc[fill_mask, "_meta_sensor"]
+        merged = merged.drop(
+            columns=["_name_key", "_meta_station_id", "_meta_lat", "_meta_lon", "_meta_elev", "_meta_sensor"]
+        )
+
+    still_missing = merged["latitude"].isna() | merged["longitude"].isna()
+    if still_missing.any() and "_csv_lat" in merged.columns and "_csv_lon" in merged.columns:
+        csv_fill = still_missing & merged["_csv_lat"].notna() & merged["_csv_lon"].notna()
+        if csv_fill.any():
+            merged.loc[csv_fill, "latitude"] = merged.loc[csv_fill, "_csv_lat"]
+            merged.loc[csv_fill, "longitude"] = merged.loc[csv_fill, "_csv_lon"]
+            merged.loc[csv_fill, "sensor"] = (
+                merged.loc[csv_fill, "sensor"]
+                .fillna(merged.loc[csv_fill, "network"].map(DEFAULT_SENSORS).fillna("unknown"))
+            )
+
+    merged = merged.drop(columns=[c for c in ("_csv_lat", "_csv_lon") if c in merged.columns])
     merged = merged.dropna(subset=["latitude", "longitude"])
     if merged.empty:
         return pl.DataFrame(schema=STANDARDIZED_SCHEMA)
@@ -762,14 +1031,109 @@ def scrape_texmesonet_5cm(
 
             tracker.stage(3, "Downloading and parsing yearly buckets", total=len(sorted_buckets))
 
-            def _download_one(obj: dict[str, Any]) -> bytes:
-                return _http_get_with_retry(sess, _s3_object_url(obj["key"])).content
+            thread_local = threading.local()
+            created_sessions: list[requests.Session] = []
+            sessions_lock = threading.Lock()
 
-            yearly_paths: list[Path] = []
-            for idx, ((net, yr), kinds) in enumerate(sorted_buckets, start=1):
-                tracker.update(idx, item=f"{net}_{yr}", force=True)
+            def _get_worker_session() -> requests.Session:
+                if not own_session:
+                    return sess
+                worker_sess = getattr(thread_local, "sess", None)
+                if worker_sess is None:
+                    worker_sess = requests.Session()
+                    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+                    worker_sess.mount("https://", adapter)
+                    worker_sess.mount("http://", adapter)
+                    thread_local.sess = worker_sess
+                    with sessions_lock:
+                        created_sessions.append(worker_sess)
+                return worker_sess
+
+            def _download_and_parse_one(
+                bucket_key: tuple[str, int],
+                kind: str,
+                obj: dict[str, Any],
+            ) -> tuple[tuple[str, int], str, dict[str, Any], pl.DataFrame]:
+                net_name = bucket_key[0]
+                raw = _http_get_with_retry(_get_worker_session(), _s3_object_url(obj["key"])).content
+                if kind == "vwc":
+                    parsed = _parse_by_variable_csv_polars(raw, "soil_moisture", net_name, window_mins)
+                elif kind == "ts":
+                    parsed = _parse_by_variable_csv_polars(raw, "soil_temp_c", net_name, window_mins)
+                else:
+                    st_hint = obj["key"].split("/")[-4] if len(obj["key"].split("/")) >= 4 else "UNKNOWN"
+                    parsed = pl.from_pandas(_parse_by_station_csv(raw, st_hint, net_name, window_mins))
+                return bucket_key, kind, obj, parsed
+
+            start_dt_utc = start_ts.to_pydatetime()
+            end_dt_utc = end_ts.to_pydatetime()
+
+            def _finalize_bucket(
+                bucket_key: tuple[str, int],
+                frames_by_kind: dict[str, list[pl.DataFrame]],
+                bucket_objs: list[dict[str, Any]],
+            ) -> Path:
+                net, yr = bucket_key
                 yearly_pq = yearly_dir / f"{net}_{yr}.parquet"
+                vwc_frames = frames_by_kind["vwc"]
+                ts_frames = frames_by_kind["ts"]
+                st_frames = frames_by_kind["station"]
 
+                combined_parts: list[pl.DataFrame] = []
+                if vwc_frames:
+                    vwc_pl = pl.concat(vwc_frames, how="vertical").unique(
+                        subset=["network", "station_id", "timestamp"], keep="last"
+                    )
+                    if ts_frames:
+                        ts_pl = pl.concat(ts_frames, how="vertical").unique(
+                            subset=["network", "station_id", "timestamp"], keep="last"
+                        )
+                        joined = vwc_pl.join(
+                            ts_pl.select(["network", "station_id", "timestamp", "soil_temp_c"]),
+                            on=["network", "station_id", "timestamp"],
+                            how="left",
+                        )
+                    else:
+                        joined = vwc_pl.with_columns(pl.lit(None, dtype=pl.Float32).alias("soil_temp_c"))
+                    combined_parts.append(joined)
+
+                if st_frames:
+                    st_pl = pl.concat(st_frames, how="vertical")
+                    if "_csv_lat" not in st_pl.columns:
+                        st_pl = st_pl.with_columns(
+                            [
+                                pl.lit(None, dtype=pl.Float32).alias("_csv_lat"),
+                                pl.lit(None, dtype=pl.Float32).alias("_csv_lon"),
+                            ]
+                        )
+                    combined_parts.append(st_pl)
+
+                if combined_parts:
+                    yr_pl_raw = pl.concat(combined_parts, how="vertical").filter(
+                        (pl.col("timestamp") >= start_dt_utc) & (pl.col("timestamp") <= end_dt_utc)
+                    )
+                    yr_pl = _to_standardized_polars_from_pl(yr_pl_raw, meta_df)
+                else:
+                    yr_pl = pl.DataFrame(schema=STANDARDIZED_SCHEMA)
+
+                tmp_yr = yearly_pq.with_name(yearly_pq.name + ".tmp")
+                yr_pl.write_parquet(tmp_yr, compression="zstd")
+                os.replace(tmp_yr, yearly_pq)
+                for o in bucket_objs:
+                    completed[o["key"]] = o.get("etag") or str(o.get("size", ""))
+                _save_manifest(manifest_path, manifest)
+                return yearly_pq
+
+            yearly_paths_map: dict[tuple[str, int], Path] = {}
+            pending_tasks: list[tuple[tuple[str, int], str, dict[str, Any]]] = []
+            remaining_counts: dict[tuple[str, int], int] = {}
+            bucket_frames: dict[tuple[str, int], dict[str, list[pl.DataFrame]]] = {}
+            bucket_all_objs: dict[tuple[str, int], list[dict[str, Any]]] = {}
+            completed_buckets = 0
+
+            for bucket_key, kinds in sorted_buckets:
+                net, yr = bucket_key
+                yearly_pq = yearly_dir / f"{net}_{yr}.parquet"
                 all_objs = kinds["vwc"] + kinds["ts"] + kinds["station"]
                 all_done = (
                     not overwrite
@@ -778,78 +1142,76 @@ def scrape_texmesonet_5cm(
                     and all(completed.get(o["key"]) == (o.get("etag") or str(o.get("size", ""))) for o in all_objs)
                 )
                 if all_done:
-                    yearly_paths.append(yearly_pq)
+                    yearly_paths_map[bucket_key] = yearly_pq
+                    completed_buckets += 1
+                    tracker.update(completed_buckets, item=f"{net}_{yr} (cached)", force=True)
                     continue
 
-                vwc_frames: list[pd.DataFrame] = []
-                ts_frames: list[pd.DataFrame] = []
-                st_frames: list[pd.DataFrame] = []
-
-                tasks: list[tuple[str, dict[str, Any]]] = (
+                bucket_tasks = (
                     [("vwc", o) for o in kinds["vwc"]]
                     + [("ts", o) for o in kinds["ts"]]
                     + [("station", o) for o in kinds["station"]]
                 )
-
-                if workers > 1 and len(tasks) > 1:
-                    with ThreadPoolExecutor(max_workers=workers) as pool:
-                        fut_map = {pool.submit(_download_one, obj): (kind, obj) for kind, obj in tasks}
-                        for fut in as_completed(fut_map):
-                            kind, obj = fut_map[fut]
-                            raw = fut.result()
-                            if kind == "vwc":
-                                vwc_frames.append(_parse_by_variable_csv(raw, "soil_moisture", net, window_mins))
-                            elif kind == "ts":
-                                ts_frames.append(_parse_by_variable_csv(raw, "soil_temp_c", net, window_mins))
-                            else:
-                                st_hint = obj["key"].split("/")[-4] if len(obj["key"].split("/")) >= 4 else "UNKNOWN"
-                                st_frames.append(_parse_by_station_csv(raw, st_hint, net, window_mins))
-                            completed[obj["key"]] = obj.get("etag") or str(obj.get("size", ""))
-                else:
-                    for kind, obj in tasks:
-                        raw = _download_one(obj)
-                        if kind == "vwc":
-                            vwc_frames.append(_parse_by_variable_csv(raw, "soil_moisture", net, window_mins))
-                        elif kind == "ts":
-                            ts_frames.append(_parse_by_variable_csv(raw, "soil_temp_c", net, window_mins))
-                        else:
-                            st_hint = obj["key"].split("/")[-4] if len(obj["key"].split("/")) >= 4 else "UNKNOWN"
-                            st_frames.append(_parse_by_station_csv(raw, st_hint, net, window_mins))
-                        completed[obj["key"]] = obj.get("etag") or str(obj.get("size", ""))
-
-                combined_parts: list[pd.DataFrame] = []
-                if vwc_frames:
-                    vwc_df = pd.concat(vwc_frames, ignore_index=True).drop_duplicates(
-                        subset=["network", "station_id", "timestamp"], keep="last"
+                if not bucket_tasks:
+                    yearly_paths_map[bucket_key] = _finalize_bucket(
+                        bucket_key, {"vwc": [], "ts": [], "station": []}, []
                     )
-                    if ts_frames:
-                        ts_df = pd.concat(ts_frames, ignore_index=True).drop_duplicates(
-                            subset=["network", "station_id", "timestamp"], keep="last"
-                        )
-                        joined = vwc_df.merge(
-                            ts_df[["network", "station_id", "timestamp", "soil_temp_c"]],
-                            on=["network", "station_id", "timestamp"],
-                            how="left",
-                        )
+                    completed_buckets += 1
+                    tracker.update(completed_buckets, item=f"{net}_{yr}", force=True)
+                    continue
+
+                remaining_counts[bucket_key] = len(bucket_tasks)
+                bucket_frames[bucket_key] = {"vwc": [], "ts": [], "station": []}
+                bucket_all_objs[bucket_key] = all_objs
+                for kind, obj in bucket_tasks:
+                    pending_tasks.append((bucket_key, kind, obj))
+
+            try:
+                if pending_tasks:
+                    if workers > 1 and len(pending_tasks) > 1:
+                        max_in_flight = max(workers * 2, 16)
+                        task_iter = iter(pending_tasks)
+                        in_flight: set[Any] = set()
+                        with ThreadPoolExecutor(max_workers=workers) as pool:
+                            for _ in range(min(max_in_flight, len(pending_tasks))):
+                                bkey, kind, obj = next(task_iter)
+                                in_flight.add(pool.submit(_download_and_parse_one, bkey, kind, obj))
+
+                            while in_flight:
+                                done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                                for fut in done:
+                                    bkey, kind, _obj, parsed = fut.result()
+                                    if not parsed.is_empty():
+                                        bucket_frames[bkey][kind].append(parsed)
+                                    remaining_counts[bkey] -= 1
+                                    if remaining_counts[bkey] == 0:
+                                        yearly_paths_map[bkey] = _finalize_bucket(
+                                            bkey, bucket_frames.pop(bkey), bucket_all_objs.pop(bkey)
+                                        )
+                                        completed_buckets += 1
+                                        tracker.update(completed_buckets, item=f"{bkey[0]}_{bkey[1]}", force=True)
+                                    try:
+                                        nbkey, nkind, nobj = next(task_iter)
+                                        in_flight.add(pool.submit(_download_and_parse_one, nbkey, nkind, nobj))
+                                    except StopIteration:
+                                        pass
                     else:
-                        joined = vwc_df.assign(soil_temp_c=np.float32(np.nan))
-                    combined_parts.append(joined)
+                        for bkey, kind, obj in pending_tasks:
+                            _, _, _, parsed = _download_and_parse_one(bkey, kind, obj)
+                            if not parsed.is_empty():
+                                bucket_frames[bkey][kind].append(parsed)
+                            remaining_counts[bkey] -= 1
+                            if remaining_counts[bkey] == 0:
+                                yearly_paths_map[bkey] = _finalize_bucket(
+                                    bkey, bucket_frames.pop(bkey), bucket_all_objs.pop(bkey)
+                                )
+                                completed_buckets += 1
+                                tracker.update(completed_buckets, item=f"{bkey[0]}_{bkey[1]}", force=True)
+            finally:
+                for ws in created_sessions:
+                    ws.close()
 
-                if st_frames:
-                    combined_parts.append(pd.concat(st_frames, ignore_index=True))
-
-                if combined_parts:
-                    yr_df = pd.concat(combined_parts, ignore_index=True)
-                    yr_df = yr_df[(yr_df["timestamp"] >= start_ts) & (yr_df["timestamp"] <= end_ts)]
-                    yr_pl = _to_standardized_polars(yr_df, meta_df)
-                else:
-                    yr_pl = pl.DataFrame(schema=STANDARDIZED_SCHEMA)
-
-                tmp_yr = yearly_pq.with_name(yearly_pq.name + ".tmp")
-                yr_pl.write_parquet(tmp_yr, compression="zstd")
-                os.replace(tmp_yr, yearly_pq)
-                yearly_paths.append(yearly_pq)
-                _save_manifest(manifest_path, manifest)
+            yearly_paths = [yearly_paths_map[bkey] for bkey, _ in sorted_buckets if bkey in yearly_paths_map]
 
             tracker.stage(4, "Merging yearly Parquets atomically")
             tmp_final = final_path.with_name(final_path.name + ".tmp")

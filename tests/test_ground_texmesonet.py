@@ -255,6 +255,53 @@ class TestGroundTexMesonet(unittest.TestCase):
         self.assertTrue(args.full_day)
         self.assertEqual(args.networks, ["TWDB"])
 
+    def test_by_variable_real_s3_schema_uses_utc_and_station_name_join(self) -> None:
+        import numpy as np
+        import pandas as pd
+        from thesis_sm.data.ground_texmesonet import _parse_by_variable_csv, _to_standardized_polars
+
+        csv_bytes = (
+            "NAME,STATE,COUNTY,LATITUDE,LONGITUDE,DATE_TIME_CST,DATE_TIME_UTC,"
+            "Soil Volumetric Water Content 5 cm (Centimeters Cubed per Centimeters Cubed)\n"
+            "Alamito Ranch,TX,Presidio,30.0309,-103.9954,2020-06-01 07:30:00,2020-06-01 12:30:00,0.245\n"
+            "Unknown Site,TX,Lubbock,33.58,-101.85,2020-06-01 08:00:00,2020-06-01 13:00:00,0.310\n"
+        ).encode("utf-8")
+
+        parsed = _parse_by_variable_csv(csv_bytes, "soil_moisture", "TWDB", (10 * 60, 16 * 60))
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed["timestamp"].dt.hour.tolist(), [12, 13])
+
+        meta_df = pd.DataFrame(
+            {
+                "network": ["TWDB"],
+                "station_id": ["93"],
+                "station_name": ["Alamito Ranch"],
+                "latitude": [30.030899],
+                "longitude": [-103.995399],
+                "elevation_m": [4137.0],
+                "sensor": ["CS655"],
+            }
+        )
+        out = _to_standardized_polars(parsed.assign(soil_temp_c=np.float32(np.nan)), meta_df)
+        self.assertEqual(out.height, 2)
+        row_93 = out.filter(pl.col("station_id") == "93")
+        self.assertEqual(row_93.height, 1)
+        self.assertAlmostEqual(float(row_93["soil_moisture"][0]), 0.245, places=3)
+
+    def test_by_variable_2023_offset_utc_parses_natively_in_polars(self) -> None:
+        from unittest.mock import patch
+        from thesis_sm.data.ground_texmesonet import _parse_by_variable_csv_polars
+
+        csv_bytes = (
+            "NAME,STATE,COUNTY,LATITUDE,LONGITUDE,DATE_TIME_CST,DATE_TIME_UTC,"
+            "Soil Volumetric Water Content 5 cm (Centimeters Cubed per Centimeters Cubed)\n"
+            "Alamito Ranch,TX,Presidio,30.0309,-103.9954,2023-01-01T00:00:00-06:00,2023-01-01T12:30:00+00:00,0.11\n"
+        ).encode("utf-8")
+        with patch("thesis_sm.data.ground_texmesonet._parse_timestamps_utc", side_effect=AssertionError("Should not fall back")):
+            out = _parse_by_variable_csv_polars(csv_bytes, "soil_moisture", "TWDB", (10 * 60, 16 * 60))
+        self.assertEqual(out.height, 1)
+        self.assertEqual(out["timestamp"].dt.hour().to_list(), [12])
+
 
 if __name__ == "__main__":
     unittest.main()

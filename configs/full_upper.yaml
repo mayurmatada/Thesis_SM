@@ -48,11 +48,23 @@ ground:
   cosmos_networks: []
   excluded_networks: [PBO_H2O, COSMOS]
   dead_stations: {}
-  surface_max_depth_from_m: 0.05
+  surface_max_depth_from_m: 0.055
   surface_max_depth_to_m: 0.10
   frozen_temp_thresh_c: 1.5
   sm_valid_range: [0.0, 0.70]
-  extra_holdouts: []
+  extra_holdouts:
+    - name: mesonet
+      kind: oklahoma_mesonet
+      raw_parquet: Data/Shared/Ground_SM/Oklahoma_Mesonet/mesonet_all.parquet
+      geoinfo_csv: Data/Shared/Ground_SM/Oklahoma_Mesonet/geoinfo.csv
+      derived_parquet: Data/Shared/Ground_SM/Oklahoma_Mesonet/mesonet_soil_moisture_derived.parquet
+      dataset_role: primary_train_eval
+      optional: false
+    - name: texmesonet
+      kind: standardized_parquet
+      derived_parquet: Data/Shared/Ground_SM/TexMesonet/texmesonet_5cm.parquet
+      dataset_role: primary_train_eval
+      optional: false
 
 processing:
   nbar_causal: false
