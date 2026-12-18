@@ -42,6 +42,219 @@ DEFAULT_CHAMP_FOLD_UBRMSE: dict[int, float] = {
     4: 0.06963,
 }
 
+_TRITON_LGBM_KERNEL: Any = None
+_TRITON_AVAILABLE: bool | None = None
+
+
+def _get_triton_lgbm_kernel() -> Any:
+    """Lazily compile and return the Triton LightGBM tree-ensemble kernel, or None if unavailable."""
+    global _TRITON_LGBM_KERNEL, _TRITON_AVAILABLE
+    if _TRITON_AVAILABLE is False:
+        return None
+    if _TRITON_LGBM_KERNEL is not None:
+        return _TRITON_LGBM_KERNEL
+    try:
+        if not os.environ.get("TRITON_CACHE_DIR"):
+            default_cache = Path.home() / ".triton"
+            try:
+                default_cache.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                os.environ["TRITON_CACHE_DIR"] = "/tmp/triton_cache"
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _lgbm_predict_kernel(
+            X_ptr,
+            stride_n,
+            feat_ptr,
+            thr_ptr,
+            flags_ptr,
+            lc_ptr,
+            rc_ptr,
+            leaf_ptr,
+            out_ptr,
+            N,
+            n_trees,
+            max_nodes,
+            max_depth: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+            TREES_PER_BLOCK: tl.constexpr,
+        ):
+            pid_n = tl.program_id(0)
+            pid_tg = tl.program_id(1)
+            offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+            mask = offs_n < N
+            t_start = pid_tg * TREES_PER_BLOCK
+            t_end = tl.minimum(t_start + TREES_PER_BLOCK, n_trees)
+            acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+            for t in range(t_start, t_end):
+                base = t * max_nodes
+                node = tl.zeros((BLOCK_N,), dtype=tl.int32)
+                for _ in tl.static_range(max_depth):
+                    idx = base + node
+                    fi = tl.load(feat_ptr + idx)
+                    v = tl.load(X_ptr + offs_n * stride_n + fi, mask=mask, other=0.0)
+                    thr = tl.load(thr_ptr + idx)
+                    flags = tl.load(flags_ptr + idx)
+                    is_nan = v != v
+                    nm = (flags & 1) != 0
+                    dl = (flags & 2) != 0
+                    v_eff = tl.where(is_nan & (~nm), 0.0, v)
+                    go_left = tl.where(is_nan & nm, dl, v_eff <= thr)
+                    lc = tl.load(lc_ptr + idx)
+                    rc = tl.load(rc_ptr + idx)
+                    node = tl.where(go_left, lc, rc)
+                acc += tl.load(leaf_ptr + base + node)
+            tl.atomic_add(out_ptr + offs_n, acc, mask=mask)
+
+        _TRITON_LGBM_KERNEL = (_lgbm_predict_kernel, triton)
+        _TRITON_AVAILABLE = True
+        return _TRITON_LGBM_KERNEL
+    except Exception:
+        _TRITON_AVAILABLE = False
+        return None
+
+
+class TorchLGBMPredictor:
+    """GPU-accelerated LightGBM tree-ensemble predictor using Triton (with PyTorch fallback)."""
+
+    def __init__(self, booster: lgb.Booster, device: torch.device) -> None:
+        self.booster = booster
+        self.device = device
+        dump = booster.dump_model()
+        self.average_output = bool(dump.get("average_output", False))
+        trees = dump.get("tree_info", [])
+        self.n_trees = len(trees)
+        self._supported = True
+        self.max_nodes = 1
+        self.max_depth = 0
+
+        if self.n_trees == 0:
+            return
+
+        flat: list[tuple[list[tuple[int, float, int, int, int, float]], int]] = []
+        for t_info in trees:
+            nodes: list[tuple[int, float, int, int, int, float] | None] = []
+
+            def _dfs(node: dict[str, Any], depth: int) -> tuple[int, int]:
+                idx = len(nodes)
+                nodes.append(None)
+                if "leaf_index" in node:
+                    nodes[idx] = (0, 0.0, 0, idx, idx, float(node["leaf_value"]))
+                    return idx, depth
+                if node.get("decision_type", "<=") != "<=":
+                    self._supported = False
+                    return idx, depth
+                lc, ld = _dfs(node["left_child"], depth + 1)
+                rc, rd = _dfs(node["right_child"], depth + 1)
+                nm = 1 if (node.get("missing_type") == "NaN") else 0
+                dl = 2 if bool(node.get("default_left", False)) else 0
+                nodes[idx] = (
+                    int(node["split_feature"]),
+                    float(node["threshold"]),
+                    nm | dl,
+                    lc,
+                    rc,
+                    0.0,
+                )
+                return idx, max(ld, rd)
+
+            _, md = _dfs(t_info["tree_structure"], 0)
+            if not self._supported:
+                return
+            flat.append(([n for n in nodes if n is not None], md))
+
+        self.max_nodes = max(len(n) for n, _ in flat)
+        self.max_depth = max(md for _, md in flat)
+
+        feat_idx = torch.zeros((self.n_trees, self.max_nodes), dtype=torch.int32)
+        threshold = torch.zeros((self.n_trees, self.max_nodes), dtype=torch.float32)
+        flags_t = torch.zeros((self.n_trees, self.max_nodes), dtype=torch.int32)
+        left_child = torch.zeros((self.n_trees, self.max_nodes), dtype=torch.int32)
+        right_child = torch.zeros((self.n_trees, self.max_nodes), dtype=torch.int32)
+        leaf_value = torch.zeros((self.n_trees, self.max_nodes), dtype=torch.float32)
+
+        for ti, (nodes, _) in enumerate(flat):
+            for ni, (fi, thr, fl, lc, rc, lv) in enumerate(nodes):
+                feat_idx[ti, ni] = fi
+                threshold[ti, ni] = thr
+                flags_t[ti, ni] = fl
+                left_child[ti, ni] = lc
+                right_child[ti, ni] = rc
+                leaf_value[ti, ni] = lv
+
+        self.feat_idx = feat_idx.to(device)
+        self.threshold = threshold.to(device)
+        self.flags_t = flags_t.to(device)
+        self.left_child = left_child.to(device)
+        self.right_child = right_child.to(device)
+        self.leaf_value = leaf_value.to(device)
+
+    def predict_tensor(self, X: torch.Tensor, chunk_size: int = 65536) -> torch.Tensor:
+        """Predict `(N,)` float32 values for `(N, F)` float32 tensor `X` on `self.device`."""
+        n_rows = int(X.shape[0])
+        if self.n_trees == 0:
+            return torch.zeros(n_rows, dtype=torch.float32, device=X.device)
+        if not self._supported:
+            pred_np = self.booster.predict(X.detach().cpu().numpy()).astype(np.float32)
+            return torch.from_numpy(pred_np).to(X.device)
+
+        if X.is_cuda:
+            triton_pair = _get_triton_lgbm_kernel()
+            if triton_pair is not None:
+                kernel, triton = triton_pair
+                X_c = X if X.is_contiguous() else X.contiguous()
+                out = torch.zeros(n_rows, dtype=torch.float32, device=X.device)
+                trees_per_block = 16
+                grid = (triton.cdiv(n_rows, 128), triton.cdiv(self.n_trees, trees_per_block))
+                kernel[grid](
+                    X_c,
+                    X_c.stride(0),
+                    self.feat_idx,
+                    self.threshold,
+                    self.flags_t,
+                    self.left_child,
+                    self.right_child,
+                    self.leaf_value,
+                    out,
+                    n_rows,
+                    self.n_trees,
+                    self.max_nodes,
+                    max_depth=max(1, self.max_depth),
+                    BLOCK_N=128,
+                    TREES_PER_BLOCK=trees_per_block,
+                )
+                if self.average_output:
+                    out /= float(self.n_trees)
+                return out
+
+        # Pure PyTorch fallback
+        feat_l = self.feat_idx.long()
+        lc_l = self.left_child.long()
+        rc_l = self.right_child.long()
+        nm_t = (self.flags_t & 1) != 0
+        dl_t = (self.flags_t & 2) != 0
+        t_ids = torch.arange(self.n_trees, dtype=torch.int64, device=X.device).unsqueeze(0)
+        out = torch.empty(n_rows, dtype=torch.float32, device=X.device)
+        for s in range(0, n_rows, chunk_size):
+            e = min(s + chunk_size, n_rows)
+            Xb = X[s:e]
+            node = torch.zeros((e - s, self.n_trees), dtype=torch.int64, device=X.device)
+            for _ in range(self.max_depth):
+                v = torch.gather(Xb, 1, feat_l[t_ids, node])
+                is_nan = torch.isnan(v)
+                nm = nm_t[t_ids, node]
+                dl = dl_t[t_ids, node]
+                thr = self.threshold[t_ids, node]
+                v_eff = torch.where(is_nan & (~nm), 0.0, v)
+                go_left = torch.where(is_nan & nm, dl, v_eff <= thr)
+                node = torch.where(go_left, lc_l[t_ids, node], rc_l[t_ids, node])
+            out[s:e] = self.leaf_value[t_ids, node].sum(dim=1)
+        if self.average_output:
+            out /= float(self.n_trees)
+        return out
+
 
 def _log_progress(plog: Path, msg: str, mode: str = "a") -> None:
     try:
@@ -174,6 +387,188 @@ def _extract_day_land_dict(
             if name in needed_base and j < doy_arr.shape[1]:
                 out[name] = np.full(n_land, float(doy_arr[t_clip, j]), dtype=np.float32)
     return out
+
+
+def _run_lgbm_feature_and_predict_gpu(
+    *,
+    dev: torch.device,
+    t_total: int,
+    h: int,
+    w: int,
+    land_r: np.ndarray,
+    land_c: np.ndarray,
+    sources: list[dict[str, Any]],
+    doy_arr: np.ndarray | None,
+    doy_names: list[str],
+    x_cols: list[str],
+    pxanom_cols: list[str],
+    ewm_specs: list[tuple[str, int, str]],
+    ewm_targets: list[str],
+    needed_base: set[str],
+    sampled_set: set[int],
+    n_samp: int,
+    boosters: dict[int, lgb.Booster],
+    raw_lgbm_sampled: dict[int, np.ndarray],
+    plog: Path,
+) -> None:
+    """GPU-accelerated pxanom, causal EWM, and LightGBM tree-ensemble inference."""
+    n_land = len(land_r)
+    land_flat_t = torch.as_tensor(land_r.astype(np.int64) * w + land_c.astype(np.int64), dtype=torch.int64, device=dev)
+
+    # Spatial channel slots (excluding doy_names, which are scalar-per-day)
+    doy_set = set(doy_names) if doy_arr is not None else set()
+    all_spatial_needed = sorted((needed_base | set(pxanom_cols)) - doy_set)
+    slot_of = {name: i for i, name in enumerate(all_spatial_needed)}
+    n_slots = len(all_spatial_needed)
+
+    def _build_src_plan(target_names: set[str]) -> list[tuple[Any, list[int], torch.Tensor, torch.Tensor | None]]:
+        plan = []
+        for src in sources:
+            offs = src["offsets"]
+            ch_idx: list[int] = []
+            dst_idx: list[int] = []
+            ch_offs: list[float] = []
+            for j, name in enumerate(src["channels"]):
+                off_val = float(offs[j]) if offs is not None else 0.0
+                if name in target_names and name in slot_of:
+                    ch_idx.append(j)
+                    dst_idx.append(slot_of[name])
+                    ch_offs.append(off_val)
+                if name == "sm_surface" and "smap" in target_names and "smap" in slot_of:
+                    ch_idx.append(j)
+                    dst_idx.append(slot_of["smap"])
+                    ch_offs.append(off_val)
+            if ch_idx:
+                dst_t = torch.as_tensor(dst_idx, dtype=torch.int64, device=dev)
+                off_t = (
+                    torch.as_tensor(ch_offs, dtype=torch.float32, device=dev).unsqueeze(1)
+                    if any(v != 0.0 for v in ch_offs)
+                    else None
+                )
+                plan.append((src["mm"], ch_idx, dst_t, off_t))
+        return plan
+
+    def _load_day_slots(
+        t_val: int,
+        plan: list[tuple[Any, list[int], torch.Tensor, torch.Tensor | None]],
+        buf: torch.Tensor,
+    ) -> None:
+        buf.fill_(float("nan"))
+        for mm, ch_idx, dst_t, off_t in plan:
+            arr_np = np.asarray(mm[t_val, ch_idx])
+            t_gpu = torch.from_numpy(arr_np).to(dev, non_blocking=True).reshape(len(ch_idx), h * w)[:, land_flat_t].float()
+            if off_t is not None:
+                t_gpu = t_gpu + off_t
+            buf[dst_t] = t_gpu
+        if doy_arr is not None:
+            t_clip = min(max(t_val, 0), len(doy_arr) - 1)
+            for j, name in enumerate(doy_names):
+                if name in slot_of and j < doy_arr.shape[1]:
+                    buf[slot_of[name]].fill_(float(doy_arr[t_clip, j]))
+
+    day_buf = torch.empty((max(1, n_slots), n_land), dtype=torch.float32, device=dev)
+
+    # Pass 1: pixel means for *_pxanom
+    px_mean_gpu: torch.Tensor | None = None
+    if pxanom_cols:
+        px_plan = _build_src_plan(set(pxanom_cols))
+        px_slot_idx = torch.as_tensor([slot_of[b] for b in pxanom_cols if b in slot_of], dtype=torch.int64, device=dev)
+        px_sum = torch.zeros((len(px_slot_idx), n_land), dtype=torch.float64, device=dev)
+        px_cnt = torch.zeros((len(px_slot_idx), n_land), dtype=torch.int32, device=dev)
+        _log_progress(plog, f"[lgbm-prep][GPU] Computing pixel means across {t_total} days for {len(pxanom_cols)} pxanom cols...")
+        with torch.inference_mode():
+            for t_val in range(t_total):
+                _load_day_slots(t_val, px_plan, day_buf)
+                vals = day_buf[px_slot_idx]
+                fin = torch.isfinite(vals)
+                px_sum += torch.where(fin, vals.double(), 0.0)
+                px_cnt += fin.int()
+            px_mean_gpu = torch.where(px_cnt > 0, px_sum / px_cnt.clamp(min=1), 0.0).float()
+        del px_sum, px_cnt
+
+    # Pass 2: causal EWM + feature assembly + GPU LightGBM inference
+    infer_plan = _build_src_plan(needed_base)
+    predictors = {k: TorchLGBMPredictor(b, device=dev) for k, b in boosters.items()}
+
+    ewm_target_slots = [slot_of[b] for b in ewm_targets if b in slot_of]
+    ewm_target_pos = {b: i for i, b in enumerate(ewm_targets) if b in slot_of}
+    n_ewm_t = len(ewm_target_slots)
+    n_spans = len(EWM_SPANS)
+    span_pos = {sp: i for i, sp in enumerate(EWM_SPANS)}
+    if n_ewm_t > 0:
+        ewm_target_slot_t = torch.as_tensor(ewm_target_slots, dtype=torch.int64, device=dev)
+        ewm_num = torch.zeros((n_ewm_t, n_spans, n_land), dtype=torch.float32, device=dev)
+        ewm_den = torch.zeros((n_ewm_t, n_spans, n_land), dtype=torch.float32, device=dev)
+        one_m_t = torch.tensor([1.0 - 2.0 / (sp + 1.0) for sp in EWM_SPANS], dtype=torch.float32, device=dev).view(1, n_spans, 1)
+    else:
+        ewm_target_slot_t = None
+        ewm_num = None
+        ewm_den = None
+        one_m_t = None
+
+    col_to_idx = {c: i for i, c in enumerate(x_cols)}
+    base_dst = [j for c, j in col_to_idx.items() if c in slot_of]
+    base_src = [slot_of[c] for c in col_to_idx if c in slot_of]
+    base_dst_t = torch.as_tensor(base_dst, dtype=torch.int64, device=dev) if base_dst else None
+    base_src_t = torch.as_tensor(base_src, dtype=torch.int64, device=dev) if base_src else None
+
+    doy_dst_list: list[tuple[int, int]] = []
+    if doy_arr is not None:
+        for j_d, name in enumerate(doy_names):
+            if name in col_to_idx and j_d < doy_arr.shape[1]:
+                doy_dst_list.append((col_to_idx[name], j_d))
+
+    px_dst = [col_to_idx[f"{b}_pxanom"] for b in pxanom_cols if f"{b}_pxanom" in col_to_idx and b in slot_of]
+    px_mean_rows = [i for i, b in enumerate(pxanom_cols) if f"{b}_pxanom" in col_to_idx and b in slot_of]
+    px_src_slots = [slot_of[b] for b in pxanom_cols if f"{b}_pxanom" in col_to_idx and b in slot_of]
+    px_dst_t = torch.as_tensor(px_dst, dtype=torch.int64, device=dev) if px_dst else None
+    px_mean_rows_t = torch.as_tensor(px_mean_rows, dtype=torch.int64, device=dev) if px_mean_rows else None
+    px_src_slots_t = torch.as_tensor(px_src_slots, dtype=torch.int64, device=dev) if px_src_slots else None
+
+    ewm_dst = []
+    ewm_flat = []
+    for b, sp, cname in ewm_specs:
+        if cname in col_to_idx and b in ewm_target_pos and sp in span_pos:
+            ewm_dst.append(col_to_idx[cname])
+            ewm_flat.append(ewm_target_pos[b] * n_spans + span_pos[sp])
+    ewm_dst_t = torch.as_tensor(ewm_dst, dtype=torch.int64, device=dev) if ewm_dst else None
+    ewm_flat_t = torch.as_tensor(ewm_flat, dtype=torch.int64, device=dev) if ewm_flat else None
+
+    X_gpu = torch.empty((n_land, len(x_cols)), dtype=torch.float32, device=dev)
+    samp_pos = 0
+    _log_progress(plog, f"[lgbm-infer][GPU] Streaming causal EWM & predicting {n_samp} sampled days...")
+    with torch.inference_mode():
+        for t_val in range(t_total):
+            _load_day_slots(t_val, infer_plan, day_buf)
+            if ewm_target_slot_t is not None and ewm_num is not None and ewm_den is not None and one_m_t is not None:
+                v_ewm = day_buf[ewm_target_slot_t]
+                fin_ewm = torch.isfinite(v_ewm).unsqueeze(1)
+                v_clean = torch.where(fin_ewm, v_ewm.unsqueeze(1), 0.0)
+                ewm_num = torch.where(fin_ewm, one_m_t * ewm_num + v_clean, ewm_num)
+                ewm_den = torch.where(fin_ewm, one_m_t * ewm_den + 1.0, ewm_den)
+
+            if t_val in sampled_set:
+                X_gpu.fill_(float("nan"))
+                if base_dst_t is not None and base_src_t is not None:
+                    X_gpu[:, base_dst_t] = day_buf[base_src_t].T
+                if doy_arr is not None and doy_dst_list:
+                    t_clip = min(max(t_val, 0), len(doy_arr) - 1)
+                    for col_j, doy_j in doy_dst_list:
+                        X_gpu[:, col_j] = float(doy_arr[t_clip, doy_j])
+                if px_dst_t is not None and px_mean_gpu is not None and px_mean_rows_t is not None and px_src_slots_t is not None:
+                    X_gpu[:, px_dst_t] = (day_buf[px_src_slots_t] - px_mean_gpu[px_mean_rows_t]).T
+                if ewm_dst_t is not None and ewm_flat_t is not None and ewm_num is not None and ewm_den is not None:
+                    ewm_val = torch.where(ewm_den > 0.0, ewm_num / ewm_den.clamp(min=1e-12), float("nan"))
+                    X_gpu[:, ewm_dst_t] = ewm_val.reshape(n_ewm_t * n_spans, n_land)[ewm_flat_t].T
+
+                for k, pred_fn in predictors.items():
+                    raw_lgbm_sampled[k][samp_pos] = pred_fn.predict_tensor(X_gpu).half().cpu().numpy()
+                samp_pos += 1
+                if samp_pos % 100 == 0 or samp_pos == n_samp:
+                    _log_progress(plog, f"[lgbm-infer][GPU] [{samp_pos}/{n_samp} | {100.0 * samp_pos / n_samp:.1f}%]")
+
+    del day_buf, px_mean_gpu, ewm_num, ewm_den, X_gpu, predictors, land_flat_t
+    torch.cuda.empty_cache()
 
 
 def _evaluate_six_gates(
@@ -384,70 +779,93 @@ def run_fullmap_promotion_gate(
     needed_base.update(pxanom_cols)
     needed_base.update(ewm_targets)
 
-    px_sum = {b: np.zeros(n_land, dtype=np.float64) for b in pxanom_cols}
-    px_cnt = {b: np.zeros(n_land, dtype=np.int32) for b in pxanom_cols}
+    raw_lgbm_sampled = {k: np.empty((n_samp, n_land), dtype=np.float16) for k in range(n_folds)}
+    if dev.type == "cuda":
+        _run_lgbm_feature_and_predict_gpu(
+            dev=dev,
+            t_total=t_total,
+            h=h,
+            w=w,
+            land_r=land_r,
+            land_c=land_c,
+            sources=sources,
+            doy_arr=doy_arr,
+            doy_names=doy_names,
+            x_cols=x_cols,
+            pxanom_cols=pxanom_cols,
+            ewm_specs=ewm_specs,
+            ewm_targets=ewm_targets,
+            needed_base=needed_base,
+            sampled_set=sampled_set,
+            n_samp=n_samp,
+            boosters=boosters,
+            raw_lgbm_sampled=raw_lgbm_sampled,
+            plog=plog,
+        )
+    else:
+        px_sum = {b: np.zeros(n_land, dtype=np.float64) for b in pxanom_cols}
+        px_cnt = {b: np.zeros(n_land, dtype=np.int32) for b in pxanom_cols}
 
-    _log_progress(plog, f"[lgbm-prep] Computing pixel means across {t_total} days for {len(pxanom_cols)} pxanom cols...")
-    for t_val in range(t_total):
-        day_d = _extract_day_land_dict(t_val, sources, doy_arr, doy_names, land_r, land_c, set(pxanom_cols))
-        for b in pxanom_cols:
-            if b in day_d:
+        _log_progress(plog, f"[lgbm-prep] Computing pixel means across {t_total} days for {len(pxanom_cols)} pxanom cols...")
+        for t_val in range(t_total):
+            day_d = _extract_day_land_dict(t_val, sources, doy_arr, doy_names, land_r, land_c, set(pxanom_cols))
+            for b in pxanom_cols:
+                if b in day_d:
+                    v = day_d[b]
+                    fin = np.isfinite(v)
+                    px_sum[b][fin] += v[fin]
+                    px_cnt[b][fin] += 1
+        px_mean = {b: np.where(px_cnt[b] > 0, px_sum[b] / np.maximum(px_cnt[b], 1), 0.0).astype(np.float32) for b in pxanom_cols}
+
+        # Causal EWM state per (target, span)
+        ewm_num: dict[tuple[str, int], np.ndarray] = {}
+        ewm_den: dict[tuple[str, int], np.ndarray] = {}
+        for b, sp, _ in ewm_specs:
+            ewm_num[(b, sp)] = np.zeros(n_land, dtype=np.float32)
+            ewm_den[(b, sp)] = np.zeros(n_land, dtype=np.float32)
+
+        col_to_idx = {c: i for i, c in enumerate(x_cols)}
+        X_buf = np.full((n_land, len(x_cols)), np.nan, dtype=np.float32)
+
+        samp_pos = 0
+        _log_progress(plog, f"[lgbm-infer] Streaming causal EWM & predicting {n_samp} sampled days...")
+        for t_val in range(t_total):
+            day_d = _extract_day_land_dict(t_val, sources, doy_arr, doy_names, land_r, land_c, needed_base)
+            for b in ewm_targets:
+                if b not in day_d:
+                    continue
                 v = day_d[b]
                 fin = np.isfinite(v)
-                px_sum[b][fin] += v[fin]
-                px_cnt[b][fin] += 1
-    px_mean = {b: np.where(px_cnt[b] > 0, px_sum[b] / np.maximum(px_cnt[b], 1), 0.0).astype(np.float32) for b in pxanom_cols}
-
-    # Causal EWM state per (target, span)
-    ewm_num: dict[tuple[str, int], np.ndarray] = {}
-    ewm_den: dict[tuple[str, int], np.ndarray] = {}
-    for b, sp, _ in ewm_specs:
-        ewm_num[(b, sp)] = np.zeros(n_land, dtype=np.float32)
-        ewm_den[(b, sp)] = np.zeros(n_land, dtype=np.float32)
-
-    raw_lgbm_sampled = {k: np.empty((n_samp, n_land), dtype=np.float16) for k in range(n_folds)}
-    col_to_idx = {c: i for i, c in enumerate(x_cols)}
-    X_buf = np.full((n_land, len(x_cols)), np.nan, dtype=np.float32)
-
-    samp_pos = 0
-    _log_progress(plog, f"[lgbm-infer] Streaming causal EWM & predicting {n_samp} sampled days...")
-    for t_val in range(t_total):
-        day_d = _extract_day_land_dict(t_val, sources, doy_arr, doy_names, land_r, land_c, needed_base)
-        for b in ewm_targets:
-            if b not in day_d:
-                continue
-            v = day_d[b]
-            fin = np.isfinite(v)
-            for sp in EWM_SPANS:
-                if (b, sp) not in ewm_num:
-                    continue
-                alpha = np.float32(2.0 / (sp + 1.0))
-                one_m = np.float32(1.0 - alpha)
-                num = ewm_num[(b, sp)]
-                den = ewm_den[(b, sp)]
-                num[fin] = one_m * num[fin] + v[fin]
-                den[fin] = one_m * den[fin] + np.float32(1.0)
-
-        if t_val in sampled_set:
-            X_buf.fill(np.nan)
-            for c, j in col_to_idx.items():
-                if c in day_d:
-                    X_buf[:, j] = day_d[c]
-            for b in pxanom_cols:
-                cname = f"{b}_pxanom"
-                if cname in col_to_idx and b in day_d:
-                    X_buf[:, col_to_idx[cname]] = day_d[b] - px_mean[b]
-            for b, sp, cname in ewm_specs:
-                if cname in col_to_idx:
-                    den = ewm_den[(b, sp)]
+                for sp in EWM_SPANS:
+                    if (b, sp) not in ewm_num:
+                        continue
+                    alpha = np.float32(2.0 / (sp + 1.0))
+                    one_m = np.float32(1.0 - alpha)
                     num = ewm_num[(b, sp)]
-                    X_buf[:, col_to_idx[cname]] = np.where(den > 0.0, num / np.maximum(den, 1e-12), np.nan)
+                    den = ewm_den[(b, sp)]
+                    num[fin] = one_m * num[fin] + v[fin]
+                    den[fin] = one_m * den[fin] + np.float32(1.0)
 
-            for k in range(n_folds):
-                raw_lgbm_sampled[k][samp_pos] = boosters[k].predict(X_buf).astype(np.float16)
-            samp_pos += 1
-            if samp_pos % 100 == 0 or samp_pos == n_samp:
-                _log_progress(plog, f"[lgbm-infer] [{samp_pos}/{n_samp} | {100.0 * samp_pos / n_samp:.1f}%]")
+            if t_val in sampled_set:
+                X_buf.fill(np.nan)
+                for c, j in col_to_idx.items():
+                    if c in day_d:
+                        X_buf[:, j] = day_d[c]
+                for b in pxanom_cols:
+                    cname = f"{b}_pxanom"
+                    if cname in col_to_idx and b in day_d:
+                        X_buf[:, col_to_idx[cname]] = day_d[b] - px_mean[b]
+                for b, sp, cname in ewm_specs:
+                    if cname in col_to_idx:
+                        den = ewm_den[(b, sp)]
+                        num = ewm_num[(b, sp)]
+                        X_buf[:, col_to_idx[cname]] = np.where(den > 0.0, num / np.maximum(den, 1e-12), np.nan)
+
+                for k in range(n_folds):
+                    raw_lgbm_sampled[k][samp_pos] = boosters[k].predict(X_buf).astype(np.float16)
+                samp_pos += 1
+                if samp_pos % 100 == 0 or samp_pos == n_samp:
+                    _log_progress(plog, f"[lgbm-infer] [{samp_pos}/{n_samp} | {100.0 * samp_pos / n_samp:.1f}%]")
 
     # 3. U-Net full-grid inference + 9 km & porosity evaluation per fold
     mu_unet_maps: dict[int, np.ndarray] = {}

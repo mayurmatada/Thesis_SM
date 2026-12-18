@@ -144,6 +144,136 @@ class TestExp05aHybrid(unittest.TestCase):
             self.assertEqual(Path(rep["preds_dir"]), cv5_dir)
             self.assertTrue((odir / "exp05a_report.json").exists())
 
+    def test_torch_lgbm_predictor_parity_cpu_and_cuda(self) -> None:
+        import lightgbm as lgb
+        import torch
+        from thesis_sm.eval.exp05a_fullmap_gate import TorchLGBMPredictor
+
+        rng = np.random.default_rng(123)
+        X_tr = rng.normal(size=(400, 12)).astype(np.float32)
+        # Leave some cols without NaNs (missing_type='None') and some with NaNs (missing_type='NaN')
+        X_tr[rng.random((400, 12)) < 0.15] = np.nan
+        X_tr[:, 0] = rng.normal(size=400).astype(np.float32)
+        y_tr = 0.5 * np.nan_to_num(X_tr[:, 0]) - 0.3 * np.nan_to_num(X_tr[:, 1]) + 0.1 * rng.normal(size=400)
+
+        reg = lgb.LGBMRegressor(n_estimators=25, num_leaves=15, min_child_samples=5, random_state=0, verbose=-1)
+        reg.fit(X_tr, y_tr)
+        booster = reg.booster_
+
+        X_te = rng.normal(size=(300, 12)).astype(np.float32)
+        X_te[rng.random((300, 12)) < 0.2] = np.nan
+        y_ref = booster.predict(X_te).astype(np.float32)
+
+        devices = [torch.device("cpu")]
+        if torch.cuda.is_available():
+            devices.append(torch.device("cuda"))
+        for dev in devices:
+            pred = TorchLGBMPredictor(booster, device=dev)
+            y_got = pred.predict_tensor(torch.from_numpy(X_te).to(dev)).cpu().numpy()
+            np.testing.assert_allclose(y_got, y_ref, rtol=1e-5, atol=1e-5)
+
+    def test_gpu_lgbm_feature_and_predict_matches_cpu(self) -> None:
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+        import lightgbm as lgb
+        from thesis_sm.eval.exp05a_fullmap_gate import (
+            _extract_day_land_dict,
+            _run_lgbm_feature_and_predict_gpu,
+        )
+        from thesis_sm.modeling.exp05a_anomaly_lgbm import EWM_SPANS
+
+        rng = np.random.default_rng(99)
+        t_total, h, w = 12, 4, 5
+        valid_mask = np.ones((h, w), dtype=bool)
+        valid_mask[0, 0] = False
+        land_r, land_c = np.where(valid_mask)
+        n_land = len(land_r)
+
+        mm_data = rng.normal(size=(t_total, 2, h, w)).astype(np.float16)
+        mm_data[3, 0, 1, 2] = np.nan
+        sources = [{"mm": mm_data, "channels": ["sm_surface", "prcp"], "offsets": np.array([0.05, 0.0], dtype=np.float32)}]
+        doy_arr = rng.uniform(-1.0, 1.0, size=(t_total, 2)).astype(np.float32)
+        doy_names = ["sin_doy", "cos_doy"]
+        x_cols = ["smap", "prcp", "sin_doy", "prcp_pxanom", "smap_ewm3", "prcp_ewm7"]
+        pxanom_cols = ["prcp"]
+        ewm_specs = [("smap", 3, "smap_ewm3"), ("prcp", 7, "prcp_ewm7")]
+        ewm_targets = ["prcp", "smap"]
+        needed_base = {"smap", "prcp", "sin_doy"}
+        sampled_set = {2, 5, 11}
+        n_samp = len(sampled_set)
+
+        X_fit = rng.normal(size=(200, len(x_cols))).astype(np.float32)
+        y_fit = 0.2 * X_fit[:, 0] - 0.1 * X_fit[:, 3] + 0.05 * rng.normal(size=200)
+        reg = lgb.LGBMRegressor(n_estimators=10, num_leaves=7, min_child_samples=5, random_state=1, verbose=-1)
+        reg.fit(X_fit, y_fit)
+        boosters = {0: reg.booster_}
+
+        # CPU reference
+        px_sum = {b: np.zeros(n_land, dtype=np.float64) for b in pxanom_cols}
+        px_cnt = {b: np.zeros(n_land, dtype=np.int32) for b in pxanom_cols}
+        for t_val in range(t_total):
+            day_d = _extract_day_land_dict(t_val, sources, doy_arr, doy_names, land_r, land_c, set(pxanom_cols))
+            for b in pxanom_cols:
+                v = day_d[b]
+                fin = np.isfinite(v)
+                px_sum[b][fin] += v[fin]
+                px_cnt[b][fin] += 1
+        px_mean = {b: np.where(px_cnt[b] > 0, px_sum[b] / np.maximum(px_cnt[b], 1), 0.0).astype(np.float32) for b in pxanom_cols}
+        ewm_num = {(b, sp): np.zeros(n_land, dtype=np.float32) for b, sp, _ in ewm_specs}
+        ewm_den = {(b, sp): np.zeros(n_land, dtype=np.float32) for b, sp, _ in ewm_specs}
+        col_to_idx = {c: i for i, c in enumerate(x_cols)}
+        X_buf = np.full((n_land, len(x_cols)), np.nan, dtype=np.float32)
+        cpu_out = {0: np.empty((n_samp, n_land), dtype=np.float16)}
+        samp_pos = 0
+        for t_val in range(t_total):
+            day_d = _extract_day_land_dict(t_val, sources, doy_arr, doy_names, land_r, land_c, needed_base)
+            for b in ewm_targets:
+                v = day_d[b]
+                fin = np.isfinite(v)
+                for sp in EWM_SPANS:
+                    if (b, sp) not in ewm_num:
+                        continue
+                    one_m = np.float32(1.0 - 2.0 / (sp + 1.0))
+                    ewm_num[(b, sp)][fin] = one_m * ewm_num[(b, sp)][fin] + v[fin]
+                    ewm_den[(b, sp)][fin] = one_m * ewm_den[(b, sp)][fin] + np.float32(1.0)
+            if t_val in sampled_set:
+                X_buf.fill(np.nan)
+                for c, j in col_to_idx.items():
+                    if c in day_d:
+                        X_buf[:, j] = day_d[c]
+                for b in pxanom_cols:
+                    X_buf[:, col_to_idx[f"{b}_pxanom"]] = day_d[b] - px_mean[b]
+                for b, sp, cname in ewm_specs:
+                    den = ewm_den[(b, sp)]
+                    X_buf[:, col_to_idx[cname]] = np.where(den > 0.0, ewm_num[(b, sp)] / np.maximum(den, 1e-12), np.nan)
+                cpu_out[0][samp_pos] = boosters[0].predict(X_buf).astype(np.float16)
+                samp_pos += 1
+
+        gpu_out = {0: np.empty((n_samp, n_land), dtype=np.float16)}
+        _run_lgbm_feature_and_predict_gpu(
+            dev=torch.device("cuda"),
+            t_total=t_total,
+            h=h,
+            w=w,
+            land_r=land_r,
+            land_c=land_c,
+            sources=sources,
+            doy_arr=doy_arr,
+            doy_names=doy_names,
+            x_cols=x_cols,
+            pxanom_cols=pxanom_cols,
+            ewm_specs=ewm_specs,
+            ewm_targets=ewm_targets,
+            needed_base=needed_base,
+            sampled_set=sampled_set,
+            n_samp=n_samp,
+            boosters=boosters,
+            raw_lgbm_sampled=gpu_out,
+            plog=Path("/tmp/test_gpu_gate.log"),
+        )
+        np.testing.assert_allclose(gpu_out[0].astype(np.float32), cpu_out[0].astype(np.float32), rtol=1e-3, atol=1e-3)
+
 
 if __name__ == "__main__":
     unittest.main()

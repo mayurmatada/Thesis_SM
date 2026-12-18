@@ -897,6 +897,7 @@ class PixelZTemporalDataset:
         scalers_path: str | Path | None = None,
         pixel_clim_path: str | Path | None = None,
         shared_ram_source: "PixelZTemporalDataset | None" = None,
+        load_ground_obs: bool = True,
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -1288,16 +1289,19 @@ class PixelZTemporalDataset:
             self.extra_feature_channels = tuple(all_extra_ch)
 
         # Build sparse per-day ground observation lookup from ground_station_obs.parquet
-        obs_path = self.downscale_dir / "ground_station_obs.parquet"
-        df_obs = pd.read_parquet(obs_path)
-        if "soil_moisture" in df_obs.columns and "obs" not in df_obs.columns:
-            df_obs = df_obs.rename(columns={"soil_moisture": "obs"})
-        df_sub = df_obs[df_obs["fold"].isin(self.allowed_folds)].copy()
-        if self.allowed_time_indices is not None:
-            df_sub = df_sub[df_sub["time_idx"].isin(self.allowed_time_indices)]
-        if not df_sub.empty:
-            ok_land = self.fold_mask[df_sub["row"].to_numpy(np.int64), df_sub["col"].to_numpy(np.int64)]
-            df_sub = df_sub[ok_land].reset_index(drop=True)
+        if load_ground_obs:
+            obs_path = self.downscale_dir / "ground_station_obs.parquet"
+            df_obs = pd.read_parquet(obs_path)
+            if "soil_moisture" in df_obs.columns and "obs" not in df_obs.columns:
+                df_obs = df_obs.rename(columns={"soil_moisture": "obs"})
+            df_sub = df_obs[df_obs["fold"].isin(self.allowed_folds)].copy()
+            if self.allowed_time_indices is not None:
+                df_sub = df_sub[df_sub["time_idx"].isin(self.allowed_time_indices)]
+            if not df_sub.empty:
+                ok_land = self.fold_mask[df_sub["row"].to_numpy(np.int64), df_sub["col"].to_numpy(np.int64)]
+                df_sub = df_sub[ok_land].reset_index(drop=True)
+        else:
+            df_sub = pd.DataFrame()
 
         self.day_obs_all: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self.day_obs_diel: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
@@ -2481,6 +2485,7 @@ class PixelZGPUInputPreprocessor:
         device: torch.device | str,
         channels_last: bool = False,
         use_amp: bool = False,
+        shared_source: "PixelZGPUInputPreprocessor | None" = None,
     ) -> None:
         self.device = torch.device(device)
         self.ds = ds
@@ -2489,9 +2494,18 @@ class PixelZGPUInputPreprocessor:
         self.channels_last = bool(channels_last and self.device.type == "cuda")
         self.use_amp = bool(use_amp and self.device.type == "cuda")
 
-        self._zero = torch.zeros((), dtype=torch.float32, device=self.device)
-        self.valid_land_mask = torch.from_numpy(ds.valid_land_mask.copy()).view(1, 1, h, w).to(self.device)
-        self.theta_sat = torch.from_numpy(ds.theta_sat.copy()).view(1, 1, h, w).to(self.device)
+        reuse = shared_source if (shared_source is not None and shared_source.device == self.device) else None
+        self._zero = reuse._zero if reuse is not None else torch.zeros((), dtype=torch.float32, device=self.device)
+        self.valid_land_mask = (
+            reuse.valid_land_mask
+            if reuse is not None
+            else torch.from_numpy(ds.valid_land_mask.copy()).view(1, 1, h, w).to(self.device)
+        )
+        self.theta_sat = (
+            reuse.theta_sat
+            if reuse is not None
+            else torch.from_numpy(ds.theta_sat.copy()).view(1, 1, h, w).to(self.device)
+        )
         self.static_norm = torch.from_numpy(ds.static_norm.copy()).unsqueeze(0).to(self.device)  # (1, 8, H, W)
         self.prior_norm = torch.from_numpy(ds.prior_norm.copy()).unsqueeze(0).to(self.device)  # (1, 5, H, W)
         if self.channels_last:
@@ -2501,26 +2515,53 @@ class PixelZGPUInputPreprocessor:
             self.static_norm_cl = self.static_norm
             self.prior_norm_cl = self.prior_norm
 
-        self.clim_mean = torch.from_numpy(ds.clim_mean.copy()).unsqueeze(0).to(self.device)  # (1, 10, H, W)
-        self.clim_inv_std = torch.from_numpy((1.0 / ds.clim_std).astype(np.float32)).unsqueeze(0).to(self.device)
-
-        has_offsets = bool(np.any(ds.raw_offsets != 0.0))
-        self.raw_offsets = (
-            torch.tensor(ds.raw_offsets, dtype=torch.float32, device=self.device).view(1, -1, 1, 1, 1)
-            if has_offsets
-            else None
+        self.clim_mean = (
+            reuse.clim_mean
+            if reuse is not None
+            else torch.from_numpy(ds.clim_mean.copy()).unsqueeze(0).to(self.device)
+        )  # (1, 10, H, W)
+        self.clim_inv_std = (
+            reuse.clim_inv_std
+            if reuse is not None
+            else torch.from_numpy((1.0 / ds.clim_std).astype(np.float32)).unsqueeze(0).to(self.device)
         )
 
-        self.z_src_idx = torch.tensor(ds.z_src_idx, dtype=torch.int64, device=self.device)
-        self.z_log1p_mask = torch.tensor(ds.z_log1p_flags, dtype=torch.bool, device=self.device).view(1, -1, 1, 1, 1)
+        has_offsets = bool(np.any(ds.raw_offsets != 0.0))
+        if reuse is not None:
+            self.raw_offsets = reuse.raw_offsets
+        else:
+            self.raw_offsets = (
+                torch.tensor(ds.raw_offsets, dtype=torch.float32, device=self.device).view(1, -1, 1, 1, 1)
+                if has_offsets
+                else None
+            )
+
+        self.z_src_idx = (
+            reuse.z_src_idx if reuse is not None else torch.tensor(ds.z_src_idx, dtype=torch.int64, device=self.device)
+        )
+        self.z_log1p_mask = (
+            reuse.z_log1p_mask
+            if reuse is not None
+            else torch.tensor(ds.z_log1p_flags, dtype=torch.bool, device=self.device).view(1, -1, 1, 1, 1)
+        )
 
         if ds.doy_sin_cos is not None:
-            self.doy_table: torch.Tensor | None = torch.from_numpy(ds.doy_sin_cos.copy()).to(self.device)
+            self.doy_table: torch.Tensor | None = (
+                reuse.doy_table if reuse is not None else torch.from_numpy(ds.doy_sin_cos.copy()).to(self.device)
+            )
             sp_idx = list(ds.frc_spatial_idx)
-            self.frc_src_idx = torch.tensor(ds.frc_src_idx, dtype=torch.int64, device=self.device)
-            self.frc_log1p_mask = torch.tensor(
-                [ds.frc_log1p_flags[i] for i in sp_idx], dtype=torch.bool, device=self.device
-            ).view(1, -1, 1, 1, 1)
+            self.frc_src_idx = (
+                reuse.frc_src_idx
+                if reuse is not None
+                else torch.tensor(ds.frc_src_idx, dtype=torch.int64, device=self.device)
+            )
+            self.frc_log1p_mask = (
+                reuse.frc_log1p_mask
+                if reuse is not None
+                else torch.tensor(
+                    [ds.frc_log1p_flags[i] for i in sp_idx], dtype=torch.bool, device=self.device
+                ).view(1, -1, 1, 1, 1)
+            )
             self.frc_mean = torch.tensor(
                 [ds.frc_means[i] for i in sp_idx], dtype=torch.float32, device=self.device
             ).view(1, -1, 1, 1, 1)
@@ -2535,46 +2576,73 @@ class PixelZGPUInputPreprocessor:
             ).view(1, 2, 1, 1, 1)
         else:
             self.doy_table = None
-            self.frc_src_idx = torch.tensor(ds.frc_src_idx, dtype=torch.int64, device=self.device)
-            self.frc_log1p_mask = torch.tensor(ds.frc_log1p_flags, dtype=torch.bool, device=self.device).view(1, -1, 1, 1, 1)
+            self.frc_src_idx = (
+                reuse.frc_src_idx
+                if reuse is not None
+                else torch.tensor(ds.frc_src_idx, dtype=torch.int64, device=self.device)
+            )
+            self.frc_log1p_mask = (
+                reuse.frc_log1p_mask
+                if reuse is not None
+                else torch.tensor(ds.frc_log1p_flags, dtype=torch.bool, device=self.device).view(1, -1, 1, 1, 1)
+            )
             self.frc_mean = torch.tensor(ds.frc_means, dtype=torch.float32, device=self.device).view(1, -1, 1, 1, 1)
             self.frc_inv_std = torch.tensor(ds.frc_inv_stds, dtype=torch.float32, device=self.device).view(1, -1, 1, 1, 1)
             self.doy_mean = None
             self.doy_inv_std = None
 
         self.smap_raw_pos = int(ds.smap_raw_pos)
-        self.profile_weights = torch.from_numpy(ds.profile_weights.copy()).to(self.device)
-        self._ar_p = torch.arange(self.patch_size, dtype=torch.int64, device=self.device)
+        self.profile_weights = (
+            reuse.profile_weights
+            if reuse is not None
+            else torch.from_numpy(ds.profile_weights.copy()).to(self.device)
+        )
+        self._ar_p = (
+            reuse._ar_p if reuse is not None else torch.arange(self.patch_size, dtype=torch.int64, device=self.device)
+        )
 
         self.n_extra = len(ds.extra_feature_channels)
         if self.n_extra > 0:
-            self.extra_src_idx = torch.tensor(ds.extra_src_idx, dtype=torch.int64, device=self.device)
-            self.extra_log1p_mask = torch.tensor(ds.extra_log1p_flags, dtype=torch.bool, device=self.device).view(1, -1, 1, 1, 1)
+            self.extra_src_idx = (
+                reuse.extra_src_idx
+                if reuse is not None
+                else torch.tensor(ds.extra_src_idx, dtype=torch.int64, device=self.device)
+            )
+            self.extra_log1p_mask = (
+                reuse.extra_log1p_mask
+                if reuse is not None
+                else torch.tensor(ds.extra_log1p_flags, dtype=torch.bool, device=self.device).view(1, -1, 1, 1, 1)
+            )
             self.extra_mean = torch.tensor(ds.extra_means, dtype=torch.float32, device=self.device).view(1, -1, 1, 1, 1)
             self.extra_inv_std = torch.tensor(ds.extra_inv_stds, dtype=torch.float32, device=self.device).view(1, -1, 1, 1, 1)
-            pz_m_list = getattr(ds, "extra_pz_means", [])
-            pz_i_list = getattr(ds, "extra_pz_inv_stds", [])
-            self.has_extra_pz = any(m is not None for m in pz_m_list)
-            if self.has_extra_pz:
-                pz_m_full = np.stack(
-                    [
-                        m if m is not None else np.full((h, w), ds.extra_means[i], dtype=np.float32)
-                        for i, m in enumerate(pz_m_list)
-                    ],
-                    axis=0,
-                )
-                pz_i_full = np.stack(
-                    [
-                        inv_s if inv_s is not None else np.full((h, w), ds.extra_inv_stds[i], dtype=np.float32)
-                        for i, inv_s in enumerate(pz_i_list)
-                    ],
-                    axis=0,
-                )
-                self.extra_pz_mean = torch.from_numpy(pz_m_full).unsqueeze(0).to(self.device)  # (1, E, H, W)
-                self.extra_pz_inv_std = torch.from_numpy(pz_i_full).unsqueeze(0).to(self.device)
+            if reuse is not None and getattr(reuse, "n_extra", 0) == self.n_extra:
+                self.has_extra_pz = reuse.has_extra_pz
+                self.extra_pz_mean = reuse.extra_pz_mean
+                self.extra_pz_inv_std = reuse.extra_pz_inv_std
             else:
-                self.extra_pz_mean = None
-                self.extra_pz_inv_std = None
+                pz_m_list = getattr(ds, "extra_pz_means", [])
+                pz_i_list = getattr(ds, "extra_pz_inv_stds", [])
+                self.has_extra_pz = any(m is not None for m in pz_m_list)
+                if self.has_extra_pz:
+                    pz_m_full = np.stack(
+                        [
+                            m if m is not None else np.full((h, w), ds.extra_means[i], dtype=np.float32)
+                            for i, m in enumerate(pz_m_list)
+                        ],
+                        axis=0,
+                    )
+                    pz_i_full = np.stack(
+                        [
+                            inv_s if inv_s is not None else np.full((h, w), ds.extra_inv_stds[i], dtype=np.float32)
+                            for i, inv_s in enumerate(pz_i_list)
+                        ],
+                        axis=0,
+                    )
+                    self.extra_pz_mean = torch.from_numpy(pz_m_full).unsqueeze(0).to(self.device)  # (1, E, H, W)
+                    self.extra_pz_inv_std = torch.from_numpy(pz_i_full).unsqueeze(0).to(self.device)
+                else:
+                    self.extra_pz_mean = None
+                    self.extra_pz_inv_std = None
 
     def _normalize_extra(
         self,
