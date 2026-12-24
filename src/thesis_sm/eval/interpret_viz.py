@@ -262,14 +262,22 @@ def plot_mega_suite(
     npz_p = mdir / "mega_showcase_maps.npz"
     if npz_p.exists():
         npz = np.load(npz_p, allow_pickle=False)
-        panels = [(k, npz[k]) for k in ("d0_pred_phys", "d0_attn_scale0", "film_gamma_l2", "film_beta_l2") if k in npz]
+        keys = ("d0_pred_phys", "d0_attn_scale0", "film_gamma_l2", "d0_delta_mrms", "d0_delta_s1_sar", "d0_delta_swir", "d0_delta_static_film")
+        panels = [(k, npz[k]) for k in keys if k in npz]
         if panels:
-            fig, axes = plt.subplots(1, len(panels), figsize=(4.8 * len(panels), 4.5))
-            if len(panels) == 1:
-                axes = [axes]
-            for ax, (title, arr) in zip(axes, panels):
-                ax.imshow(arr, cmap=SM_CMAP if "pred" in title else "magma", origin="upper")
+            ncols = min(4, len(panels))
+            nrows = int(np.ceil(len(panels) / ncols))
+            fig, axes = plt.subplots(nrows, ncols, figsize=(4.5 * ncols, 4.0 * nrows))
+            axes_flat = np.atleast_1d(axes).ravel()
+            for ax, (title, arr) in zip(axes_flat, panels):
+                if "delta_" in title:
+                    vmax = max(1e-4, float(np.nanpercentile(np.abs(arr), 98)))
+                    ax.imshow(arr, cmap="RdBu_r", vmin=-vmax, vmax=vmax, origin="upper")
+                else:
+                    ax.imshow(arr, cmap=SM_CMAP if "pred" in title else "magma", origin="upper")
                 ax.set_title(title)
+                ax.axis("off")
+            for ax in axes_flat[len(panels) :]:
                 ax.axis("off")
             fig.suptitle(f"{region_title} MegaSMNet: Spatial Showcase & Internals", y=1.02)
             fig.tight_layout()

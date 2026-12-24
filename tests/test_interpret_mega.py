@@ -11,6 +11,7 @@ from thesis_sm.eval.interpret_mega import (
     MegaCenterPixelWrapper,
     _ablate_group_predictions,
     _radial_ring_masks,
+    _run_gradshap_chunked,
     extract_mega_internals,
 )
 from thesis_sm.models.mega_sm_net import MegaSMNet
@@ -63,13 +64,18 @@ class TestInterpretMega(unittest.TestCase):
         self.assertTrue(torch.isfinite(delta).all())
 
         gs = GradientShap(wrapper)
-        gs_attr = gs.attribute(
-            inputs=(x, xs),
-            baselines=(torch.zeros(2, 10, 16, 16), torch.zeros(2, 4, 16, 16)),
-            additional_forward_args=(sat,),
-            n_samples=4,
+        gs_attr = _run_gradshap_chunked(
+            gs,
+            x,
+            xs,
+            sat,
+            torch.zeros(2, 10, 16, 16),
+            torch.zeros(2, 4, 16, 16),
+            n_samples=6,
+            max_effective_batch=4,
         )
-        self.assertTrue(torch.isfinite(gs_attr[0]).all())
+        self.assertEqual(gs_attr.shape, x.shape)
+        self.assertTrue(torch.isfinite(gs_attr).all())
 
         # Radial ring masks partition the 16x16 patch
         rings = _radial_ring_masks(16)

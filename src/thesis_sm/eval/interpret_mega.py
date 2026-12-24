@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import time
 from pathlib import Path
@@ -172,6 +173,10 @@ def extract_mega_internals(
                 gamma_l2_sum = g_np if gamma_l2_sum is None else gamma_l2_sum + g_np
                 beta_l2_sum = b_np if beta_l2_sum is None else beta_l2_sum + b_np
                 n_film_folds += 1
+                del g_l2, b_l2, g_obj, b_obj, grad_g, grad_b, gamma, beta
+            del xs, s
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
 
     tau_vals = [r["tau_days"] for r in tau_records]
     tau_mean = float(np.mean(tau_vals)) if tau_vals else float("nan")
@@ -275,7 +280,52 @@ def _extract_patches_for_fold(
                     x_out[idx] = x_pad[bi, :, rr : rr + p, cc : cc + p].cpu()
                     xs_out[idx] = xs_pad[bi, :, rr : rr + p, cc : cc + p].cpu()
                     sat_out[idx] = sat_pad[bi, :, rr : rr + p, cc : cc + p].cpu()
+            del gb, x_g, xs_g, sat_g, x_pad, xs_pad, sat_pad
     return x_out, xs_out, sat_out
+
+
+def _run_gradshap_chunked(
+    gs: GradientShap,
+    xb: torch.Tensor,
+    xsb: torch.Tensor,
+    satb: torch.Tensor,
+    bg_x: torch.Tensor,
+    bg_xs: torch.Tensor,
+    n_samples: int,
+    stdevs: float = 0.05,
+    max_effective_batch: int = 24,
+) -> torch.Tensor:
+    """Run GradientShap in bounded-VRAM micro-batches and sample chunks, returning CPU tensor `(B, C, P, P)`."""
+    b_tot = int(xb.shape[0])
+    dev = xb.device
+    gs_bs = 2 if max_effective_batch >= 16 else 1
+    step_n = max(1, int(max_effective_batch) // gs_bs)
+    out_chunks: list[torch.Tensor] = []
+
+    for i0 in range(0, b_tot, gs_bs):
+        i1 = min(b_tot, i0 + gs_bs)
+        xi = xb[i0:i1]
+        xsi = xsb[i0:i1]
+        sati = satb[i0:i1]
+        acc = None
+        done_n = 0
+        while done_n < int(n_samples):
+            cur_n = min(step_n, int(n_samples) - done_n)
+            gs_attr = gs.attribute(
+                inputs=(xi, xsi),
+                baselines=(bg_x.to(dev), bg_xs.to(dev)),
+                additional_forward_args=(sati,),
+                n_samples=cur_n,
+                stdevs=stdevs,
+            )
+            gx_cpu = gs_attr[0].detach().cpu() * float(cur_n)
+            acc = gx_cpu if acc is None else (acc + gx_cpu)
+            done_n += cur_n
+            del gs_attr, gx_cpu
+        assert acc is not None
+        out_chunks.append(acc / float(n_samples))
+        del xi, xsi, sati, acc
+    return torch.cat(out_chunks, dim=0)
 
 
 def _radial_ring_masks(patch_size: int) -> dict[str, torch.Tensor]:
@@ -426,7 +476,11 @@ def run_mega_interpretability(
     c_loc = patch_size // 2
 
     vram_gb = torch.cuda.get_device_properties(dev).total_memory / (1024.0 ** 3) if dev.type == "cuda" else 0.0
-    attr_bs = 32 if vram_gb >= 16.0 else 8
+    ig_bs = 8 if vram_gb >= 16.0 else 4
+    ig_internal_bs = 32 if vram_gb >= 16.0 else 8
+    max_gs_eff = 24 if vram_gb >= 16.0 else 8
+    nt_bs = 2 if vram_gb >= 16.0 else 1
+    extract_bs = 2 if vram_gb >= 16.0 else 1
 
     ig_abs_sum = np.zeros(n_ch, dtype=np.float64)
     ig_sgn_sum = np.zeros(n_ch, dtype=np.float64)
@@ -445,7 +499,7 @@ def run_mega_interpretability(
         fdf = sample_df[sample_df["fold"] == k].reset_index(drop=True)
         if fdf.empty:
             continue
-        x_p, xs_p, sat_p = _extract_patches_for_fold(ds0, bundle.preproc, fdf, patch_size=patch_size, batch_size=4, device=dev)
+        x_p, xs_p, sat_p = _extract_patches_for_fold(ds0, bundle.preproc, fdf, patch_size=patch_size, batch_size=extract_bs, device=dev)
         n_k = len(fdf)
         total_pts += n_k
 
@@ -454,8 +508,8 @@ def run_mega_interpretability(
         gs = GradientShap(wrapper)
 
         fold_ch_attr = np.zeros((n_k, n_ch), dtype=np.float64)
-        for s0 in range(0, n_k, attr_bs):
-            s1 = min(n_k, s0 + attr_bs)
+        for s0 in range(0, n_k, ig_bs):
+            s1 = min(n_k, s0 + ig_bs)
             xb = x_p[s0:s1].to(dev)
             xsb = xs_p[s0:s1].to(dev)
             satb = sat_p[s0:s1].to(dev)
@@ -464,7 +518,7 @@ def run_mega_interpretability(
                 baselines=(torch.zeros_like(xb), torch.zeros_like(xsb)),
                 additional_forward_args=(satb,),
                 n_steps=int(ig_steps),
-                internal_batch_size=attr_bs,
+                internal_batch_size=ig_internal_bs,
                 return_convergence_delta=True,
             )
             ax = attr_tuple[0].detach().cpu()  # (B, C, P, P)
@@ -477,36 +531,52 @@ def run_mega_interpretability(
                 vals = ax[:, :, rmask].abs().sum(dim=(0, 2)).numpy()
                 for ci, fam in enumerate(ch_families):
                     rf_acc[(fam, rn)] += float(vals[ci])
+            del attr_tuple, delta, ax
 
-            # GradientSHAP with empirical baselines from same fold
+            # GradientSHAP with empirical baselines from same fold (bounded VRAM)
             bg_idx = torch.randperm(n_k)[: min(16, n_k)]
-            gs_attr = gs.attribute(
-                inputs=(xb, xsb),
-                baselines=(x_p[bg_idx].to(dev), xs_p[bg_idx].to(dev)),
-                additional_forward_args=(satb,),
+            gx = _run_gradshap_chunked(
+                gs,
+                xb,
+                xsb,
+                satb,
+                x_p[bg_idx],
+                xs_p[bg_idx],
                 n_samples=int(gradshap_samples),
                 stdevs=0.05,
+                max_effective_batch=max_gs_eff,
             )
-            gx = gs_attr[0].detach().cpu()
             gs_sgn_sum += gx.sum(dim=(0, 2, 3)).numpy()
             gs_abs_sum += gx.abs().sum(dim=(0, 2, 3)).numpy()
+            del xb, xsb, satb, gx
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
 
-        # Optional NoiseTunnel on a small subset
+        # Optional NoiseTunnel on a small subset (bounded VRAM)
         if noise_tunnel_samples > 0:
             nt_take = min(n_k, max(1, int(noise_tunnel_samples) // len(bundles)))
             nt = NoiseTunnel(ig)
-            nt_attr = nt.attribute(
-                inputs=(x_p[:nt_take].to(dev), xs_p[:nt_take].to(dev)),
-                baselines=(torch.zeros_like(x_p[:nt_take]).to(dev), torch.zeros_like(xs_p[:nt_take]).to(dev)),
-                additional_forward_args=(sat_p[:nt_take].to(dev),),
-                nt_type="smoothgrad",
-                nt_samples=4,
-                stdevs=0.05,
-                n_steps=max(8, int(ig_steps) // 2),
-                internal_batch_size=min(attr_bs, nt_take),
-            )
-            nt_abs_sum += nt_attr[0].detach().cpu().abs().sum(dim=(0, 2, 3)).numpy()
+            for n0 in range(0, nt_take, nt_bs):
+                n1 = min(nt_take, n0 + nt_bs)
+                xn = x_p[n0:n1].to(dev)
+                xsn = xs_p[n0:n1].to(dev)
+                satn = sat_p[n0:n1].to(dev)
+                nt_attr = nt.attribute(
+                    inputs=(xn, xsn),
+                    baselines=(torch.zeros_like(xn), torch.zeros_like(xsn)),
+                    additional_forward_args=(satn,),
+                    nt_type="smoothgrad",
+                    nt_samples=4,
+                    nt_samples_batch_size=1,
+                    stdevs=0.05,
+                    n_steps=max(8, int(ig_steps) // 2),
+                    internal_batch_size=min(16, ig_internal_bs),
+                )
+                nt_abs_sum += nt_attr[0].detach().cpu().abs().sum(dim=(0, 2, 3)).numpy()
+                del xn, xsn, satn, nt_attr
             nt_cnt += nt_take
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
 
         # Regime stratification for IG
         obs_arr = fdf["obs"].to_numpy(np.float64)
@@ -535,7 +605,7 @@ def run_mega_interpretability(
                     regime_acc[key][1] += float(cnt_r)
 
         # Modality & subgroup ablation
-        pred_full = _ablate_group_predictions(bundle.model, x_p, xs_p, sat_p, r_loc, c_loc, "none", (), attr_bs, dev)
+        pred_full = _ablate_group_predictions(bundle.model, x_p, xs_p, sat_p, r_loc, c_loc, "none", (), ig_internal_bs, dev)
         ub_full = _ubrmse(pred_full - obs_arr)
         r2_full = _r2_score(obs_arr, pred_full)
 
@@ -549,7 +619,7 @@ def run_mega_interpretability(
                 ablation_targets.append((sub_name, "input_zero", idxs))
 
         for label, kind, tgt in ablation_targets:
-            pred_abl = _ablate_group_predictions(bundle.model, x_p, xs_p, sat_p, r_loc, c_loc, kind, tgt, attr_bs, dev)
+            pred_abl = _ablate_group_predictions(bundle.model, x_p, xs_p, sat_p, r_loc, c_loc, kind, tgt, ig_internal_bs, dev)
             diff = pred_abl - pred_full
             ablation_rows.append(
                 {
@@ -563,7 +633,18 @@ def run_mega_interpretability(
                     "delta_r2": _r2_score(obs_arr, pred_abl) - r2_full,
                 }
             )
-        _log_progress(plog, f"[{f_pos + 1}/{len(fold_list)}] fold={k} n={n_k} | ig_delta_p95={np.percentile(ig_deltas, 95):.2e}")
+        peak_gb = torch.cuda.max_memory_allocated(dev) / (1024.0 ** 3) if dev.type == "cuda" else 0.0
+        msg_f = (
+            f"[{f_pos + 1}/{len(fold_list)}] fold={k} n={n_k} | "
+            f"ig_delta_p95={np.percentile(ig_deltas, 95):.2e} | peak_vram={peak_gb:.2f} GiB | {time.perf_counter() - t0:.1f}s"
+        )
+        _log_progress(plog, msg_f)
+        if verbose:
+            print(msg_f, flush=True)
+        del x_p, xs_p, sat_p, wrapper, ig, gs
+        gc.collect()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
 
     denom = max(1, total_pts)
     ch_df = pd.DataFrame(
@@ -620,11 +701,27 @@ def run_mega_interpretability(
                 for batch in ds0.iter_full_grid_batches(np.array([d_idx], dtype=np.int32), batch_size=1, pin_memory=False):
                     gb = shared_preproc.transform_full_grid_batch(batch["raw_seq"], day_idx=batch["day_idx"])
                     attn_maps.clear()
-                    with torch.no_grad():
+                    with torch.inference_mode():
                         p_full = bundles[0].model(gb["x_seq"].float(), theta_sat=gb["theta_sat"].float(), x_static=gb["x_static"].float())[0, 0].cpu().numpy()
                     showcase_payload[f"d{si}_pred_phys"] = p_full.astype(np.float32)
                     if attn_maps:
                         showcase_payload[f"d{si}_attn_scale0"] = attn_maps[0].numpy().astype(np.float32)
+                    if si == 0:
+                        for grp_name, out_key in (("mrms_precip", "d0_delta_mrms"), ("s1_sar", "d0_delta_s1_sar"), ("swir_flux", "d0_delta_swir")):
+                            if grp_name in bundles[0].model.modality_stems:
+                                stem = bundles[0].model.modality_stems[grp_name]
+                                orig_g = stem.gate.detach().clone()
+                                stem.gate.data.zero_()
+                                with torch.inference_mode():
+                                    p_abl = bundles[0].model(gb["x_seq"].float(), theta_sat=gb["theta_sat"].float(), x_static=gb["x_static"].float())[0, 0].cpu().numpy()
+                                stem.gate.data.copy_(orig_g)
+                                showcase_payload[out_key] = (p_full - p_abl).astype(np.float32)
+                        with torch.inference_mode():
+                            p_nofilm = bundles[0].model(gb["x_seq"].float(), theta_sat=gb["theta_sat"].float(), x_static=None)[0, 0].cpu().numpy()
+                        showcase_payload["d0_delta_static_film"] = (p_full - p_nofilm).astype(np.float32)
+                    del gb
+                    if dev.type == "cuda":
+                        torch.cuda.empty_cache()
         finally:
             for h in hooks:
                 h.remove()
