@@ -1394,7 +1394,75 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--dry-run", action="store_true")
     p_sp.set_defaults(func=_cmd_stream_process)
 
+    p_ie = sub.add_parser("interpret-exp05a", help="Run 5-fold native TreeSHAP interpretability on EXP-05A")
+    p_ie.add_argument("--exp05a-dir", type=Path, required=True)
+    p_ie.add_argument("--out-dir", type=Path, required=True)
+    p_ie.add_argument("--folds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
+    p_ie.add_argument("--max-rows-per-fold", type=int, default=None)
+    p_ie.add_argument("--region-title", type=str, default="Full Upper")
+    p_ie.add_argument("--plot", dest="plot", action="store_true", default=True)
+    p_ie.add_argument("--no-plot", dest="plot", action="store_false")
+    p_ie.set_defaults(func=_cmd_interpret_exp05a)
+
+    p_im = sub.add_parser("interpret-mega", help="Run Captum & internals interpretability on MegaSMNet")
+    p_im.add_argument("--exp-id", type=str, default="P5_mega48_mrms_sar_swir_reg")
+    p_im.add_argument("--ckpt-root", type=Path, required=True)
+    p_im.add_argument("--region-config", type=Path, default=Path("configs/full_upper.yaml"))
+    p_im.add_argument("--sweep-config", type=Path, default=Path("configs/champion_p5_template.yaml"))
+    p_im.add_argument("--preds-dir", type=Path, default=None)
+    p_im.add_argument("--out-dir", type=Path, required=True)
+    p_im.add_argument("--folds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
+    p_im.add_argument("--n-samples", type=int, default=1000)
+    p_im.add_argument("--ig-steps", type=int, default=32)
+    p_im.add_argument("--gradshap-samples", type=int, default=20)
+    p_im.add_argument("--noise-tunnel-samples", type=int, default=64)
+    p_im.add_argument("--patch-size", type=int, default=64)
+    p_im.add_argument("--showcase-dates", type=str, nargs="*", default=None)
+    p_im.add_argument("--device", type=str, default="auto")
+    p_im.add_argument("--region-title", type=str, default="Full Upper")
+    p_im.add_argument("--plot", dest="plot", action="store_true", default=True)
+    p_im.add_argument("--no-plot", dest="plot", action="store_false")
+    p_im.set_defaults(func=_cmd_interpret_mega)
+
     return parser
+
+
+def _cmd_interpret_exp05a(args: argparse.Namespace) -> None:
+    from thesis_sm.eval.interpret_exp05a import run_exp05a_interpretability
+    from thesis_sm.eval.interpret_viz import plot_exp05a_suite
+
+    run_exp05a_interpretability(
+        exp05a_dir=args.exp05a_dir,
+        out_dir=args.out_dir,
+        folds=args.folds,
+        max_rows_per_fold=args.max_rows_per_fold,
+    )
+    if args.plot:
+        plot_exp05a_suite(args.out_dir, region_title=args.region_title)
+
+
+def _cmd_interpret_mega(args: argparse.Namespace) -> None:
+    from thesis_sm.eval.interpret_mega import run_mega_interpretability
+    from thesis_sm.eval.interpret_viz import plot_mega_suite
+
+    run_mega_interpretability(
+        exp_id=args.exp_id,
+        ckpt_root=args.ckpt_root,
+        out_dir=args.out_dir,
+        sweep_config=args.sweep_config,
+        region_config=args.region_config,
+        preds_dir=args.preds_dir,
+        folds=args.folds,
+        n_samples=args.n_samples,
+        ig_steps=args.ig_steps,
+        gradshap_samples=args.gradshap_samples,
+        noise_tunnel_samples=args.noise_tunnel_samples,
+        patch_size=args.patch_size,
+        showcase_dates=args.showcase_dates,
+        device=args.device,
+    )
+    if args.plot:
+        plot_mega_suite(args.out_dir, region_title=args.region_title)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
