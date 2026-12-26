@@ -596,6 +596,8 @@ def _cmd_train_exp05a_hybrid(args: argparse.Namespace) -> None:
         downscale_dir=downscale_dir,
         out_dir=args.out_dir,
         n_jobs=args.n_jobs,
+        features_dir=args.features_dir,
+        region_config=args.region_config,
     )
     print(
         f"EXP-05A ({rep['n_features']} features): champ={rep['champ_ubrmse']:.5f} -> "
@@ -1253,6 +1255,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional region PipelineConfig YAML to resolve downscale_dir",
     )
     p_e05a.add_argument("--downscale-dir", type=str, default=None)
+    p_e05a.add_argument("--features-dir", type=Path, default=None, help="Optional directory of enriched preds_fold_*.parquet supplying pre-extracted compiled channels")
     p_e05a.add_argument("--out-dir", type=Path, default=Path("Outputs/Step4B/exp05a"))
     p_e05a.add_argument("--n-jobs", type=int, default=4)
     p_e05a.set_defaults(func=_cmd_train_exp05a_hybrid)

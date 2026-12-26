@@ -47,7 +47,9 @@ ground:
   primary_networks: auto
   cosmos_networks: []
   excluded_networks: [PBO_H2O, COSMOS]
-  dead_stations: {}
+  dead_stations:
+    SOILSCAPE: [node104, node109, node110, node113]
+    ARM: [Tyro]
   surface_max_depth_from_m: 0.055
   surface_max_depth_to_m: 0.10
   frozen_temp_thresh_c: 1.5

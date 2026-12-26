@@ -28,7 +28,8 @@ from thesis_sm.modeling.config import (
     resolve_region_data_paths,
 )
 from thesis_sm.modeling.dataset import PixelZGPUInputPreprocessor, PixelZTemporalDataset
-from thesis_sm.modeling.exp05a_anomaly_lgbm import EWM_SPANS
+from thesis_sm.config import load_config
+from thesis_sm.modeling.exp05a_anomaly_lgbm import EWM_SPANS, filter_dead_stations
 from thesis_sm.modeling.runtime import EMA, amp_autocast, bootstrap_environment, get_device, load_checkpoint
 from thesis_sm.modeling.sensor_groups import compute_obs_weight_matrix
 from thesis_sm.modeling.train_v2 import _model_forward_pair, build_v2_model, compute_error_decomposition, unwrap_model
@@ -415,10 +416,22 @@ def _run_lgbm_feature_and_predict_gpu(
     boosters: dict[int, lgb.Booster],
     raw_lgbm_sampled: dict[int, np.ndarray],
     plog: Path,
+    sta_land_valid: np.ndarray | None = None,
+    valid_sta_m: np.ndarray | None = None,
+    raw_lgbm_sta_all: dict[int, np.ndarray] | None = None,
 ) -> None:
     """GPU-accelerated pxanom, causal EWM, and LightGBM tree-ensemble inference."""
     n_land = len(land_r)
     land_flat_t = torch.as_tensor(land_r.astype(np.int64) * w + land_c.astype(np.int64), dtype=torch.int64, device=dev)
+    has_sta_all = (
+        raw_lgbm_sta_all is not None
+        and sta_land_valid is not None
+        and valid_sta_m is not None
+        and len(sta_land_valid) > 0
+    )
+    sta_land_valid_t = (
+        torch.as_tensor(sta_land_valid, dtype=torch.int64, device=dev) if has_sta_all else None
+    )
 
     # Spatial channel slots (excluding doy_names, which are scalar-per-day)
     doy_set = set(doy_names) if doy_arr is not None else set()
@@ -567,10 +580,30 @@ def _run_lgbm_feature_and_predict_gpu(
                     X_gpu[:, ewm_dst_t] = ewm_val.reshape(n_ewm_t * n_spans, n_land)[ewm_flat_t].T
 
                 for k, pred_fn in predictors.items():
-                    raw_lgbm_sampled[k][samp_pos] = pred_fn.predict_tensor(X_gpu).half().cpu().numpy()
+                    pred_gpu = pred_fn.predict_tensor(X_gpu)
+                    raw_lgbm_sampled[k][samp_pos] = pred_gpu.half().cpu().numpy()
+                    if has_sta_all and sta_land_valid_t is not None and raw_lgbm_sta_all is not None and valid_sta_m is not None:
+                        raw_lgbm_sta_all[k][t_val, valid_sta_m] = pred_gpu[sta_land_valid_t].float().cpu().numpy()
                 samp_pos += 1
                 if samp_pos % 100 == 0 or samp_pos == n_samp:
                     _log_progress(plog, f"[lgbm-infer][GPU] [{samp_pos}/{n_samp} | {100.0 * samp_pos / n_samp:.1f}%]")
+            elif has_sta_all and sta_land_valid_t is not None and raw_lgbm_sta_all is not None and valid_sta_m is not None:
+                n_s_v = int(len(sta_land_valid_t))
+                X_sta_gpu = torch.empty((n_s_v, len(x_cols)), dtype=torch.float32, device=dev)
+                X_sta_gpu.fill_(float("nan"))
+                if base_dst_t is not None and base_src_t is not None:
+                    X_sta_gpu[:, base_dst_t] = day_buf[base_src_t][:, sta_land_valid_t].T
+                if doy_arr is not None and doy_dst_list:
+                    t_clip = min(max(t_val, 0), len(doy_arr) - 1)
+                    for col_j, doy_j in doy_dst_list:
+                        X_sta_gpu[:, col_j] = float(doy_arr[t_clip, doy_j])
+                if px_dst_t is not None and px_mean_gpu is not None and px_mean_rows_t is not None and px_src_slots_t is not None:
+                    X_sta_gpu[:, px_dst_t] = (day_buf[px_src_slots_t][:, sta_land_valid_t] - px_mean_gpu[px_mean_rows_t][:, sta_land_valid_t]).T
+                if ewm_dst_t is not None and ewm_flat_t is not None and ewm_num is not None and ewm_den is not None:
+                    ewm_s = torch.where(ewm_den[:, :, sta_land_valid_t] > 0.0, ewm_num[:, :, sta_land_valid_t] / ewm_den[:, :, sta_land_valid_t].clamp(min=1e-12), float("nan"))
+                    X_sta_gpu[:, ewm_dst_t] = ewm_s.reshape(n_ewm_t * n_spans, n_s_v).T
+                for k, pred_fn in predictors.items():
+                    raw_lgbm_sta_all[k][t_val, valid_sta_m] = pred_fn.predict_tensor(X_sta_gpu).float().cpu().numpy()
 
     del day_buf, px_mean_gpu, ewm_num, ewm_den, X_gpu, predictors, land_flat_t
     torch.cuda.empty_cache()
@@ -784,6 +817,27 @@ def run_fullmap_promotion_gate(
     needed_base.update(pxanom_cols)
     needed_base.update(ewm_targets)
 
+    dead_map = load_config(region_config).ground.dead_stations if region_config is not None else {}
+    hyb_dfs = [pd.read_parquet(hdir / f"preds_fold_{k}.parquet") for k in range(n_folds)]
+    non_empty_hyb = [d for d in hyb_dfs if not d.empty]
+    df_hyb = filter_dead_stations(pd.concat(non_empty_hyb if non_empty_hyb else hyb_dfs, ignore_index=True), dead_map)
+
+    land_idx_grid = np.full((h, w), -1, dtype=np.int64)
+    land_idx_grid[land_r, land_c] = np.arange(n_land, dtype=np.int64)
+    if len(df_hyb) > 0:
+        uniq_rc, inv_sta = np.unique(df_hyb[["row", "col"]].to_numpy(np.int64), axis=0, return_inverse=True)
+        sta_land_idx = land_idx_grid[np.clip(uniq_rc[:, 0], 0, h - 1), np.clip(uniq_rc[:, 1], 0, w - 1)]
+        in_bounds = (uniq_rc[:, 0] >= 0) & (uniq_rc[:, 0] < h) & (uniq_rc[:, 1] >= 0) & (uniq_rc[:, 1] < w)
+        sta_land_idx = np.where(in_bounds, sta_land_idx, -1)
+    else:
+        uniq_rc = np.zeros((0, 2), dtype=np.int64)
+        inv_sta = np.zeros(0, dtype=np.int64)
+        sta_land_idx = np.zeros(0, dtype=np.int64)
+    valid_sta_m = sta_land_idx >= 0
+    sta_land_valid = sta_land_idx[valid_sta_m]
+    n_sta = len(uniq_rc)
+    raw_lgbm_sta_all = {k: np.full((t_total, n_sta), np.nan, dtype=np.float32) for k in range(n_folds)}
+
     raw_lgbm_sampled = {k: np.empty((n_samp, n_land), dtype=np.float16) for k in range(n_folds)}
     if dev.type == "cuda":
         _run_lgbm_feature_and_predict_gpu(
@@ -806,6 +860,9 @@ def run_fullmap_promotion_gate(
             boosters=boosters,
             raw_lgbm_sampled=raw_lgbm_sampled,
             plog=plog,
+            sta_land_valid=sta_land_valid,
+            valid_sta_m=valid_sta_m,
+            raw_lgbm_sta_all=raw_lgbm_sta_all,
         )
     else:
         px_sum = {b: np.zeros(n_land, dtype=np.float64) for b in pxanom_cols}
@@ -867,13 +924,33 @@ def run_fullmap_promotion_gate(
                         X_buf[:, col_to_idx[cname]] = np.where(den > 0.0, num / np.maximum(den, 1e-12), np.nan)
 
                 for k in range(n_folds):
-                    raw_lgbm_sampled[k][samp_pos] = boosters[k].predict(X_buf).astype(np.float16)
+                    pred_np = boosters[k].predict(X_buf).astype(np.float32)
+                    raw_lgbm_sampled[k][samp_pos] = pred_np.astype(np.float16)
+                    if len(sta_land_valid) > 0:
+                        raw_lgbm_sta_all[k][t_val, valid_sta_m] = pred_np[sta_land_valid]
                 samp_pos += 1
                 if samp_pos % 100 == 0 or samp_pos == n_samp:
                     _log_progress(plog, f"[lgbm-infer] [{samp_pos}/{n_samp} | {100.0 * samp_pos / n_samp:.1f}%]")
+            elif len(sta_land_valid) > 0:
+                X_sta_buf = np.full((len(sta_land_valid), len(x_cols)), np.nan, dtype=np.float32)
+                for c, j in col_to_idx.items():
+                    if c in day_d:
+                        X_sta_buf[:, j] = day_d[c][sta_land_valid]
+                for b in pxanom_cols:
+                    cname = f"{b}_pxanom"
+                    if cname in col_to_idx and b in day_d:
+                        X_sta_buf[:, col_to_idx[cname]] = day_d[b][sta_land_valid] - px_mean[b][sta_land_valid]
+                for b, sp, cname in ewm_specs:
+                    if cname in col_to_idx:
+                        den_s = ewm_den[(b, sp)][sta_land_valid]
+                        num_s = ewm_num[(b, sp)][sta_land_valid]
+                        X_sta_buf[:, col_to_idx[cname]] = np.where(den_s > 0.0, num_s / np.maximum(den_s, 1e-12), np.nan)
+                for k in range(n_folds):
+                    raw_lgbm_sta_all[k][t_val, valid_sta_m] = boosters[k].predict(X_sta_buf).astype(np.float32)
 
     # 3. U-Net full-grid inference + 9 km & porosity evaluation per fold
     mu_unet_maps: dict[int, np.ndarray] = {}
+    mu_lgbm_maps: dict[int, np.ndarray] = {}
     spca_params: dict[int, tuple[str, np.ndarray, np.ndarray]] = {}
     fold_r2_9km: dict[int, float] = {}
     fold_unet_r2_9km: dict[int, float] = {}
@@ -968,6 +1045,9 @@ def run_fullmap_promotion_gate(
         mu_map = np.full((h, w), np.nan, dtype=np.float32)
         mu_map[land_r, land_c] = mu_u_land
         mu_unet_maps[k] = mu_map
+        mu_l_map = np.full((h, w), np.nan, dtype=np.float32)
+        mu_l_map[land_r, land_c] = mu_l_land
+        mu_lgbm_maps[k] = mu_l_map
 
         w_k = chosen_w[k]
         acc_9km = Streaming9kmAccumulator(block_size=9, min_valid_frac=0.5)
@@ -995,17 +1075,16 @@ def run_fullmap_promotion_gate(
     r2_9km_unet_only = float(np.mean(list(fold_unet_r2_9km.values())))
     porosity_viol_rate = float(total_por_viol / max(total_por_count, 1))
 
-    # 4. Re-score station-days with exact full-map mu_hat_UNet(pixel)
-    hyb_dfs = [pd.read_parquet(hdir / f"preds_fold_{k}.parquet") for k in range(n_folds)]
-    non_empty_hyb = [d for d in hyb_dfs if not d.empty]
-    df_hyb = pd.concat(non_empty_hyb if non_empty_hyb else hyb_dfs, ignore_index=True)
+    # 4. Re-score station-days with exact full-map mu_hat_UNet(pixel) and full-timeline centered a_lgbm
     mu_exact = np.empty(len(df_hyb), dtype=np.float64)
+    a_lgbm_exact = df_hyb["a_lgbm"].to_numpy(np.float64).copy()
     for k in range(n_folds):
         mk = (df_hyb["fold"].to_numpy(np.int64) == k)
         if not np.any(mk):
             continue
         r_idx = df_hyb.loc[mk, "row"].to_numpy(np.int64)
         c_idx = df_hyb.loc[mk, "col"].to_numpy(np.int64)
+        t_idx_k = np.clip(df_hyb.loc[mk, "time_idx"].to_numpy(np.int64), 0, t_total - 1)
         mu_phys_k = mu_unet_maps[k][r_idx, c_idx].astype(np.float64)
         if k in spca_params:
             spca_mode_k, sc_k, sh_k = spca_params[k]
@@ -1017,16 +1096,22 @@ def run_fullmap_promotion_gate(
             mu_exact[mk] = mu_phys_k * eff_sc + eff_sh
         else:
             mu_exact[mk] = mu_phys_k
+        if n_sta > 0:
+            sp_idx_k = inv_sta[mk]
+            raw_sta_k = raw_lgbm_sta_all[k][t_idx_k, sp_idx_k].astype(np.float64)
+            mu_l_sta_k = mu_lgbm_maps[k][r_idx, c_idx].astype(np.float64)
+            cand_a_l = raw_sta_k - mu_l_sta_k
+            fin_al = np.isfinite(cand_a_l)
+            a_lgbm_exact[mk] = np.where(fin_al, cand_a_l, a_lgbm_exact[mk])
 
-    pred_col = "pred_cal" if "pred_cal" in df_hyb.columns else "pred"
     # Reconstruct base neural prediction U = mu_old + a_unet, then re-center with mu_exact
     u_orig = df_hyb["mu_unet_pixel"].to_numpy(np.float64) + df_hyb["a_unet"].to_numpy(np.float64)
     a_unet_exact = u_orig - mu_exact
-    a_lgbm_sta = df_hyb["a_lgbm"].to_numpy(np.float64)
     w_arr = np.array([chosen_w[int(k)] for k in df_hyb["fold"].to_numpy(np.int64)], dtype=np.float64)
     df_hyb["mu_unet_pixel"] = mu_exact
     df_hyb["a_unet"] = a_unet_exact
-    df_hyb["pred_cal"] = mu_exact + (1.0 - w_arr) * a_unet_exact + w_arr * a_lgbm_sta
+    df_hyb["a_lgbm"] = a_lgbm_exact
+    df_hyb["pred_cal"] = mu_exact + (1.0 - w_arr) * a_unet_exact + w_arr * a_lgbm_exact
 
     lchamp = Path(locked_champ_dir)
     if not (lchamp / "preds_fold_0.parquet").exists() and (lchamp / "cv5" / "preds_fold_0.parquet").exists():
@@ -1045,6 +1130,8 @@ def run_fullmap_promotion_gate(
         non_empty_ref = [d for d in ref_dfs if not d.empty]
         df_ref = pd.concat(non_empty_ref if non_empty_ref else ref_dfs, ignore_index=True)
         champ_fold_map = None
+
+    df_ref = filter_dead_stations(df_ref, dead_map)
 
     if is_default_ok_champ:
         eff_champ_ubrmse = champ_ubrmse

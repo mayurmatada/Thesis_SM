@@ -284,6 +284,84 @@ class TestExp05aHybrid(unittest.TestCase):
         )
         np.testing.assert_allclose(gpu_out[0].astype(np.float32), cpu_out[0].astype(np.float32), rtol=1e-3, atol=1e-3)
 
+    def test_extract_compiled_includes_preexisting_columns_and_features_dir(self) -> None:
+        from thesis_sm.modeling.exp05a_anomaly_lgbm import extract_compiled_station_features
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ddir = root / "downscale"
+            mrms_dir = ddir / "extra_features" / "mrms_precip"
+            mrms_dir.mkdir(parents=True)
+            (mrms_dir / "mrms_meta.json").write_text(
+                json.dumps({
+                    "dat_file": "mrms.dat",
+                    "n_days": 5,
+                    "grid_shape": [4, 4],
+                    "channel_names": ["mrms_prcp_6h", "mrms_prcp_24h"],
+                }),
+                encoding="utf-8",
+            )
+            df = pd.DataFrame({
+                "time_idx": [0, 1],
+                "row": [1, 1],
+                "col": [2, 2],
+                "mrms_prcp_6h": [0.0, 5.0],
+                "mrms_prcp_24h": [1.0, 10.0],
+            })
+            _, cols = extract_compiled_station_features(df, ddir)
+            self.assertEqual(cols, ["mrms_prcp_6h", "mrms_prcp_24h"])
+
+            pdir = root / "p5"
+            fdir = root / "feats"
+            odir = root / "out"
+            _write_synthetic_preds(pdir, n_folds=5, n_days=10)
+            _write_synthetic_preds(fdir, n_folds=5, n_days=10)
+            for k in range(5):
+                fp = fdir / f"preds_fold_{k}.parquet"
+                fdf = pd.read_parquet(fp)
+                fdf["mrms_prcp_6h"] = 1.5
+                fdf["mrms_prcp_24h"] = 3.0
+                fdf.to_parquet(fp, index=False)
+            rep = run_exp05a_anomaly_hybrid(pdir, downscale_dir=ddir, features_dir=fdir, out_dir=odir, n_folds=5, n_jobs=1)
+            self.assertIn("mrms_prcp_6h", rep["feature_cols"])
+            self.assertIn("mrms_prcp_24h_pxanom", rep["feature_cols"])
+            self.assertEqual(rep["n_rows"], 100)
+
+    def test_dead_stations_filtered_in_exp05a(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "p5"
+            odir = root / "out"
+            _write_synthetic_preds(pdir, n_folds=5, n_days=10)
+            # Tag fold 1 station S1_0 as ARM:Tyro
+            f1 = pdir / "preds_fold_1.parquet"
+            df1 = pd.read_parquet(f1)
+            df1.loc[df1["station_id"] == "S1_0", "network"] = "ARM"
+            df1.loc[df1["station_id"] == "S1_0", "station_id"] = "Tyro"
+            df1.to_parquet(f1, index=False)
+
+            rep = run_exp05a_anomaly_hybrid(
+                pdir,
+                out_dir=odir,
+                n_folds=5,
+                n_jobs=1,
+                dead_stations={"ARM": ["Tyro"]},
+            )
+            self.assertEqual(rep["dead_stations_dropped_rows"], 10)
+            self.assertEqual(rep["n_rows"], 90)
+
+    def test_full_timeline_lgbm_centering_eliminates_subperiod_bias(self) -> None:
+        # Simulate 100 days where a station is only active in the drier second half (days 50..99).
+        # Full-timeline centering (mean over all 100 days) preserves zero mean over the full timeline,
+        # whereas subperiod centering shifts the baseline when paired with full-timeline mu_unet.
+        raw_lgbm_all = np.concatenate([np.full(50, 0.02), np.full(50, -0.02)])
+        mu_full = float(np.mean(raw_lgbm_all))  # 0.0
+        a_full_centered = raw_lgbm_all[50:] - mu_full  # -0.02 (matches drier subperiod!)
+        a_subperiod_centered = raw_lgbm_all[50:] - float(np.mean(raw_lgbm_all[50:]))  # 0.0 (artificial +0.02 shift!)
+        self.assertAlmostEqual(mu_full, 0.0, places=6)
+        self.assertAlmostEqual(float(np.mean(a_full_centered)), -0.02, places=6)
+        self.assertAlmostEqual(float(np.mean(a_subperiod_centered)), 0.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

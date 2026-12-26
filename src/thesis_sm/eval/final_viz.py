@@ -346,6 +346,12 @@ def load_region_bundle(cfg: dict[str, Any]) -> dict[str, Any]:
     if not frames:
         raise FileNotFoundError(f"No preds_fold_*.parquet found in {exp05a_dir}")
     df = pd.concat(frames, ignore_index=True)
+    if cfg.get("region_config"):
+        from thesis_sm.config import load_config
+        from thesis_sm.modeling.exp05a_anomaly_lgbm import filter_dead_stations
+
+        dead_map = load_config(root / cfg["region_config"]).ground.dead_stations
+        df = filter_dead_stations(df, dead_map)
 
     df["date"] = pd.to_datetime(df["date"])
     df["month"] = df["date"].dt.month
@@ -359,7 +365,10 @@ def load_region_bundle(cfg: dict[str, Any]) -> dict[str, Any]:
     df["lon"], df["lat"] = _pixel_to_lonlat(df["row"].to_numpy(), df["col"].to_numpy(), meta)
 
     exp05a_report = json.loads((exp05a_dir / "exp05a_report.json").read_text(encoding="utf-8")) if (exp05a_dir / "exp05a_report.json").exists() else {}
-    gate_report = json.loads((exp05a_dir / "full_promotion_gate_report.json").read_text(encoding="utf-8")) if (exp05a_dir / "full_promotion_gate_report.json").exists() else {}
+    gate_p = exp05a_dir / "full_promotion_gate_report.json"
+    if not gate_p.exists() and cfg.get("gate_report_path"):
+        gate_p = root / cfg["gate_report_path"]
+    gate_report = json.loads(gate_p.read_text(encoding="utf-8")) if gate_p.exists() else {}
 
     cv5_summaries = {}
     sanity_pngs = {}
