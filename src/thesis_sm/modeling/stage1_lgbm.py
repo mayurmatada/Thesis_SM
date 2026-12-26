@@ -947,9 +947,11 @@ def generate_stage1_lgbm_sanity_maps(
     max_days: int | None = None,
 ) -> dict[str, Any]:
     """Plot 3x3 sanity figure (Dry P10 / Median P50 / Wet P95): Raw SMAP, LGBM delta, 1 km Proxy."""
+    import sys
     import matplotlib
 
-    matplotlib.use("Agg")
+    if "ipykernel" not in sys.modules:
+        matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     cdir = Path(compiled_dir)

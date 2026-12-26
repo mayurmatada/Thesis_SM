@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections import defaultdict
 import json
 from pathlib import Path
+import sys
 from typing import Any, Sequence
 
 import matplotlib
 
-matplotlib.use("Agg")
+if "ipykernel" not in sys.modules:
+    matplotlib.use("Agg")
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 import numpy as np
