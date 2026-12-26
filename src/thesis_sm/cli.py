@@ -1427,6 +1427,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_im.add_argument("--no-plot", dest="plot", action="store_false")
     p_im.set_defaults(func=_cmd_interpret_mega)
 
+    p_err = sub.add_parser("analyze-mega-errors", help="Run MegaSMNet (P5) + EXP-05A multi-region error analysis study")
+    p_err.add_argument("--out-dir", type=Path, default=Path("Outputs/Step4B/Full_Upper_error_study"))
+    p_err.add_argument("--rclone-meta-dir", type=Path, default=Path("Outputs/Step4B/Full_Upper_error_study/rclone_meta"))
+    p_err.add_argument("--n-boot", type=int, default=1000)
+    p_err.add_argument("--plot", dest="plot", action="store_true", default=True)
+    p_err.add_argument("--no-plot", dest="plot", action="store_false")
+    p_err.set_defaults(func=_cmd_analyze_mega_errors)
+
     return parser
 
 
@@ -1466,6 +1474,17 @@ def _cmd_interpret_mega(args: argparse.Namespace) -> None:
     )
     if args.plot:
         plot_mega_suite(args.out_dir, region_title=args.region_title)
+
+
+def _cmd_analyze_mega_errors(args: argparse.Namespace) -> None:
+    from thesis_sm.eval.mega_error_study import run_mega_error_study
+
+    run_mega_error_study(
+        out_dir=args.out_dir,
+        rclone_meta_dir=args.rclone_meta_dir,
+        n_boot=args.n_boot,
+        plot=args.plot,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
